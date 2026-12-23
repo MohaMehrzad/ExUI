@@ -1,0 +1,542 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+/* Dark mode follows data-theme on <html> (set before paint by the inline script in app/layout.tsx). */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+/* Screen shapes (lib/screen.ts uses the same queries). Declared after Tailwind's own breakpoints, so a
+   `short:` or `tall:` rule wins over an `md:` / `max-md:` rule for the same property. */
+@custom-variant short (@media (max-height: 520px) and (orientation: landscape));
+@custom-variant tall (@media (orientation: portrait) and (min-width: 768px));
+
+/*
+ * Design tokens: glass layers over one quiet field.
+ *
+ * - Glass is for navigation and chrome (sidebar, header, composer, dialogs). Translucent fills and a lit
+ *   top edge carry the look; real blur is only on floating layers (`glass-float`), where detailed
+ *   content sits behind them. The field is a smooth gradient, so blurring it would cost GPU for nothing.
+ * - Wells are solid, for what you read closely: code, diffs, tool output, terminal, editors.
+ * - One signal colour per state: working (blue), needs you (amber), error (red), ok (green).
+ * - lib/contrast.test.ts checks every text colour against every surface here (AA, 4.5:1).
+ * Components use the Tailwind names in `@theme inline` below; the older names (bg, surface, subtle,
+ * muted, line, code) are kept as aliases of the new tokens.
+ */
+:root {
+  --field-base: #eceef3;
+  --field-bloom-1: rgb(99 112 241 / 0.11);
+  --field-bloom-2: rgb(14 165 233 / 0.08);
+  --pane-glass: rgb(255 255 255 / 0.64);
+  --raised-glass: rgb(255 255 255 / 0.76);
+  --float-glass: rgb(255 255 255 / 0.92);
+  --pane-solid: #f8f9fb;
+  --raised-solid: #fbfcfd;
+  --float-solid: #ffffff;
+  --well: #f6f7f9;
+  --well-edge: rgb(15 23 42 / 0.07);
+  --edge: rgb(15 23 42 / 0.08);
+  --edge-strong: rgb(15 23 42 / 0.14);
+  --edge-light: inset 0 1px 0 rgb(255 255 255 / 0.75);
+  --hover: rgb(15 23 42 / 0.05);
+  --press: rgb(15 23 42 / 0.08);
+  --fg: #14161b;
+  --fg-muted: #4a5160;
+  --fg-faint: #5b6271;
+  --accent: #3647d4;
+  --accent-fg: #ffffff;
+  --accent-soft: rgb(54 71 212 / 0.1);
+  --selection: rgb(54 71 212 / 0.2);
+  --working: #145c96;
+  --working-soft: rgb(20 92 150 / 0.1);
+  --warn: #825200;
+  --warn-soft: rgb(217 154 20 / 0.14);
+  --danger: #af2217;
+  --danger-soft: rgb(175 34 23 / 0.08);
+  --ok: #17663f;
+  --ok-soft: rgb(23 102 63 / 0.1);
+  --diff-add: rgb(23 102 63 / 0.12);
+  --diff-del: rgb(175 34 23 / 0.1);
+  --shadow-raised: 0 1px 2px rgb(15 23 42 / 0.05), 0 8px 24px -12px rgb(15 23 42 / 0.18);
+  --shadow-float: 0 2px 6px rgb(15 23 42 / 0.06), 0 24px 60px -20px rgb(15 23 42 / 0.3);
+  --scrim: rgb(15 23 42 / 0.28);
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --field-base: #0b0d12;
+  --field-bloom-1: rgb(99 112 241 / 0.2);
+  --field-bloom-2: rgb(20 184 166 / 0.1);
+  --pane-glass: rgb(22 25 34 / 0.66);
+  --raised-glass: rgb(28 32 41 / 0.76);
+  --float-glass: rgb(32 36 47 / 0.92);
+  --pane-solid: #14171f;
+  --raised-solid: #191d25;
+  --float-solid: #20242f;
+  --well: #0f1115;
+  --well-edge: rgb(255 255 255 / 0.06);
+  --edge: rgb(255 255 255 / 0.07);
+  --edge-strong: rgb(255 255 255 / 0.13);
+  --edge-light: inset 0 1px 0 rgb(255 255 255 / 0.06);
+  --hover: rgb(255 255 255 / 0.06);
+  --press: rgb(255 255 255 / 0.1);
+  --fg: #e8eaf0;
+  --fg-muted: #a9afbd;
+  --fg-faint: #969dad;
+  --accent: #9ca7ff;
+  --accent-fg: #0b0d12;
+  --accent-soft: rgb(156 167 255 / 0.1);
+  --selection: rgb(156 167 255 / 0.28);
+  --working: #5cc8ff;
+  --working-soft: rgb(92 200 255 / 0.12);
+  --warn: #f2b544;
+  --warn-soft: rgb(242 181 68 / 0.13);
+  --danger: #ff8a7f;
+  --danger-soft: rgb(255 138 127 / 0.1);
+  --ok: #5ccf95;
+  --ok-soft: rgb(92 207 149 / 0.12);
+  --diff-add: rgb(92 207 149 / 0.13);
+  --diff-del: rgb(255 138 127 / 0.12);
+  --shadow-raised: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px -12px rgb(0 0 0 / 0.6);
+  --shadow-float: 0 2px 6px rgb(0 0 0 / 0.4), 0 24px 60px -20px rgb(0 0 0 / 0.75);
+  --scrim: rgb(0 0 0 / 0.5);
+  color-scheme: dark;
+}
+
+/* The glass level in use. Solid mode (Appearance → Glass, or the system asking for less
+   transparency or more contrast) swaps every level for its opaque twin. */
+:root {
+  --field: radial-gradient(120% 90% at 0% 0%, var(--field-bloom-1), transparent 55%),
+    radial-gradient(90% 70% at 100% 100%, var(--field-bloom-2), transparent 60%);
+  --pane-bg: var(--pane-glass);
+  --raised-bg: var(--raised-glass);
+  --float-bg: var(--float-glass);
+  --float-filter: blur(28px) saturate(160%);
+}
+:root[data-glass="solid"] {
+  --pane-bg: var(--pane-solid);
+  --raised-bg: var(--raised-solid);
+  --float-bg: var(--float-solid);
+  --float-filter: none;
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root:not([data-glass="glass"]) {
+    --pane-bg: var(--pane-solid);
+    --raised-bg: var(--raised-solid);
+    --float-bg: var(--float-solid);
+    --float-filter: none;
+  }
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  :root:not([data-glass="glass"]) {
+    --pane-bg: var(--pane-solid);
+    --raised-bg: var(--raised-solid);
+    --float-bg: var(--float-solid);
+    --float-filter: none;
+  }
+  :root {
+    --edge: var(--edge-strong);
+  }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --float-bg: var(--float-solid);
+    --float-filter: none;
+  }
+}
+
+/* Reading preferences (lib/display-prefs.ts sets the attributes before first paint). */
+:root {
+  --prose-col: 48rem;
+  --code-col: 64rem;
+  --code-size: 12.5px;
+  --code-leading: 1.6;
+  --row-py: 0.375rem;
+  --stack-gap: 1.25rem;
+}
+:root[data-density="compact"] {
+  --code-leading: 1.5;
+  --row-py: 0.1875rem;
+  --stack-gap: 0.75rem;
+}
+:root[data-code-size="s"] {
+  --code-size: 11.5px;
+}
+:root[data-code-size="l"] {
+  --code-size: 13.5px;
+}
+:root[data-code-size="xl"] {
+  --code-size: 15px;
+}
+:root[data-code-width="text"] {
+  --code-col: var(--prose-col);
+}
+:root[data-code-width="full"] {
+  /* Not 100%: inside the breakout's min() a percentage would mean the prose column. */
+  --code-col: 999rem;
+}
+
+/* Dialog geometry in dynamic viewport units, so short (phone on its side) and tall (rotated
+   monitor) screens both fit: a small gap on short screens, a calm one on tall ones. */
+:root {
+  --dialog-top: clamp(0.5rem, 10dvh, 7rem);
+  --dialog-max-h: calc(100dvh - var(--dialog-top) - 0.75rem);
+  --dialog-inset: clamp(0.5rem, 4dvh, 2.5rem);
+  --dialog-fill-h: calc(100dvh - 2 * var(--dialog-inset));
+}
+
+/* Aliases kept for the components that still use the older names. */
+:root {
+  --bg: var(--field-base);
+  --surface: var(--raised-solid);
+  --subtle: var(--hover);
+  --muted-bg: var(--press);
+  --line: var(--edge);
+  --line-strong: var(--edge-strong);
+  --code-bg: var(--well);
+  --shadow-pop: var(--shadow-float);
+}
+
+@theme inline {
+  --color-field: var(--field-base);
+  --color-pane: var(--pane-bg);
+  --color-raised: var(--raised-bg);
+  --color-float: var(--float-bg);
+  --color-well: var(--well);
+  --color-well-edge: var(--well-edge);
+  --color-edge: var(--edge);
+  --color-edge-strong: var(--edge-strong);
+  --color-hover: var(--hover);
+  --color-press: var(--press);
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-subtle: var(--subtle);
+  --color-muted: var(--muted-bg);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-faint: var(--fg-faint);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-working: var(--working);
+  --color-working-soft: var(--working-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-code: var(--code-bg);
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SF Mono", Menlo, monospace;
+  --shadow-pop: var(--shadow-pop);
+  --shadow-raised: var(--shadow-raised);
+  --shadow-float: var(--shadow-float);
+}
+
+@theme {
+  --radius-control: 8px;
+  --radius-well: 12px;
+  --radius-pane: 16px;
+  --radius-sheet: 20px;
+  --ease-out-soft: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Surfaces. Only glass-float blurs what is behind it. */
+@utility glass-pane {
+  background-color: var(--pane-bg);
+  box-shadow: var(--edge-light);
+}
+@utility glass-raised {
+  background-color: var(--raised-bg);
+  box-shadow: var(--edge-light), var(--shadow-raised);
+}
+@utility glass-float {
+  background-color: var(--float-bg);
+  -webkit-backdrop-filter: var(--float-filter);
+  backdrop-filter: var(--float-filter);
+  box-shadow: var(--edge-light), var(--shadow-float);
+}
+@utility well {
+  background-color: var(--well);
+}
+/* Code, diffs, tool output: the reader's chosen code size (Appearance → Reading code). */
+@utility code-text {
+  font-family: var(--font-mono);
+  font-size: var(--code-size);
+  line-height: var(--code-leading);
+}
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+  }
+  body {
+    background-color: var(--field-base);
+    background-image: var(--field);
+    background-repeat: no-repeat;
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    overscroll-behavior: none;
+  }
+  ::selection {
+    background: var(--selection);
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: default;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+}
+
+/* Conversation typography (assistant markdown). */
+.prose-chat {
+  font-size: 15px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.prose-chat > * + * {
+  margin-top: 0.75em;
+}
+.prose-chat h1,
+.prose-chat h2,
+.prose-chat h3,
+.prose-chat h4 {
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  margin-top: 1.25em;
+}
+.prose-chat h1 {
+  font-size: 1.3em;
+}
+.prose-chat h2 {
+  font-size: 1.15em;
+}
+.prose-chat h3,
+.prose-chat h4 {
+  font-size: 1em;
+}
+.prose-chat ul,
+.prose-chat ol {
+  padding-left: 1.4em;
+}
+.prose-chat ul {
+  list-style: disc;
+}
+.prose-chat ol {
+  list-style: decimal;
+}
+.prose-chat li + li {
+  margin-top: 0.25em;
+}
+.prose-chat a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+.prose-chat blockquote {
+  border-left: 2px solid var(--line-strong);
+  padding-left: 0.9em;
+  color: var(--fg-muted);
+}
+.prose-chat :not(pre) > code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0.1em 0.35em;
+}
+.prose-chat table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.93em;
+  display: block;
+  overflow-x: auto;
+}
+.prose-chat th,
+.prose-chat td {
+  border: 1px solid var(--line);
+  padding: 0.35em 0.65em;
+  text-align: left;
+}
+.prose-chat th {
+  background: var(--subtle);
+  font-weight: 600;
+}
+.prose-chat hr {
+  border-color: var(--line);
+}
+
+/* In the transcript, a fenced code block widens from the prose column to the code column
+   (each transcript row is an inline-size container, so 100cqw is the row's width). */
+.prose-transcript > .code-breakout {
+  margin-inline: calc((100% - min(100cqw, var(--code-col))) / 2);
+}
+
+/* A tool call brought into view from the session panel (lib/session-ui.ts). */
+[data-tool-id][data-revealed] {
+  border-radius: var(--radius-control);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Shiki output: tokens carry light/dark colours as CSS variables. */
+.shiki,
+.shiki span {
+  color: var(--shiki-light);
+  background-color: transparent !important;
+}
+[data-theme="dark"] .shiki,
+[data-theme="dark"] .shiki span {
+  color: var(--shiki-dark);
+}
+
+/* Subtle "working" shimmer for the running indicator text. */
+@keyframes shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+.text-shimmer {
+  background: linear-gradient(90deg, var(--fg-faint) 25%, var(--fg) 50%, var(--fg-faint) 75%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer 2.2s linear infinite;
+}
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+.animate-pulse-dot {
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+/* Entrance for dialogs, toasts and popovers. */
+@keyframes enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+}
+.animate-in {
+  animation: enter 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+/* The phone drawer slides in from the edge it is attached to. */
+@keyframes drawer-in {
+  from {
+    opacity: 0.6;
+    transform: translateX(-16px);
+  }
+}
+.animate-drawer {
+  animation: drawer-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+/* While a splitter is dragged: no text selection, one cursor everywhere (components/layout/splitter.tsx). */
+html[data-resizing] {
+  user-select: none;
+}
+html[data-resizing="vertical"] * {
+  cursor: col-resize !important;
+}
+html[data-resizing="horizontal"] * {
+  cursor: row-resize !important;
+}
+/* The one lit signal (lib/signal.ts): a line along the top of the conversation in the colour of
+   what the session needs. Decorative: the header says the same in words. */
+@keyframes breathe {
+  50% {
+    opacity: 0.35;
+  }
+}
+.signal-edge {
+  height: 2px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.signal-edge[data-signal] {
+  opacity: 1;
+  background: linear-gradient(90deg, transparent, var(--sig) 30%, var(--sig) 70%, transparent);
+  box-shadow: 0 0 12px 0 color-mix(in srgb, var(--sig) 55%, transparent);
+}
+.signal-edge[data-signal="working"] {
+  --sig: var(--working);
+  animation: breathe 2.4s ease-in-out infinite;
+}
+.signal-edge[data-signal="needs-you"] {
+  --sig: var(--warn);
+}
+.signal-edge[data-signal="error"] {
+  --sig: var(--danger);
+}
+/* Loading placeholders. */
+@keyframes skeleton {
+  50% {
+    opacity: 0.55;
+  }
+}
+.skeleton {
+  background: var(--press);
+  border-radius: 6px;
+  animation: skeleton 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .text-shimmer {
+    animation: none;
+    color: var(--fg-muted);
+    background: none;
+  }
+  .animate-pulse-dot,
+  .signal-edge {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+.xterm {
+  padding: 8px 10px;
+  height: 100%;
+}
+/* xterm.css paints its viewport black, and the viewport covers the padding above: let the
+   terminal's well show through instead (a black frame around a light terminal otherwise). */
+.xterm .xterm-viewport {
+  background-color: transparent !important;
+}
+/* A utility (not plain CSS), so screen-shape variants can override it. */
+@utility safe-bottom {
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}

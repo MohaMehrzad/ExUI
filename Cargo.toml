@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cui-protocol",
+    "crates/cui-engine",
+    "crates/cui-server",
+    "crates/cui-app",
+    "tools/fake-claude",
+]
+
+[workspace.package]
+version = "0.4.6"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[workspace.dependencies]
+cui-protocol = { path = "crates/cui-protocol" }
+cui-engine = { path = "crates/cui-engine" }
+cui-server = { path = "crates/cui-server" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+futures-util = "0.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+uuid = { version = "1.29", features = ["v4", "serde"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+notify = "9"
+portable-pty = "0.9"
+libc = "0.2"
+dirs = "6"
+sha2 = "0.10"
+# Already in the build through rustls; used directly for Web Push (ECDH, HKDF, AES-GCM, ES256).
+ring = "0.17"
+base64 = "0.22"
+rand = "0.9"
+bytes = "1"
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+tower = "0.5"
+rust-embed = { version = "8.14", features = ["mime-guess"] }
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+tokio-tungstenite = "0.30"
+clap = { version = "4", features = ["derive", "env"] }
+ts-rs = { version = "12", features = ["serde-json-impl"] }
+trash = { version = "5.4", default-features = false }
+ignore = "0.4"
+async-trait = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

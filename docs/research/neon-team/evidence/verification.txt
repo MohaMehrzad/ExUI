@@ -1,0 +1,17 @@
+ExUI team research • 23 Dec 2026 • Local checks only
+
+The running server reported ExUI 0.3.1, build 6aad50584cee. The release and installed executable both hashed to cb851f6d99419740873a5211ff64e8dde4d84a1a23af17c9d4b6d29293aae615. Source and build inputs are listed in sources.sha256. There was no Git revision in this checkout.
+
+Catalog discovery used Codex CLI 0.179.0 app-server initialize, initialized and model/list with limit 100. No next cursor. Only visible IDs and effort names were saved. Antigravity CLI 1.6.3 agy models returned 23 IDs, 21 direct variants and two native planner presets. No hosted assignments were issued by these probes. No billing settings were modified.
+
+The sample used the active ExUI SQLite database in mode=ro with PRAGMA query_only=ON. sample.sql returns counts only. The distinct-session count for the whole snapshot was checked independently of the counts per phase. The history covers two chats. The current Neon-led request is separate. Explicit @file sharing and text quoted in requests or answers are distinct.
+
+probe.mjs with EXUI_CODEX_BIN and TMPDIR=/tmp • measured three cases in an isolated application with mocked inference. The second run produced the same JSON byte for byte. It did not touch the live service. See result.json.
+
+Node 24.12.0
+node check.cjs • passed catalog snapshot consistency, reachability of all 74 direct choices in the reference rules, unsupported settings, both leads, effort isolation, handoff sequencing, blocked tasks and roster uniqueness.
+node stress.mjs • 512 deterministic graph runs with synthetic time. Repeated output matched stress.json exactly.
+node project-memory.mjs • 21 deterministic reference policy checks. Repeated output matched memory-results.json exactly.
+These checks do not model actual inference, persistent storage, external side effects or provider throughput.
+
+Playwright CLI 0.1.27 with Chrome • served only this study on a disposable loopback port. Ran playwright-cli run-code --filename=evidence/ui-check.js from the study with the prototype loaded. The final run passed 44 assertions across 390 × 900 and 1360 × 900 with zero console errors and zero warnings. Inspected the study at desktop and mobile widths, checked its contents anchors, and followed its link to the lab. The browser session and disposable server were stopped. The file URL launch path was not exercised because Playwright CLI blocks that protocol. Both HTML pages embed their own scripts or styles for offline viewing.

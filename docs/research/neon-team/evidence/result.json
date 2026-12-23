@@ -1,0 +1,120 @@
+{
+  "version": "0.3.1",
+  "fixture": "Local ExUI release, real Codex CLI, loopback Responses mock and synthetic Antigravity CLI",
+  "observations": [
+    {
+      "which": "BLOCKED",
+      "phase": "complete",
+      "lead": "neon",
+      "producer": "gpt-6.3-astra",
+      "tools": 0,
+      "sharedFiles": 0,
+      "producerState": "done",
+      "warningCount": 0,
+      "syntheticPayload": null,
+      "savedReportBytes": 32,
+      "recipients": [
+        {
+          "stage": "workspace",
+          "model": "gpt-6.3-astra",
+          "sawBlocked": true,
+          "sawStart": false,
+          "sawEnd": false,
+          "sawClipping": false
+        },
+        {
+          "stage": "review",
+          "model": "gemini-4-neon-xhigh",
+          "sawBlocked": true,
+          "sawStart": false,
+          "sawEnd": false,
+          "sawClipping": false
+        }
+      ]
+    },
+    {
+      "which": "SHORT",
+      "phase": "complete",
+      "lead": "neon",
+      "producer": "gpt-6.3-astra",
+      "tools": 0,
+      "sharedFiles": 0,
+      "producerState": "done",
+      "warningCount": 0,
+      "syntheticPayload": {
+        "which": "SHORT",
+        "bytes": 40,
+        "sentEnd": true
+      },
+      "savedReportBytes": 40,
+      "recipients": [
+        {
+          "stage": "specialist",
+          "model": "claude-opus-5-5-high",
+          "sawBlocked": false,
+          "sawStart": true,
+          "sawEnd": true,
+          "sawClipping": false
+        },
+        {
+          "stage": "workspace",
+          "model": "gpt-6.3-astra",
+          "sawBlocked": false,
+          "sawStart": true,
+          "sawEnd": true,
+          "sawClipping": false
+        },
+        {
+          "stage": "review",
+          "model": "gemini-4-neon-xhigh",
+          "sawBlocked": false,
+          "sawStart": true,
+          "sawEnd": true,
+          "sawClipping": false
+        }
+      ]
+    },
+    {
+      "which": "LONG",
+      "phase": "complete",
+      "lead": "neon",
+      "producer": "gpt-6.3-astra",
+      "tools": 0,
+      "sharedFiles": 0,
+      "producerState": "done",
+      "warningCount": 0,
+      "syntheticPayload": {
+        "which": "LONG",
+        "bytes": 12520,
+        "sentEnd": true
+      },
+      "savedReportBytes": 12303,
+      "recipients": [
+        {
+          "stage": "specialist",
+          "model": "claude-opus-5-5-high",
+          "sawBlocked": false,
+          "sawStart": true,
+          "sawEnd": false,
+          "sawClipping": true
+        },
+        {
+          "stage": "workspace",
+          "model": "gpt-6.3-astra",
+          "sawBlocked": false,
+          "sawStart": true,
+          "sawEnd": false,
+          "sawClipping": true
+        },
+        {
+          "stage": "review",
+          "model": "gemini-4-neon-xhigh",
+          "sawBlocked": false,
+          "sawStart": true,
+          "sawEnd": false,
+          "sawClipping": true
+        }
+      ]
+    }
+  ]
+}

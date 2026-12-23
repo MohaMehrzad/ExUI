@@ -1,0 +1,54 @@
+{
+  "scope": "Offline reference policy with synthetic facts and simulated providers.",
+  "limits": "Assumes trusted source labels, revision tracking and complete provenance. No disk, network, secret detection, real concurrency or model behavior tested.",
+  "checksPassed": 21,
+  "passed": [
+    "ChatGPT receives the approved fact and a fully eligible summary",
+    "Antigravity receives the approved fact and a fully eligible summary",
+    "other profile blocks origin and descendants",
+    "other project blocks origin and descendants",
+    "other checkout blocks origin and descendants",
+    "foreign source blocks origin and descendants",
+    "expired at dispatch blocks origin and descendants",
+    "changed source blocks origin and descendants",
+    "missing source blocks origin and descendants",
+    "private notebook blocks origin and descendants",
+    "pending approval blocks origin and descendants",
+    "deleted record blocks origin and descendants",
+    "untrusted content blocks origin and descendants",
+    "instruction record blocks origin and descendants",
+    "revision replaced blocks origin and descendants",
+    "consent revoked blocks origin and descendants",
+    "policy changed and re-enabled blocks origin and descendants",
+    "mixed lineage cannot broaden a grant",
+    "cycle, missing parent and empty lineage are withheld",
+    "two writers on revision one yield one proposal and a conflict",
+    "a late write cannot resurrect a tombstone"
+  ],
+  "examples": {
+    "ChatGPT": [
+      {
+        "id": "theme",
+        "revision": 1,
+        "quotedData": "Test builds use the blue theme."
+      },
+      {
+        "id": "summary",
+        "revision": 1,
+        "quotedData": "Use blue for test builds."
+      }
+    ],
+    "Antigravity": [
+      {
+        "id": "theme",
+        "revision": 1,
+        "quotedData": "Test builds use the blue theme."
+      },
+      {
+        "id": "summary",
+        "revision": 1,
+        "quotedData": "Use blue for test builds."
+      }
+    ]
+  }
+}

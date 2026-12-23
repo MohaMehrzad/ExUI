@@ -1,0 +1,67 @@
+# The same gate as locally (make check + make test + the E2E suite), on every push to main and every
+# pull request. macOS only: ExUI is a Mac app (FSEvents, caffeinate, launchd, the macOS Trash).
+# Nothing here calls the real Codex CLI or spends API quota: the tests run against fake-claude.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      # The project's Rust (Cargo.toml rust-version): newer releases add lints that would fail
+      # make check on code that passes locally.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install web dependencies
+        run: cd web && pnpm install --frozen-lockfile
+
+      - name: Format and lints (rustfmt, clippy -D warnings)
+        run: make check
+
+      - name: Unit and integration tests (Rust, typecheck, ESLint, Vitest)
+        run: make test
+
+      - name: Release build (web export embedded in the binary) and fake-claude
+        run: |
+          make bundle
+          cargo build --locked --release -p fake-claude
+
+      - name: Check signed launcher and saved workspace across restart
+        run: node scripts/lifecycle.mjs --bundle
+
+      - name: End-to-end tests (Playwright on the runner's Google Chrome)
+        run: cd web && pnpm e2e
+
+      - name: Keep Playwright traces of failed tests
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-traces
+          path: web/test-results/
+          retention-days: 7
