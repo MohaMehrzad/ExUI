@@ -1,0 +1,78 @@
+# Changelog
+
+All notable changes to ExUI are documented in this file.
+
+## [0.4.6] — 2026-12-23
+
+### Added
+- Adaptive `prefer_acp` circuit-breaker (10-minute window) in provider admission so Antigravity requests switch directly to `agy acp` after a pre-egress `stream-json` startup fallback.
+- Dedicated `STREAM_JSON_INIT_TIMEOUT` (15s) and `ACP_INIT_TIMEOUT` (35s) startup budgets with a fresh 185s inference timeout after fallback.
+
+### Changed
+- Completed `request_changes` review tasks now display calmly as **Changes requested** with a **Review findings** banner (`Blocked: 0`) instead of appearing as blocked/failed assignments.
+- Initial `agy models` discovery timeout lowered to 12s (final retry 30s), with automatic fallback to `probe_models_via_acp` marking ACP preferred when it rescues discovery.
+- Added automated macOS Apple Silicon GitHub Release workflow, `CONTRIBUTING.md`, `CHANGELOG.md`, and issue/PR templates.
+
+## [0.4.5] — 2026-12-23
+
+### Fixed
+- Classified transient pre-`init` Antigravity `503` startup responses (where `agy --no-server` falsely reported models as unrecognized) as retriable startup failures instead of non-retriable rejections.
+- Added automatic pre-egress fallback from `stream-json` to `agy acp` in both advisor dispatch and workspace execution, with retry backoff.
+
+## [0.4.4] — 2026-12-23
+
+### Added
+- Persistent warm `WorkspaceSession` per turn reusing a single isolated `agy` process across workspace tool steps for both `stream-json` and `acp`.
+- Separated transport retry budgets (2 retries) from JSON-format retry budgets (1 retry) and surfaced receipt error details and failed elapsed time in the Team report timeline.
+
+### Fixed
+- Reduced false positives in Project Memory secret guards (`reasoning_token:`, `max_output_token:`, `cancel_token:`, `Authorization: ...`, `bearer authentication`) while retaining real-secret and canary rejections.
+- Kept dependent `review` tasks runnable when at least one producer succeeds (recording `blockedDependencies` metadata) instead of cascade-blocking.
+- Added transient 503/stall classification, bounded non-blocking stderr draining, and `text_delta` stream fallback.
+
+## [0.4.3] — 2026-12-23
+
+### Added
+- Inline image attachment support for Google Antigravity (`agy acp` `image` content blocks) in both direct chat and Agent Teams, plus native Codex `input_image` forwarding and persistence.
+- Enabled image uploads in the composer across GPT, Gemini, and Claude models, including image-only requests.
+- `probe_models_via_acp` discovery fallback when `agy models` fails.
+
+### Fixed
+- Skipped redundant mid-turn `agy models` discovery after planning (`Catalog::refresh_executor_after_plan`).
+- Added graceful degradation for optional verification steps and automatic synthesis retry.
+
+## [0.4.2] — 2026-12-23
+
+### Added
+- Direct chat model selector beside the permission mode supporting Gemini, Claude (via Antigravity), and GPT (via Codex), defaulting to **Neon XHigh** when Antigravity is installed.
+- One-message **GPT-6.3-Astra** override at Extra high or above for difficult workspace requests.
+
+## [0.4.0] — 2026-12-23
+
+### Added
+- **Neon XHigh** default Agent Team lead with task DAG scheduling, dependency forwarding, and independent cross-family review.
+- **Role Directory** with 100 or 1,000 specialties across 10 departments.
+- **Call Timeline** tracking planning, specialist attempts, consultations, and synthesis.
+- Opt-in **Shared Project Memory** with anchored file digests, expiry, secret-guard filtering, and staleness detection.
+
+## [0.3.1] — 2026-12-22
+
+### Added
+- **Claude Opus 5.5** and **Claude Sonnet 5.5** (Low, Medium, High) specialists through the Google Antigravity sign-in alongside Gemini and GPT.
+- Separate five-hour and weekly quota tracking for Gemini and Claude Antigravity groups.
+
+## [0.3.0] — 2026-12-22
+
+### Added
+- **Agent Teams** orchestration with **Astra 6.3** and **Neon XHigh** leads, parallel execution for up to six specialists, team reports, usefulness ratings, and Markdown export.
+
+## [0.2.0] — 2026-12-21
+
+### Added
+- Signed automatic **ExUI updates** (`Control Center → Advanced → ExUI updates`) with Ed25519 manifest verification, idle gating, `app.db` snapshots, and automatic startup rollback.
+
+## [0.1.0] — 2026-12-19
+
+### Added
+- Initial macOS local workspace for Codex CLI with single self-contained Rust binary and embedded Next.js UI.
+- Live quota usage bar and burn-rate reset forecasting, model-specific reasoning effort controls, Rewind file change previews, Try Several Ways parallel Git worktrees, Control Center, interactive terminal, and remote device pairing.

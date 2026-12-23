@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security & Trust Model
+    url: https://github.com/MohaMehrzad/ExUI/blob/main/docs/SECURITY.md
+    about: Review security boundaries and data-sharing disclosures before opening a public issue.

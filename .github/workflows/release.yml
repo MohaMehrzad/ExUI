@@ -1,0 +1,78 @@
+# Builds a clean, path-remapped macOS Apple Silicon app bundle and publishes it to the
+# GitHub Release for any pushed version tag (v*.*.*) or manual workflow dispatch.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and upload (e.g. v0.4.6)"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  macos-arm64:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build signed macOS Apple Silicon bundle
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ runner.temp }}=/tmp --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=/Users/runner=/home/builder"
+        run: make bundle
+
+      - name: Verify bundle version, signature, and archive
+        run: |
+          EXPECTED="${TAG#v}"
+          ACTUAL="$(./ExUI.app/Contents/MacOS/ExUI --version | awk '{print $2}')"
+          echo "Expected version: ${EXPECTED}, actual version: ${ACTUAL}"
+          test "$ACTUAL" = "$EXPECTED"
+          /usr/bin/codesign --verify --strict --verbose ./ExUI.app
+          ARCH="$(/usr/bin/lipo -archs ./ExUI.app/Contents/MacOS/ExUI)"
+          echo "Bundle arch: ${ARCH}"
+          test "$ARCH" = "arm64"
+          ARCHIVE="ExUI-${TAG}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent ExUI.app "$ARCHIVE"
+          shasum -a 256 "$ARCHIVE" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload release assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ARCHIVE="ExUI-${TAG}-macos-arm64.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARCHIVE" SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$ARCHIVE" SHA256SUMS.txt --title "ExUI ${TAG}" --generate-notes
+          fi
