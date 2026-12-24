@@ -1,10 +1,9 @@
-//! Codex app-server v2 over private stdio. Only normalized events reach browsers.
-//! Each process owns exactly one primary thread and never replays a failed turn.
-mod antigravity;
+//! Codex app-server v2 over private stdio with a native Antigravity (`agy acp`)
+//! peer runtime and cross-engine continuity ledger. Only normalized events reach browsers.
 mod approvals;
 mod events;
 mod teams;
-use super::{StartSpec, Target, rewind, session::MAX_LINE_BYTES};
+use super::{StartSpec, Target, agy, continuity, rewind, session::MAX_LINE_BYTES};
 use crate::control::usage::UsageStream;
 use crate::store::Db;
 use anyhow::{Context, Result, bail, ensure};
@@ -13,7 +12,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-pub(super) use teams::next_team;
+pub(in crate::claude) use teams::{BridgeEvent, next_event};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdout};
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -166,7 +165,6 @@ impl Settings {
     }
 }
 enum Request {
-    WorkspaceStart(String),
     WorkspaceSave(Value),
     Control(String),
     Settings(String, Settings),
@@ -174,13 +172,28 @@ enum Request {
     Steer(String),
     Compact(String),
 }
+#[derive(Default)]
+struct CodexTurnCapture {
+    model: String,
+    was_team: bool,
+    user_prompt: String,
+    had_images: bool,
+    files_changed: Vec<continuity::FileChangeSummary>,
+    commands_run: Vec<continuity::CommandSummary>,
+    assistant_answer: String,
+}
 pub struct Bridge {
     pub id: String,
     providers: crate::team::Providers,
     team: Option<teams::Turn>,
     previous_team: Option<Value>,
-    previous_direct: Option<teams::DirectExchange>,
     team_context: bool,
+    continuity_injected: bool,
+    agy: Option<agy::AgyRuntime>,
+    agy_active: bool,
+    ledger: continuity::SessionLedger,
+    rollout_path: Option<PathBuf>,
+    codex_capture: Option<CodexTurnCapture>,
     db: Db,
     cwd: PathBuf,
     version: String,
@@ -242,9 +255,18 @@ impl Bridge {
     pub(super) fn busy_for_update(&self) -> bool {
         self.starting
             || self.active.is_some()
+            || self.agy_active
+            || self.agy.as_ref().is_some_and(agy::AgyRuntime::is_busy)
             || !self.pending.is_empty()
             || !self.queue.is_empty()
             || self.changing_settings()
+    }
+
+    pub(in crate::claude) async fn shutdown(&mut self) {
+        self.cancel_team_job();
+        if let Some(rt) = self.agy.take() {
+            rt.close().await;
+        }
     }
 
     pub async fn connect(
@@ -372,17 +394,34 @@ impl Bridge {
             .await?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let rollout_path = result["thread"]["path"].as_str().map(PathBuf::from);
         let (team_context, previous) =
             crate::team::previous(&db, &id, result["thread"]["path"].as_str()).await?;
         let previous_team = previous.as_ref().and_then(teams::brief);
-        let previous_direct = previous.as_ref().and_then(teams::DirectExchange::from_run);
+        let ledger = match &spec.target {
+            Target::Resume { session_id } => {
+                continuity::SessionLedger::load(&db, session_id).await?
+            }
+            Target::Fork { from, at, .. } => {
+                let parent = continuity::SessionLedger::load(&db, from).await?;
+                let forked = parent.fork_before(at.as_deref());
+                let _ = forked.save(&db, &id).await;
+                forked
+            }
+            Target::New { .. } => continuity::SessionLedger::default(),
+        };
         Ok(Self {
             id,
             providers,
             team: None,
             previous_team,
-            previous_direct,
             team_context,
+            continuity_injected: false,
+            agy: None,
+            agy_active: false,
+            ledger,
+            rollout_path,
+            codex_capture: None,
             db,
             skills,
             models,
@@ -436,9 +475,6 @@ impl Bridge {
         if !steer && m.get("team").is_some() {
             return self.begin_team(m);
         }
-        if self.team.is_none() {
-            self.previous_direct = None;
-        }
         let id = text(&m["uuid"]).to_owned();
         let content = &m["message"]["content"];
         let input = if let Some(t) = content.as_str() {
@@ -449,6 +485,29 @@ impl Bridge {
                 _=>json!({"type":"text","text":b["text"],"text_elements":[]}),
             }).collect()
         };
+        if !steer {
+            let prompt_text = if let Some(s) = content.as_str() {
+                s.to_owned()
+            } else {
+                array(content)
+                    .iter()
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let had_images = array(content).iter().any(|b| b["type"] == "image");
+            let active_model = self
+                .team
+                .as_ref()
+                .map_or_else(|| self.settings.model.clone(), |t| t.run.executor.clone());
+            self.codex_capture = Some(CodexTurnCapture {
+                model: active_model,
+                was_team: self.team.as_ref().is_some_and(|t| t.run.bypass.is_none()),
+                user_prompt: prompt_text,
+                had_images,
+                ..Default::default()
+            });
+        }
         let cmd = text(content).trim();
         let action = if steer {
             if let Some(t) = &mut self.team {
@@ -524,6 +583,7 @@ impl Bridge {
         if self.changing_settings()
             || self.starting
             || self.active.is_some()
+            || self.agy_active
             || !self.pending.is_empty()
         {
             return vec![];
@@ -537,9 +597,10 @@ impl Bridge {
         let id = text(&m["uuid"]).to_owned();
         // An explicitly selected team always gets its own turn, even at the head of the queue.
         if self.active.is_some()
+            && !self.agy_active
             && m["priority"] == "now"
             && m.get("team").is_none()
-            && self.team.as_ref().is_none_or(|t| t.workspace.is_none())
+            && self.team.as_ref().is_none_or(|t| !t.agy_turn)
             && !self
                 .requests
                 .values()
@@ -549,6 +610,7 @@ impl Bridge {
         }
         if !self.changing_settings()
             && self.active.is_none()
+            && !self.agy_active
             && !self.starting
             && self.pending.is_empty()
         {
@@ -574,7 +636,7 @@ impl Bridge {
         };
         match text(&v["type"]) {
             "user" => self.enqueue(v),
-            "control_response" => self.answer(&v["response"]),
+            "control_response" => self.answer(&v["response"]).await,
             _ => self.control(text(&v["request_id"]), &v["request"]).await,
         }
     }
@@ -609,6 +671,23 @@ impl Bridge {
             }
             "interrupt" => {
                 let mut out = vec![];
+                if p["cancel_queued"] == true {
+                    for m in self.queue.drain(..) {
+                        out.push(lifecycle(text(&m["uuid"]), "cancelled"));
+                    }
+                }
+                if self.agy_active {
+                    self.cancel_team_job();
+                    if let Some(rt) = &mut self.agy {
+                        for ev in rt.cancel_turn().await {
+                            if let agy::AgyEvent::Ui(v) = ev {
+                                out.push(Ui(v));
+                            }
+                        }
+                    }
+                    out.push(ok());
+                    return out;
+                }
                 if self.team.is_some() {
                     self.cancel_team_job();
                     if self.active.is_none()
@@ -622,11 +701,6 @@ impl Bridge {
                         out.extend(self.cancel_queue());
                         out.push(ok());
                         return out;
-                    }
-                }
-                if p["cancel_queued"] == true {
-                    for m in self.queue.drain(..) {
-                        out.push(lifecycle(text(&m["uuid"]), "cancelled"));
                     }
                 }
                 if self
@@ -663,6 +737,7 @@ impl Bridge {
                 if self.changing_settings()
                     || self.starting
                     || self.active.is_some()
+                    || self.agy_active
                     || !self.pending.is_empty()
                 {
                     return vec![reply(

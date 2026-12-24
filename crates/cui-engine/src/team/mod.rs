@@ -16,9 +16,7 @@ mod workforce;
 pub use catalog::{AntigravityCatalog, GoogleModel, QuotaWindow};
 pub(crate) use dispatch::{findings, reports};
 pub(crate) use orchestration::{Job, ReviewContext, StageOutput, Update};
-pub(crate) use providers::{
-    FailureKind, Providers, WorkspaceSession, failure_kind, unwrap_json_fence,
-};
+pub(crate) use providers::Providers;
 pub use reports::{Performance, TeamRating, decorate, performance, rate};
 pub(crate) use reports::{begin_workspace, interrupted, previous, save};
 pub(crate) use routing::Catalog;
@@ -37,6 +35,10 @@ pub const ASTRA: &str = "gpt-6.3-astra";
 pub const SOL: &str = "gpt-6.2-sol";
 pub const NEON: &str = "gemini-4-neon-xhigh";
 pub const MAX_WORKERS: usize = 6;
+
+pub(crate) fn is_direct_antigravity_model(id: &str) -> bool {
+    catalog::direct_google(id)
+}
 
 pub(crate) fn final_answer(item: &serde_json::Value) -> bool {
     item["phase"].is_null() || item["phase"] == "final_answer"

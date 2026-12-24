@@ -84,7 +84,8 @@ impl Engine {
         let locks = SessionLocks::default();
         let workspaces = Workspaces::new(app_db.clone(), paths.clone());
         let sessions = SessionManager::new(app_db.clone(), env, claude_bin, locks.clone())
-            .with_workspaces(workspaces.clone());
+            .with_workspaces(workspaces.clone())
+            .with_agy_sessions_dir(paths.agy_sessions_dir());
         match sessions.sweep_orphans().await {
             Ok(n) if n > 0 => {
                 tracing::warn!(killed = n, "cleaned up processes from a previous run")
@@ -94,7 +95,8 @@ impl Engine {
         }
         sessions.spawn_idle_reaper(claude::manager::DEFAULT_IDLE_TIMEOUT);
 
-        let indexer = Indexer::new(index_db, paths.projects_dir());
+        let indexer =
+            Indexer::new(index_db, paths.projects_dir()).with_extra_dir(paths.agy_sessions_dir());
         let (sessions_changed, _) = broadcast::channel(256);
         let control = build_control(&paths, &sessions, &app_db);
         let (config_changed, _) = broadcast::channel(256);

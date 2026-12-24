@@ -93,13 +93,15 @@ impl Job {
                     );
                 }
                 let direct = run.options.workspace_only == Some(true);
+                let explicit_solo = run.options.direct_chat == Some(true);
                 ensure!(
-                    (direct
-                        && run
-                            .options
-                            .workspace
-                            .as_ref()
-                            .is_none_or(|w| !w.is_antigravity()))
+                    explicit_solo
+                        || (direct
+                            && run
+                                .options
+                                .workspace
+                                .as_ref()
+                                .is_none_or(|w| !w.is_antigravity()))
                         || memory::safe_text(&prompt),
                     "The team request may include credentials. Remove them or use solo."
                 );

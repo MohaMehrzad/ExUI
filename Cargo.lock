@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "cui-app"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "cui-engine"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "cui-protocol"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "cui-server"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "fake-claude"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "serde_json",
  "toml_edit",

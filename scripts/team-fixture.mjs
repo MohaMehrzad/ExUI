@@ -53,6 +53,10 @@ function respond(scratch, model, prompt, schema, tools, transport, effort = null
     ...(pid != null ? { pid } : {}),
     ...(which.startsWith("SOLO") ? { priorDirect: prompt.includes("previousDirectTurn"), sawPriorAnswer: prompt.includes("local direct reply for SOLOFIRST") } : {}),
     ...(which === "BRANCHPROBE" ? { branchMessages: [...prompt.matchAll(/EXUI-TEAM-([A-Z]+)/g)].map(m => m[1]) } : {}),
+    hasContinuity: prompt.includes("<exui_chat_continuity>"),
+    sawAgyEdit: prompt.includes("exui-check.txt"),
+    sawPriorGpt: prompt.includes("EXUI-TEAM-GPTDIRECT"),
+    sawPriorNeon: prompt.includes("EXUI-TEAM-NEONDIRECT"),
     hasToolOutput: /"type"\s*:\s*"(?:function_call_output|custom_tool_call_output)"/.test(prompt.replaceAll('\\"', '"')),
     sawEnd: prompt.includes("FINAL-ARTIFACT-MARKER"),
     hasPatch: prompt.includes("diff --git") && prompt.includes("Synthetic local test"),
@@ -139,42 +143,164 @@ export async function antigravityFixture() {
   }
   if (args.includes("acp")) {
     if (existsSync(join(process.env.HOME, "offline-fixture"))) process.exit(1);
-    assert(args.includes("--sandbox") && args.includes("--settings"));
-    assert(JSON.parse(arg("--settings")).permissions.deny.includes("write_file(*)"));
+    assert(args.includes("--sandbox"));
+    const isAdvisor = args.includes("--settings");
+    if (isAdvisor) {
+      assert(JSON.parse(arg("--settings")).permissions.deny.includes("write_file(*)"));
+    }
     let model = neon;
+    let mode = "default";
+    let sid = isAdvisor ? "acp-1" : `acp-ws-${process.pid}`;
+    let loadedExisting = false;
     let sessionHasReport = false;
-    for await (const line of createInterface({ input: process.stdin })) {
-      const msg = JSON.parse(line);
+    const rl = createInterface({ input: process.stdin });
+    const iter = rl[Symbol.asyncIterator]();
+    const nextMsg = async () => {
+      const n = await iter.next();
+      return n.done ? null : JSON.parse(n.value);
+    };
+    while (true) {
+      const msg = await nextMsg();
+      if (!msg) break;
       if (msg.method === "initialize") {
-        emit({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } } });
+        emit({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { version: "1.6.4-fixture" }, agentCapabilities: { promptCapabilities: { image: true } } } });
       } else if (msg.method === "session/new") {
-        emit({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-1", models: { availableModels: googleModels.map(([modelId, name]) => ({ modelId, name })) } } });
+        emit({ jsonrpc: "2.0", id: msg.id, result: {
+          sessionId: sid,
+          models: { currentModelId: model, availableModels: googleModels.map(([modelId, name]) => ({ modelId, name })) },
+          modes: { currentModeId: mode },
+        } });
+      } else if (msg.method === "session/load") {
+        sid = msg.params.sessionId || sid;
+        loadedExisting = true;
+        emit({ jsonrpc: "2.0", id: msg.id, result: {
+          sessionId: sid,
+          models: { currentModelId: model, availableModels: googleModels.map(([modelId, name]) => ({ modelId, name })) },
+          modes: { currentModeId: mode },
+        } });
       } else if (msg.method === "session/set_model") {
         model = msg.params.modelId;
         emit({ jsonrpc: "2.0", id: msg.id, result: {} });
       } else if (msg.method === "session/set_mode") {
-        assert.equal(msg.params.modeId, "plan");
+        if (isAdvisor) assert.equal(msg.params.modeId, "plan");
+        mode = msg.params.modeId;
         emit({ jsonrpc: "2.0", id: msg.id, result: {} });
       } else if (msg.method === "session/prompt") {
         const blocks = msg.params.prompt;
-        const textBlock = blocks.find((b) => b.type === "text")?.text ?? "";
+        const textBlocks = blocks.filter((b) => b.type === "text").map((b) => b.text ?? "");
+        const fullText = textBlocks.join("\n");
+        const userText = textBlocks.at(-1) ?? "";
         const hasImage = blocks.some((b) => b.type === "image" && typeof b.data === "string" && b.data.length > 0);
-        const schema = textBlock.includes("Return ONLY one valid JSON object")
-          ? JSON.parse(textBlock.split("Return ONLY one valid JSON object matching this exact JSON Schema (no markdown fences or commentary outside the JSON):\n")[1])
-          : null;
-        sessionHasReport = sessionHasReport || textBlock.includes("evidence from specialist");
-        const answer = respond(process.env.HOME, model, textBlock, schema, 0, "antigravity", null, sessionHasReport, process.pid);
-        const file = join(process.env.HOME, "team-routes.jsonl");
-        if (hasImage && existsSync(file)) {
-          const lines = readFileSync(file, "utf8").trim().split("\n");
-          const last = JSON.parse(lines.pop());
-          last.hasImage = true;
-          last.transport = "antigravity-acp";
-          writeFileSync(file, [...lines, JSON.stringify(last)].join("\n") + "\n", { mode: 0o600 });
+        if (isAdvisor) {
+          const schema = fullText.includes("Return ONLY one valid JSON object")
+            ? JSON.parse(fullText.split("Return ONLY one valid JSON object matching this exact JSON Schema (no markdown fences or commentary outside the JSON):\n")[1])
+            : null;
+          sessionHasReport = sessionHasReport || fullText.includes("evidence from specialist");
+          const answer = respond(process.env.HOME, model, fullText, schema, 0, "antigravity", null, sessionHasReport, process.pid);
+          const file = join(process.env.HOME, "team-routes.jsonl");
+          if (hasImage && existsSync(file)) {
+            const lines = readFileSync(file, "utf8").trim().split("\n");
+            const last = JSON.parse(lines.pop());
+            last.hasImage = true;
+            last.transport = "antigravity-acp";
+            writeFileSync(file, [...lines, JSON.stringify(last)].join("\n") + "\n", { mode: 0o600 });
+          }
+          const text = typeof answer === "string" ? answer : JSON.stringify(answer);
+          emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+          emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { totalTokens: 55 } } });
+        } else {
+          // Native workspace ACP execution (real tools, streaming, permissions, persistent session)
+          const which = userText.includes("Review the changes you made in this session")
+            ? "PANEL"
+            : scenario(userText) ?? scenario(fullText) ?? "DIRECT";
+          const hasTeamEvidence = fullText.includes("<exui_team_evidence>");
+          const hasReport = hasTeamEvidence && fullText.includes("evidence from specialist");
+          const meta = {
+            model,
+            stage: "workspace",
+            which,
+            tools: 0,
+            transport: "antigravity-acp",
+            effort: null,
+            pid: process.pid,
+            sessionId: sid,
+            loadedExisting,
+            hasImage,
+            hasContinuity: fullText.includes("<exui_chat_continuity>"),
+            sawPriorGpt: fullText.includes("EXUI-TEAM-GPTDIRECT") || fullText.includes("EXUI-TEAM-SOLOHARD"),
+            sawAgyEdit: fullText.includes("exui-check.txt"),
+            sawEnd: fullText.includes("FINAL-ARTIFACT-MARKER"),
+            hasMemory: fullText.includes("team-canary-cedar"),
+            hasObjection: fullText.includes("Validate the empty list regression"),
+            hasSecret: fullText.includes("withheld-canary-90"),
+            hasReport,
+            sawFile: fullText.includes("explicit team file evidence"),
+          };
+          appendFileSync(join(process.env.HOME, "team-routes.jsonl"), JSON.stringify(meta) + "\n", { mode: 0o600 });
+          if (which === "WORKSPACESTOP") {
+            emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working..." } } } });
+            while (true) {
+              const incoming = await nextMsg();
+              if (!incoming) return;
+              if (incoming.method === "session/cancel") {
+                emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled", usage: { totalTokens: 10 } } });
+                break;
+              }
+            }
+            continue;
+          }
+          if (which === "ACTION") {
+            const target = join(process.cwd(), "exui-check.txt");
+            writeFileSync(target, "Synthetic local test\n");
+            emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: {
+              sessionUpdate: "tool_call", toolCallId: "call_action_write", name: "write_file", kind: "edit",
+              status: "in_progress", rawInput: { Path: target, Content: "Synthetic local test\n" },
+            } } });
+            emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: {
+              sessionUpdate: "tool_call_update", toolCallId: "call_action_write", name: "write_file", kind: "edit",
+              status: "completed", rawInput: { Path: target, Content: "Synthetic local test\n" },
+              content: [{ type: "diff", path: target, oldText: null, newText: "Synthetic local test\n" }],
+            } } });
+          }
+          if (which === "APPROVE") {
+            emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: {
+              sessionUpdate: "tool_call", toolCallId: "call_approve_cmd", name: "run_command", kind: "execute",
+              status: "pending", title: "touch denied-sentinel.txt",
+              rawInput: { CommandLine: "touch denied-sentinel.txt", toolSummary: "Allow a test file in the temporary project?" },
+            } } });
+            emit({ jsonrpc: "2.0", id: "perm-1", method: "session/request_permission", params: {
+              sessionId: sid,
+              toolCall: {
+                toolCallId: "call_approve_cmd", name: "run_command", kind: "execute", title: "touch denied-sentinel.txt",
+                rawInput: { CommandLine: "touch denied-sentinel.txt", toolSummary: "Allow a test file in the temporary project?" },
+              },
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            } });
+            const permReply = await nextMsg();
+            const chosen = permReply?.result?.outcome?.optionId;
+            if (chosen === "allow") writeFileSync(join(process.cwd(), "denied-sentinel.txt"), "allowed\n");
+            emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: {
+              sessionUpdate: "tool_call_update", toolCallId: "call_approve_cmd", name: "run_command", kind: "execute",
+              status: chosen === "allow" ? "completed" : "failed",
+              rawInput: { CommandLine: "touch denied-sentinel.txt" },
+              rawOutput: { output: chosen === "allow" ? "created" : "Permission denied", exit_code: chosen === "allow" ? 0 : 1 },
+            } } });
+          }
+          const replyText = which === "PRIVATE"
+            ? '{"password":"withheld-canary-90"}'
+            : hasReport ? `verified workspace reply for ${which}` : `local direct reply for ${which}`;
+          emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: {
+            sessionUpdate: "usage_update", used: 1500, size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 1200, outputTokens: 300, totalTokens: 1500 } } },
+          } } });
+          emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: {
+            sessionUpdate: "agent_message_chunk", content: { type: "text", text: replyText },
+          } } });
+          emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { totalTokens: 1500 } } });
         }
-        const text = typeof answer === "string" ? answer : JSON.stringify(answer);
-        emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
-        emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { totalTokens: 55 } } });
       } else if (msg.method === "session/close") {
         emit({ jsonrpc: "2.0", id: msg.id, result: {} });
         return;

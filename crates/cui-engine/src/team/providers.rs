@@ -75,6 +75,14 @@ impl Providers {
         self.google.is_some()
     }
 
+    pub(crate) fn antigravity_bin(&self) -> Option<&Path> {
+        self.google.as_deref()
+    }
+
+    pub(crate) fn antigravity_env(&self) -> BTreeMap<String, String> {
+        (*self.env).clone()
+    }
+
     pub(super) fn mark_acp_preferred(&self) {
         self.pools.mark_acp_preferred();
     }
@@ -103,7 +111,9 @@ impl Providers {
     }
 
     pub(super) fn accepts_memory(&self) -> bool {
-        self.model_provider == "openai" || (cfg!(test) && self.model_provider == "fixture")
+        self.model_provider == "openai"
+            || self.model_provider == "antigravity"
+            || (cfg!(test) && self.model_provider == "fixture")
     }
 
     pub(crate) fn in_workspace(mut self, cwd: &Path, model_provider: &str) -> Self {
@@ -414,6 +424,7 @@ impl Providers {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) async fn workspace_step(
         &self,
         session: &mut Option<WorkspaceSession>,
@@ -1213,6 +1224,7 @@ async fn classify_startup_result(cli: &mut Lines, result: &Value) -> Failure {
     failure
 }
 
+#[cfg(test)]
 enum WorkspaceMode {
     StreamJson {
         cli: Lines,
@@ -1224,6 +1236,7 @@ enum WorkspaceMode {
     },
 }
 
+#[cfg(test)]
 pub(crate) struct WorkspaceSession {
     _dir: tempfile::TempDir,
     model: String,
@@ -1231,6 +1244,7 @@ pub(crate) struct WorkspaceSession {
     mode: WorkspaceMode,
 }
 
+#[cfg(test)]
 impl WorkspaceSession {
     fn is_alive(&mut self) -> bool {
         let cli = match &mut self.mode {

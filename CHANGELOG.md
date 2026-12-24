@@ -2,6 +2,17 @@
 
 All notable changes to ExUI are documented in this file.
 
+## [0.5.0] — 2026-12-24
+
+### Added
+- **Native Google Antigravity (`agy acp --stdio`) Runtime**: Antigravity now runs directly as a first-class persistent session peer alongside `codex app-server --stdio`, replacing the fake-Codex JSON loopback adapter (`antigravity.rs`). Delivers real token-by-token streaming (`agent_message_chunk`, `agent_thought_chunk`), native Antigravity tools (`run_command`, `read_file`, `edit_file`, `write_file`, search, MCP, skills), native inline base64 images, live `usage_update` context window metrics, interactive permission cards (`session/request_permission` → Allow / Allow Always / Deny), instant graceful `session/cancel`, and persistent `session/load` resume across ExUI restarts.
+- **Seamless Cross-Model & Cross-Engine Continuity Ledger (`claude/continuity.rs`)**: Switching models inside one chat and project now gives the next model full context of what happened so it understands the process and picks up seamlessly:
+  - **Gemini ↔ Claude**: reuses the exact same live persistent `agy acp` session via `session/set_model` with 100% native KV-cached history.
+  - **Codex (GPT) ↔ Antigravity (Gemini/Claude)**: tracks every completed turn in a persistent per-session ledger in `app.db` (user prompts, files created/edited/deleted with diff line stats, commands run with exit codes and output tails, assistant answers, and team plans/findings, plus automatic secret redaction and Codex rollout hydration for pre-0.5.0 chats) and delivers bounded, delta-tracked `<exui_chat_continuity>` handoffs with zero duplication.
+  - **Forks**: branching a chat at an earlier turn truncates the ledger cleanly before the branch point so future turns never leak.
+- **Native Antigravity File Diffs & Rewind**: Generates `git apply --reverse`-compatible unified diffs from native ACP `diff` blocks (`claude/agy/diff.rs`), powering both ExUI's **Changes** panel and **Rewind** checkpoints on Antigravity turns.
+- **Standalone Antigravity-Only Mode (`claude/agy/standalone.rs`)**: ExUI now runs cleanly on Macs with only `agy` installed (without requiring `codex`), persisting indexed JSONL transcripts in `~/Library/Application Support/ExUI/agy-sessions/` with full search, sidebar history, resume, export, Trash, Changes, Rewind, and Antigravity Agent Teams. `exui doctor` now reports both Codex and Antigravity status.
+
 ## [0.4.9] — 2026-12-24
 
 ### Fixed

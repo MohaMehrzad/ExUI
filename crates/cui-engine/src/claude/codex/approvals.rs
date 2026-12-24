@@ -72,14 +72,39 @@ impl Bridge {
         self.pending.insert(id, v);
         vec![event]
     }
-    pub(super) fn answer(&mut self, frame: &Value) -> Vec<Effect> {
+    pub(super) async fn answer(&mut self, frame: &Value) -> Vec<Effect> {
         let id = text(&frame["request_id"]);
+        let a = &frame["response"];
+        let allow = a["behavior"] == "allow";
+        if id.starts_with("agy:") {
+            let always = !array(&a["updatedPermissions"]).is_empty();
+            let reason = text(&a["message"]).trim();
+            if let Some(rt) = &mut self.agy
+                && rt.has_pending_permission(id)
+            {
+                let res = rt
+                    .answer_permission(id, allow, always, (!reason.is_empty()).then_some(reason))
+                    .await;
+                if !allow
+                    && !matches!(
+                        reason,
+                        "" | "The user declined this action." | "The user chose not to answer."
+                    )
+                    && let Some(t) = &mut self.team
+                {
+                    t.steered = true;
+                }
+                return match res {
+                    Ok(()) => vec![],
+                    Err(e) => vec![Error(e.to_string())],
+                };
+            }
+            return vec![Error("This input is no longer pending".into())];
+        }
         let Some(v) = self.pending.remove(id) else {
             return vec![Error("This input is no longer pending".into())];
         };
         let p = &v["params"];
-        let a = &frame["response"];
-        let allow = a["behavior"] == "allow";
         let answers = &a["updatedInput"]["answers"];
         let result = match text(&v["method"]) {
             "plan" => {
@@ -105,6 +130,9 @@ impl Bridge {
                         "default"
                     }
                     .into();
+                    if let Some(rt) = &mut self.agy {
+                        let _ = rt.set_mode(&self.settings.mode).await;
+                    }
                     let mut out = vec![
                         self.init(),
                         Ui(
@@ -201,16 +229,7 @@ impl Bridge {
         {
             // Decisions only accept an enum. Steer the same turn with the user's
             // instructions, never auto-start a new one after an interruption.
-            if let Some(t) = &mut self.team
-                && let Some(workspace) = &t.workspace
-            {
-                // The private provider receives this with the rejected tool
-                // result. A second native steer could replay the same step.
-                t.steered = true;
-                workspace
-                    .notes
-                    .send_modify(|notes| notes.push(reason.to_owned()));
-            } else if self.active.is_some() {
+            if self.active.is_some() && !self.agy_active {
                 out.extend(self.submit(json!({"type":"user","uuid":uuid::Uuid::new_v4().to_string(),"message":{"role":"user","content":reason}}),true));
             } else {
                 out.push(Error(

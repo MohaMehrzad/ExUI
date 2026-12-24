@@ -542,6 +542,7 @@ pub struct Indexer {
     projects_dir: PathBuf,
     /// FSEvents reports resolved paths (e.g. /private/var/… for /var/…).
     projects_canonical: PathBuf,
+    extra_dir: Option<(PathBuf, PathBuf)>,
     writes: Arc<Mutex<()>>,
     names: Arc<RwLock<HashMap<String, String>>>,
 }
@@ -554,13 +555,25 @@ impl Indexer {
             db,
             projects_dir,
             projects_canonical,
+            extra_dir: None,
             writes: Default::default(),
             names: Default::default(),
         }
     }
 
+    pub fn with_extra_dir(mut self, dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&dir);
+        let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        self.extra_dir = Some((dir, canonical));
+        self
+    }
+
     pub fn projects_dir(&self) -> &Path {
         &self.projects_dir
+    }
+
+    pub fn extra_dir(&self) -> Option<&Path> {
+        self.extra_dir.as_ref().map(|(d, _)| d.as_path())
     }
 
     pub(super) fn archives_dir(&self) -> PathBuf {
@@ -573,7 +586,7 @@ impl Indexer {
 
     pub fn is_transcript(&self, path: &Path) -> bool {
         let native = codex::thread_id(path).is_some();
-        [&self.projects_dir, &self.projects_canonical]
+        let in_primary = [&self.projects_dir, &self.projects_canonical]
             .iter()
             .any(|dir| {
                 (native && path.parent() == Some(dir.with_file_name("archived_sessions").as_path()))
@@ -582,12 +595,27 @@ impl Indexer {
                         (native && (1..=4).contains(&depth))
                             || (depth == 2 && path.extension().is_some_and(|ext| ext == "jsonl"))
                     })
-            })
+            });
+        if in_primary {
+            return true;
+        }
+        if let Some((extra, extra_canon)) = &self.extra_dir {
+            return [extra, extra_canon].iter().any(|dir| {
+                path.strip_prefix(dir).is_ok_and(|relative| {
+                    relative.components().count() == 2
+                        && path.extension().is_some_and(|ext| ext == "jsonl")
+                })
+            });
+        }
+        false
     }
 
     fn list_transcripts(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut dirs = vec![(self.projects_dir.clone(), 3), (self.archives_dir(), 0)];
+        if let Some((extra, _)) = &self.extra_dir {
+            dirs.push((extra.clone(), 2));
+        }
         while let Some((dir, depth)) = dirs.pop() {
             let Ok(files) = std::fs::read_dir(dir) else {
                 continue;
@@ -683,6 +711,10 @@ impl Indexer {
             // FSEvents may emit the canonical path (e.g. /private/var instead of /var).
             let path = if let Ok(suffix) = path.strip_prefix(&this.projects_canonical) {
                 this.projects_dir.join(suffix)
+            } else if let Some((extra, extra_canon)) = &this.extra_dir
+                && let Ok(suffix) = path.strip_prefix(extra_canon)
+            {
+                extra.join(suffix)
             } else if path.parent()
                 == Some(
                     this.projects_canonical

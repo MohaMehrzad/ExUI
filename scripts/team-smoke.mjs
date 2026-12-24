@@ -165,16 +165,19 @@ try {
   assert.equal(action.executor, google);
   const actionWorkspace = routes().filter((r) => r.which === "ACTION" && r.stage === "workspace");
   assert.deepEqual(actionWorkspace
-    .map((r) => [r.model, r.effort, r.transport, r.hasToolOutput]), [
-    [google, null, "antigravity", false], [google, null, "antigravity", true],
+    .map((r) => [r.model, r.effort, r.transport]), [
+    [google, null, "antigravity-acp"],
   ]);
-  assert(actionWorkspace[0].pid && actionWorkspace[0].pid === actionWorkspace[1].pid, "Expected persistent agy workspace process reuse across tool steps");
+  assert(actionWorkspace[0].pid && actionWorkspace[0].sessionId, "Expected native agy acp workspace session");
   assert.deepEqual(routes().filter(r=>r.which==="ACTION" && r.hasPatch && r.stage!=="workspace").map(r=>r.stage),["specialist","review"]);
   assert.equal(action.handoff,"");
   const editRows=(await transcript()).records.filter(r=>r.turnId===action.turnId && r.message.content[0]?.type==="tool_use");
   assert.equal(editRows.length,1);
   assert(editRows[0].message.content[0].input.file_path.endsWith("exui-check.txt"));
-  console.log("PASS idempotent ratings, clearing, persistence, relevant planner feedback and native workspace edits");
+  const rewindPreview = await request(endpoint("/control"), { subtype: "rewind_files", body: { user_message_id: action.turnId, dry_run: true } });
+  assert.equal(rewindPreview.canRewind, true);
+  assert(rewindPreview.filesChanged.includes("exui-check.txt"));
+  console.log("PASS idempotent ratings, clearing, persistence, native Antigravity ACP file edits and rewind checkpoint");
   const gate = await send("APPROVE", neon);
   const pending = await until("native approval request", async () => (await status())?.pending[0]);
   assert.equal(latest.team.phase, "executing");
@@ -183,9 +186,9 @@ try {
   const declined = await finished(gate, "partial");
   assert(!declined.answer && !routes().some((r) => r.which === "APPROVE" && r.stage === "review"));
   const approvalCalls = routes().filter((r) => r.which === "APPROVE" && r.stage === "workspace");
-  assert(approvalCalls.length > 0 && approvalCalls.every((r) => r.model === google && r.transport === "antigravity"));
+  assert(approvalCalls.length > 0 && approvalCalls.every((r) => r.model === google && r.transport === "antigravity-acp"));
   assert.equal(existsSync(join(cwd, "denied-sentinel.txt")), false);
-  console.log("PASS native approval, denial and no stale review after changed instructions");
+  console.log("PASS native ACP approval, denial and no stale review after changed instructions");
 
   const failed = await finished(await send("FAIL", astra), "failed");
   assert.equal(failed.turnId, null);
@@ -203,7 +206,7 @@ try {
   assert(claude.agents.every((a) => a.state === "done" && a.used));
   assert.deepEqual(routes().filter((r) => r.which === "CLAUDE").map((r) => [r.stage, r.model, r.transport]), [
     ["plan", gpt, "codex"], ["specialist", sonnet, "antigravity"], ["specialist", opus, "antigravity"],
-    ["workspace", google, "antigravity"], ["review", gpt, "codex"],
+    ["workspace", google, "antigravity-acp"], ["review", gpt, "codex"],
   ]);
   const mark = await request(endpoint("/team-rating"), { turnId: claude.turnId, messageId: claude.messageId, model: opus, helpful: true });
   assert.equal(mark.agents.find((a) => a.model === opus).helpful, true);
@@ -376,16 +379,16 @@ try {
   assert.deepEqual(hardAndRoutine.filter((r) => r.stage === "workspace")
     .map((r) => [r.which, r.model, r.effort, r.transport]), [
     ["HARD", gpt, "xhigh", "codex"],
-    ["ROUTINE", google, null, "antigravity"],
+    ["ROUTINE", google, null, "antigravity-acp"],
   ]);
   assert.deepEqual(hardAndRoutine.filter((r) => r.model === gpt).map((r) => [r.which, r.stage]), [["HARD", "workspace"]]);
   console.log("PASS explicit Astra xhigh workspace for one message, followed by Neon in the same session");
 
   let neonDirect;
   for (const [name, workspace, transport] of [
-    ["NEONDIRECT", { model: google, effort: null }, "antigravity"],
+    ["NEONDIRECT", { model: google, effort: null }, "antigravity-acp"],
     ["GPTDIRECT", { model: sol, effort: "low" }, "codex"],
-    ["CLAUDEDIRECT", { model: sonnet, effort: null }, "antigravity"],
+    ["CLAUDEDIRECT", { model: sonnet, effort: null }, "antigravity-acp"],
   ]) {
     const sent = await send(name, name === "NEONDIRECT" ? direct : { ...direct, workspace });
     const run = await finished(sent);
@@ -396,15 +399,23 @@ try {
     ]);
     const stored = await until(`saved ${name} reply`, async () => (await transcript()).records
       .find((r) => r.team?.clientUuid === sent.messageUuid));
-    // Native GPT sees earlier reports in this thread. The Antigravity
-    // workspace receives only the direct request, without that history.
     const prefix = transport === "codex" ? "verified workspace" : "local direct";
     assert.equal(stored.message.content[0].text, `${prefix} reply for ${name}`);
     assert.equal(run.calls, 0);
-    if (transport === "antigravity") assert(routes().filter(r=>r.which===name).every(r=>!r.hasSecret && !r.hasReport));
+    if (transport === "antigravity-acp") assert(routes().filter(r=>r.which===name).every(r=>!r.hasSecret && !r.hasReport));
     assert.equal(stored.team.executor, workspace.model);
   }
-  console.log("PASS direct Neon, GPT and Claude use their requested provider, effort and saved workspace response");
+  // Cross-engine & cross-model continuity verification in the same chat:
+  // 1) GPTDIRECT received Antigravity's unseen turn continuity (including exui-check.txt & NEONDIRECT).
+  const gptDirectRoute = routes().find((r) => r.which === "GPTDIRECT" && r.stage === "workspace");
+  assert(gptDirectRoute.hasContinuity && gptDirectRoute.sawPriorNeon, "Expected GPT to receive Antigravity continuity");
+  // 2) CLAUDEDIRECT reused the exact same persistent agy ACP session PID + sessionId as NEONDIRECT AND received GPTDIRECT's continuity!
+  const neonDirectRoute = routes().find((r) => r.which === "NEONDIRECT" && r.stage === "workspace");
+  const claudeDirectRoute = routes().find((r) => r.which === "CLAUDEDIRECT" && r.stage === "workspace");
+  assert.equal(neonDirectRoute.pid, claudeDirectRoute.pid, "Expected Gemini->Claude switch to reuse live agy ACP process");
+  assert.equal(neonDirectRoute.sessionId, claudeDirectRoute.sessionId, "Expected Gemini->Claude switch to reuse ACP session");
+  assert(claudeDirectRoute.hasContinuity && claudeDirectRoute.sawPriorGpt, "Expected Claude to receive GPT continuity");
+  console.log("PASS direct Neon, GPT and Claude use native transports with bidirectional cross-model continuity");
   const original=id;
   for (const [at,prior,excluded] of [
     [first.turnId, [], ["AUTO"]],

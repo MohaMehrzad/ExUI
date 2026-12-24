@@ -11,8 +11,13 @@ fn session() -> Bridge {
         ),
         team: None,
         previous_team: None,
-        previous_direct: None,
         team_context: false,
+        continuity_injected: false,
+        agy: None,
+        agy_active: false,
+        ledger: continuity::SessionLedger::default(),
+        rollout_path: None,
+        codex_capture: None,
         db,
         cwd: "/tmp".into(),
         version: "0.179.0".into(),
@@ -51,125 +56,306 @@ fn team_request(id: &str) -> Value {
     json!({"type":"user","uuid":id,"message":{"role":"user","content":"Plan the example"},"team":{"lead":"astra","limit":2,"workers":[]}})
 }
 
+fn mock_agy_cli(dir: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = dir.join("mock-agy");
+    std::fs::write(
+        &exe,
+        r#"#!/usr/bin/env python3
+import sys, json, os
+model = "gemini-4-neon-xhigh"
+sid = "agy-session-test-1"
+pid = os.getpid()
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"version":"1.6.4"}}})
+    elif m == "session/new":
+        emit({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId": sid,
+            "models": {"currentModelId": model, "availableModels": [
+                {"modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)"},
+                {"modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"}
+            ]},
+            "modes": {"currentModeId": "default"}
+        }})
+    elif m == "session/load":
+        sid = msg["params"]["sessionId"]
+        emit({"jsonrpc":"2.0","id":rid,"result":{
+            "sessionId": sid,
+            "models": {"currentModelId": model, "availableModels": []},
+            "modes": {"currentModeId": "default"}
+        }})
+    elif m == "session/set_model":
+        model = msg["params"]["modelId"]
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/set_mode":
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+    elif m == "session/prompt":
+        blocks = msg["params"]["prompt"]
+        text = "\n".join(b.get("text","") for b in blocks if b.get("type") == "text")
+        has_img = any(b.get("type") == "image" for b in blocks)
+        has_cont = "<exui_chat_continuity>" in text
+        with open(os.path.join(os.environ["HOME"], "agy-prompts.jsonl"), "a") as f:
+            f.write(json.dumps({"pid": pid, "sid": sid, "model": model, "text": text, "has_img": has_img, "has_cont": has_cont}) + "\n")
+        if "WAIT_CANCEL" in text:
+            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working..."}}}})
+            for cl in sys.stdin:
+                cm = json.loads(cl)
+                if cm.get("method") == "session/cancel":
+                    emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"cancelled"}})
+                    break
+            continue
+        p = os.path.join(os.getcwd(), "agy-note.txt")
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+            "sessionUpdate":"tool_call_update","toolCallId":"call_w1","name":"write_file","kind":"edit",
+            "status":"completed","rawInput":{"Path":p,"Content":"from-agy\n"},
+            "content":[{"type":"diff","path":p,"oldText":None,"newText":"from-agy\n"}]
+        }}})
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"agy-ok:{model}:img={has_img}:cont={has_cont}"}
+        }}})
+        emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"totalTokens":500}}})
+    elif m == "session/close":
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+        break
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    exe
+}
+
 #[tokio::test]
-async fn direct_context_only_reaches_the_next_same_model_chat_message() {
-    use crate::team::{self, NEON, TeamPhase};
+async fn cross_model_continuity_syncs_codex_to_antigravity_and_back_with_warm_session_reuse() {
+    use crate::team::NEON;
+    let dir = tempfile::tempdir().unwrap();
+    let exe = mock_agy_cli(dir.path());
+    let env = std::collections::BTreeMap::from([
+        ("HOME".into(), dir.path().display().to_string()),
+        (
+            "PATH".into(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        ),
+    ]);
     let mut b = session();
     b.id = uuid::Uuid::new_v4().to_string();
-    let mut message = team_request("solo");
-    message["team"] = json!({"lead":"neon","limit":1,"workers":[],"workspaceOnly":true,
+    b.cwd = dir.path().to_owned();
+    b.providers = crate::team::Providers::fixture(exe.clone(), exe, env);
+
+    // 1. Seed a completed Codex (GPT) turn in the ledger.
+    b.ledger.record_turn(continuity::TurnRecord {
+        turn_id: "gpt-t1".into(),
+        engine: continuity::EngineKind::Codex,
+        model: "gpt-6.2-sol".into(),
+        user_prompt: "Refactor parser.rs".into(),
+        files_changed: vec![continuity::FileChangeSummary {
+            path: "src/parser.rs".into(),
+            kind: "edit".into(),
+            detail: Some("+20 -5".into()),
+        }],
+        commands_run: vec![continuity::CommandSummary {
+            command: "cargo test parser".into(),
+            exit_code: Some(0),
+            output_tail: Some("all 8 parser tests passed".into()),
+        }],
+        assistant_answer: "Refactored src/parser.rs and verified all tests.".into(),
+        ..Default::default()
+    });
+
+    // 2. Switch to Gemini Neon -> receives `<exui_chat_continuity>` with GPT's edits & commands!
+    let mut msg1 = team_request("solo-neon");
+    msg1["message"]["content"] = json!("Now optimize the lexer too");
+    msg1["team"] = json!({"lead":"neon","limit":1,"workers":[],"workspaceOnly":true,
         "directChat":true,"workspace":{"model":NEON,"effort":null}});
-    b.enqueue(message);
-    let turn = uuid::Uuid::new_v4().to_string();
-    let id = format!("msg_exui_a_{turn}");
-    let run = &mut b.team.as_mut().unwrap().run;
-    run.options.validate().unwrap();
-    run.bypass = Some("Direct".into());
-    run.turn_id = Some(turn.clone());
-    let next = run.clone();
-    let answer = "reply".repeat(2000);
-    b.team_response(&turn, &id, &json!({"message":{"content":answer}}));
-    b.workspace_complete(false, false, &mut vec![]).await;
-    assert!(b.previous_team.is_none());
-    let direct = b.previous_direct.as_ref().unwrap();
-    let context = direct.for_turn(&next).unwrap();
-    assert_eq!(context["request"], "Plan the example");
-    assert_eq!(context["answer"], team::clipped(&answer, 8000));
-    let mut other = next.clone();
-    other.options = other.options.direct_followup();
-    assert!(direct.for_turn(&other).is_none());
-    other = next.clone();
-    other.executor = "claude-sonnet-5-5-medium".into();
-    other.options.workspace.as_mut().unwrap().model = other.executor.clone();
-    assert!(direct.for_turn(&other).is_none());
+    b.enqueue(msg1);
+    let mut run1 = b.team.as_ref().unwrap().run.clone();
+    run1.phase = crate::team::TeamPhase::Executing;
+    run1.bypass = Some("Direct".into());
+    b.team_update(crate::team::Update::Finished(Ok(
+        crate::team::StageOutput {
+            run: run1,
+            input: Value::Null,
+            catalog: None,
+        },
+    )))
+    .await;
+    assert!(b.agy_active);
+    let inject1 = loop {
+        let ev = teams::next_event(&mut b).await;
+        if let teams::BridgeEvent::Agy(ev) = ev {
+            let effs = b.agy_event(ev).await;
+            if let Some(w) = effs.into_iter().find_map(|e| match e {
+                Wire(v) if v["method"] == "thread/inject_items" => Some(v),
+                _ => None,
+            }) {
+                break w;
+            }
+        }
+    };
+    b.receive(&json!({"id": inject1["id"], "result": {}}).to_string())
+        .await
+        .unwrap();
+    assert!(!b.agy_active);
 
-    let mut prior = next.clone();
-    prior.message_id = Some(id);
-    prior.handoff = "Safe".into();
-    prior.finish(TeamPhase::Failed);
-    assert!(teams::DirectExchange::from_run(&prior).is_none());
-    prior.finish(TeamPhase::Complete);
-    prior.memory = Some(vec!["private".into()]);
-    assert!(teams::DirectExchange::from_run(&prior).is_none());
-    prior.memory = None;
-    prior.handoff = "password=withheld-example".into();
-    assert!(teams::DirectExchange::from_run(&prior).is_none());
-    prior.handoff = "Safe".into();
-    prior.options = next.options.direct_followup();
-    assert!(teams::DirectExchange::from_run(&prior).is_none());
-    b.submit(json!({"uuid":"native","message":{"content":"GPT"}}), false);
-    assert!(b.previous_direct.is_none());
-}
+    // 3. Switch Gemini Neon -> Claude Opus on the SAME live `agy` process (same PID & sessionId, NO duplicate continuity!).
+    let mut msg2 = team_request("solo-claude");
+    msg2["message"]["content"] = json!("Add unit tests for the lexer");
+    msg2["team"] = json!({"lead":"neon","limit":1,"workers":[],"workspaceOnly":true,
+        "directChat":true,"workspace":{"model":"claude-opus-5-5-high","effort":null}});
+    b.enqueue(msg2);
+    let mut run2 = b.team.as_ref().unwrap().run.clone();
+    run2.phase = crate::team::TeamPhase::Executing;
+    run2.bypass = Some("Direct".into());
+    b.team_update(crate::team::Update::Finished(Ok(
+        crate::team::StageOutput {
+            run: run2,
+            input: Value::Null,
+            catalog: None,
+        },
+    )))
+    .await;
+    let inject2 = loop {
+        let ev = teams::next_event(&mut b).await;
+        if let teams::BridgeEvent::Agy(ev) = ev {
+            let effs = b.agy_event(ev).await;
+            if let Some(w) = effs.into_iter().find_map(|e| match e {
+                Wire(v) if v["method"] == "thread/inject_items" => Some(v),
+                _ => None,
+            }) {
+                break w;
+            }
+        }
+    };
+    b.receive(&json!({"id": inject2["id"], "result": {}}).to_string())
+        .await
+        .unwrap();
 
-#[tokio::test]
-async fn default_team_executor_stops_without_submitting_to_the_solo_provider() {
-    let mut b = session();
-    b.settings.model = crate::team::ASTRA.into();
-    let mut message = team_request("default");
-    message["message"]["content"] = json!("thanks");
-    b.enqueue(message);
-    let run = &b.team.as_ref().unwrap().run;
-    assert_eq!(run.executor, crate::team::NEON);
-    assert_eq!(run.options.workspace.as_ref().unwrap().effort, None);
-    let mut bridge = Some(b);
-    let failure = teams::next_team(&mut bridge).await;
-    let mut b = bridge.unwrap();
-    let out = b.team_update(failure).await;
-    assert!(
-        out.iter()
-            .any(|e| matches!(e,Effect::Team(r) if r.phase==crate::team::TeamPhase::Failed))
+    let prompts: Vec<Value> = std::fs::read_to_string(dir.path().join("agy-prompts.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts[0]["pid"], prompts[1]["pid"],
+        "Gemini->Claude must reuse one live agy process"
     );
-    assert!(!out.iter().any(|e| matches!(e, Wire(_))));
-    assert_eq!(b.settings.model, crate::team::ASTRA);
-    assert!(!b.busy_for_update());
-}
+    assert_eq!(
+        prompts[0]["sid"], prompts[1]["sid"],
+        "Gemini->Claude must reuse one ACP session"
+    );
+    assert_eq!(prompts[0]["has_cont"], true);
+    assert!(
+        prompts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("src/parser.rs")
+    );
+    assert!(
+        prompts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cargo test parser")
+    );
+    assert_eq!(
+        prompts[1]["has_cont"], false,
+        "Warm ACP session already has native history"
+    );
+    assert_eq!(prompts[1]["model"], "claude-opus-5-5-high");
 
-#[tokio::test]
-async fn stop_before_antigravity_start_unsubscribes_without_replaying_the_turn() {
-    let mut b = session();
-    let folder = tempfile::tempdir().unwrap();
-    b.cwd = folder.path().to_owned();
-    b.enqueue(team_request("pending"));
-    let mut run = b.team.as_ref().unwrap().run.clone();
-    run.phase = crate::team::TeamPhase::Executing;
-    let start = b
-        .team_update(crate::team::Update::Finished(Ok(
-            crate::team::StageOutput {
-                run,
-                input: Value::Null,
-                catalog: None,
-            },
-        )))
-        .await;
-    let request = start
+    // 4. Switch back to Codex (GPT) -> receives `<exui_chat_continuity>` with Antigravity's file edits!
+    let gpt_turn = b.enqueue(
+        json!({"type":"user","uuid":"back-gpt","message":{"content":"Now commit everything"}}),
+    );
+    let turn_start = gpt_turn
         .iter()
         .find_map(|e| match e {
-            Wire(v) if v["method"] == "thread/start" => Some(v),
+            Wire(v) if v["method"] == "turn/start" => Some(v),
             _ => None,
         })
         .unwrap();
-    let p = &request["params"];
-    assert_eq!(p["model"], crate::team::NEON);
-    assert_eq!(p["ephemeral"], true);
-    assert_eq!(p["allowProviderModelFallback"], false);
-    assert!(
-        p["config"]["model_providers"][antigravity::PROVIDER]["base_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("http://127.0.0.1:")
-    );
-    b.control("stop", &json!({"subtype":"interrupt"})).await;
-    let thread = uuid::Uuid::new_v4().to_string();
-    let result = json!({"modelProvider":antigravity::PROVIDER,"model":crate::team::NEON,"cwd":b.cwd,
-        "thread":{"id":thread,"ephemeral":true}});
-    let effects = b
-        .receive(&json!({"id":request["id"],"result":result}).to_string())
+    let cont_val = turn_start["params"]["additionalContext"]["exui_chat_continuity"]["value"]
+        .as_str()
+        .unwrap();
+    assert!(cont_val.contains("agy-note.txt"), "{cont_val}");
+    assert!(cont_val.contains("claude-opus-5-5-high"), "{cont_val}");
+    assert!(cont_val.contains("gemini-4-neon-xhigh"), "{cont_val}");
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupt_cancels_active_native_antigravity_turn_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = mock_agy_cli(dir.path());
+    let env = std::collections::BTreeMap::from([
+        ("HOME".into(), dir.path().display().to_string()),
+        (
+            "PATH".into(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        ),
+    ]);
+    let mut b = session();
+    b.id = uuid::Uuid::new_v4().to_string();
+    b.cwd = dir.path().to_owned();
+    b.providers = crate::team::Providers::fixture(exe.clone(), exe, env);
+
+    let mut msg = team_request("cancel-me");
+    msg["message"]["content"] = json!("WAIT_CANCEL");
+    b.enqueue(msg);
+    let mut run = b.team.as_ref().unwrap().run.clone();
+    run.phase = crate::team::TeamPhase::Executing;
+    run.bypass = Some("Direct".into());
+    b.team_update(crate::team::Update::Finished(Ok(
+        crate::team::StageOutput {
+            run,
+            input: Value::Null,
+            catalog: None,
+        },
+    )))
+    .await;
+    assert!(b.agy_active);
+
+    // Wait for first streamed chunk, then interrupt via ExUI control request.
+    loop {
+        if let teams::BridgeEvent::Agy(ev) = teams::next_event(&mut b).await {
+            let effs = b.agy_event(ev).await;
+            if effs
+                .iter()
+                .any(|e| matches!(e, Ui(v) if v["type"] == "stream_event"))
+            {
+                break;
+            }
+        }
+    }
+    b.control("stop", &json!({"subtype":"interrupt","cancel_queued":true}))
+        .await;
+    let inject = loop {
+        if let teams::BridgeEvent::Agy(ev) = teams::next_event(&mut b).await {
+            let effs = b.agy_event(ev).await;
+            if let Some(w) = effs.into_iter().find_map(|e| match e {
+                Wire(v) if v["method"] == "thread/inject_items" => Some(v),
+                _ => None,
+            }) {
+                break w;
+            }
+        }
+    };
+    let done = b
+        .receive(&json!({"id": inject["id"], "result": {}}).to_string())
         .await
         .unwrap();
     assert!(
-        matches!(effects.as_slice(),[Wire(w)] if w["method"]=="thread/unsubscribe" && w["params"]["threadId"]==thread)
+        done.iter()
+            .any(|e| matches!(e, Effect::Team(r) if r.phase == crate::team::TeamPhase::Stopped))
     );
     assert!(!b.busy_for_update());
+    b.shutdown().await;
 }
 
 #[tokio::test]
@@ -370,11 +556,11 @@ async fn decisions_use_server_request_and_only_once() {
     let out = b.receive(&req.to_string()).await.unwrap();
     assert!(matches!(&out[0],Ui(m) if m["request"]["tool_name"]=="Bash"));
     let deny = json!({"request_id":"rpc:42","response":{"behavior":"deny"}});
-    let out = b.answer(&deny);
+    let out = b.answer(&deny).await;
     assert!(matches!(&out[0],Wire(m) if m["result"]["decision"]=="decline"&&m["id"]==42));
-    assert!(matches!(b.answer(&deny)[0], Error(_)));
+    assert!(matches!(b.answer(&deny).await[0], Error(_)));
     b.request(req);
-    let out=b.answer(&json!({"request_id":"rpc:42","response":{"behavior":"allow","updatedPermissions":[{"rule":"bogus"}]}}));
+    let out=b.answer(&json!({"request_id":"rpc:42","response":{"behavior":"allow","updatedPermissions":[{"rule":"bogus"}]}})).await;
     assert!(
         matches!(&out[0],Wire(m) if m["result"]["decision"]["acceptWithExecpolicyAmendment"]["execpolicy_amendment"]==json!(["echo","hi"]))
     );
@@ -415,14 +601,16 @@ async fn queued_message_never_runs_after_interrupt() {
     assert!(!out.iter().any(|e| matches!(e, Wire(_))));
 }
 
-#[test]
-fn update_waits_for_internal_follow_up_after_plan_approval() {
+#[tokio::test]
+async fn update_waits_for_internal_follow_up_after_plan_approval() {
     let mut b = session();
     assert!(!b.busy_for_update());
     b.pending
         .insert("plan:a".into(), json!({"method":"plan","toolId":"tool"}));
     assert!(b.busy_for_update());
-    let out = b.answer(&json!({"request_id":"plan:a","response":{"behavior":"allow"}}));
+    let out = b
+        .answer(&json!({"request_id":"plan:a","response":{"behavior":"allow"}}))
+        .await;
     assert!(
         out.iter()
             .any(|e| matches!(e, Wire(m) if m["method"] == "turn/start"))
@@ -443,7 +631,8 @@ async fn approved_team_plan_cannot_reactivate_an_inherited_astra_setting() {
     b.receive(r#"{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}"#)
         .await
         .unwrap();
-    b.answer(&json!({"request_id":"plan:t","response":{"behavior":"allow"}}));
+    b.answer(&json!({"request_id":"plan:t","response":{"behavior":"allow"}}))
+        .await;
     let mut bridge = Some(b);
     let update = teams::next_team(&mut bridge).await;
     let mut b = bridge.unwrap();
@@ -470,7 +659,7 @@ async fn approved_team_plan_cannot_reactivate_an_inherited_astra_setting() {
 async fn reads_question_by_id_and_avoids_mixing_questions() {
     let mut b = session();
     b.request(json!({"id":"q","method":"item/tool/requestUserInput","params":{"questions":[{"id":"first","question":"Name?"},{"id":"last","question":"Name?"}]}}));
-    let out=b.answer(&json!({"request_id":"rpc:\"q\"","response":{"behavior":"allow","updatedInput":{"answers":{"first":"A","last":"B"}}}}));
+    let out=b.answer(&json!({"request_id":"rpc:\"q\"","response":{"behavior":"allow","updatedInput":{"answers":{"first":"A","last":"B"}}}})).await;
     assert!(
         matches!(&out[0],Wire(m) if m["result"]["answers"]["first"]["answers"]==json!(["A"])&&m["result"]["answers"]["last"]["answers"]==json!(["B"]))
     );
@@ -520,9 +709,11 @@ async fn denial_steers_the_current_turn_without_starting_another() {
     let mut b = session();
     b.active = Some("turn".into());
     b.request(json!({"id":7,"method":"item/commandExecution/requestApproval","params":{}}));
-    let out = b.answer(
-        &json!({"request_id":"rpc:7","response":{"behavior":"deny","message":"Do nothing"}}),
-    );
+    let out = b
+        .answer(
+            &json!({"request_id":"rpc:7","response":{"behavior":"deny","message":"Do nothing"}}),
+        )
+        .await;
     assert!(matches!(&out[0],Wire(m) if m["result"]["decision"]=="decline"));
     assert!(
         matches!(&out[1],Wire(m) if m["method"]=="turn/steer" && m["params"]["expectedTurnId"]=="turn" && m["params"]["input"][0]["text"]=="Do nothing")
@@ -676,9 +867,19 @@ async fn handoff_and_recovery_fence_an_unreviewed_workspace_answer() {
 
 #[tokio::test]
 async fn antigravity_workspace_accepts_images_and_persists_input_image() {
-    let mut b = session();
     let folder = tempfile::tempdir().unwrap();
+    let exe = mock_agy_cli(folder.path());
+    let env = std::collections::BTreeMap::from([
+        ("HOME".into(), folder.path().display().to_string()),
+        (
+            "PATH".into(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        ),
+    ]);
+    let mut b = session();
+    b.id = uuid::Uuid::new_v4().to_string();
     b.cwd = folder.path().to_owned();
+    b.providers = crate::team::Providers::fixture(exe.clone(), exe, env);
     let msg = json!({
         "type": "user",
         "uuid": "img-turn",
@@ -708,37 +909,23 @@ async fn antigravity_workspace_accepts_images_and_persists_input_image() {
         },
     )))
     .await;
-    let thread = uuid::Uuid::new_v4().to_string();
-    let endpoint = b
-        .team
-        .as_ref()
-        .unwrap()
-        .workspace
-        .as_ref()
-        .unwrap()
-        .address
-        .clone();
-    b.workspace_started(
-        &endpoint,
-        &json!({
-            "modelProvider": antigravity::PROVIDER,
-            "model": crate::team::NEON,
-            "cwd": b.cwd,
-            "thread": {"id": thread, "ephemeral": true}
-        }),
-        None,
-    )
-    .await;
-    let mut out = vec![];
-    b.save_workspace(&json!({"id": "turn-1"}), &mut out).await;
-    let inject = out
-        .iter()
-        .find_map(|e| match e {
-            Wire(v) if v["method"] == "thread/inject_items" => Some(v),
-            _ => None,
-        })
-        .unwrap();
+    let inject = loop {
+        if let teams::BridgeEvent::Agy(ev) = teams::next_event(&mut b).await {
+            let effs = b.agy_event(ev).await;
+            if let Some(w) = effs.into_iter().find_map(|e| match e {
+                Wire(v) if v["method"] == "thread/inject_items" => Some(v),
+                _ => None,
+            }) {
+                break w;
+            }
+        }
+    };
     let content = &inject["params"]["items"][0]["content"];
     assert_eq!(content[0]["type"], "input_image");
     assert_eq!(content[0]["image_url"], "data:image/png;base64,AAAA");
+    let assistant = inject["params"]["items"][1]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(assistant.contains("img=True"), "{assistant}");
+    b.shutdown().await;
 }

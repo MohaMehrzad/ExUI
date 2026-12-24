@@ -429,6 +429,9 @@ pub async fn models(
     State(s): State<AppState>,
     Query(q): Query<ProjectQuery>,
 ) -> ApiResult<Json<Value>> {
+    if s.engine.sessions.claude_bin().is_none() {
+        return Ok(Json(json!({"models": [], "configuredModel": null})));
+    }
     Ok(Json(
         probe(&s, q.project.as_deref(), "list_models", json!({})).await?,
     ))

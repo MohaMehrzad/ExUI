@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::sync::broadcast;
 
-use super::session::{LiveSession, SessionObserver, SpawnedChild, start_actor};
+use super::session::{EngineBridge, LiveSession, SessionObserver, SpawnedChild, start_actor};
 use super::types::{LaunchOptions, LiveStatus, RunState};
 use crate::control::usage::UsageFeed;
 use crate::env::EnvSnapshot;
@@ -55,7 +55,9 @@ pub struct StartSpec {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
-    #[error("The Codex CLI was not found. Install it, then reload.")]
+    #[error(
+        "Neither Codex CLI nor Antigravity CLI (agy) was found. Install at least one, then reload."
+    )]
     CliMissing,
     #[error("This session is open in the terminal. Close the terminal first.")]
     LockedByTerminal,
@@ -75,6 +77,7 @@ struct Inner {
     claude_bin: RwLock<Option<PathBuf>>,
     env: RwLock<EnvSnapshot>,
     app_db: Db,
+    agy_sessions_dir: RwLock<PathBuf>,
     sleep: SleepGuard,
     locks: SessionLocks,
     status_tx: broadcast::Sender<LiveStatus>,
@@ -147,12 +150,18 @@ impl SessionManager {
         locks: SessionLocks,
     ) -> Self {
         let (status_tx, _) = broadcast::channel(1024);
+        let default_agy_dir = app_db
+            .path()
+            .parent()
+            .map(|p| p.join("agy-sessions"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/exui-agy-sessions"));
         let inner = Arc::new(Inner {
             live: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
             claude_bin: RwLock::new(claude_bin),
             env: RwLock::new(env),
             app_db,
+            agy_sessions_dir: RwLock::new(default_agy_dir),
             sleep: SleepGuard::new(),
             locks,
             status_tx,
@@ -169,6 +178,27 @@ impl SessionManager {
     pub(crate) fn with_workspaces(mut self, workspaces: crate::Workspaces) -> Self {
         self.workspaces = Some(workspaces);
         self
+    }
+
+    pub(crate) fn with_agy_sessions_dir(self, dir: PathBuf) -> Self {
+        *self
+            .inner
+            .agy_sessions_dir
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = dir;
+        self
+    }
+
+    pub fn agy_sessions_dir(&self) -> PathBuf {
+        self.inner
+            .agy_sessions_dir
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn agy_bin(&self) -> Option<PathBuf> {
+        self.providers().antigravity_bin().map(Path::to_owned)
     }
 
     pub fn claude_bin(&self) -> Option<PathBuf> {
@@ -386,6 +416,76 @@ impl SessionManager {
         let mut reservation = Reservation(self.inner.locks.clone(), Some(session_id.clone()));
         let observer: Arc<dyn SessionObserver> = Arc::new(Observer(Arc::downgrade(&self.inner)));
         let cwd = &spec.cwd;
+        let agy_dir = self.agy_sessions_dir();
+        let existing_agy_session = match &spec.target {
+            Target::Resume { session_id } => agy_dir
+                .join("exui")
+                .join(format!("{session_id}.jsonl"))
+                .is_file(),
+            Target::Fork { from, .. } => {
+                agy_dir.join("exui").join(format!("{from}.jsonl")).is_file()
+            }
+            Target::New { .. } => false,
+        };
+        let use_standalone_agy = existing_agy_session || self.claude_bin().is_none();
+
+        if use_standalone_agy {
+            if self.agy_bin().is_none() {
+                return Err(StartError::CliMissing);
+            }
+            let standalone = tokio::time::timeout(
+                Duration::from_secs(45),
+                super::agy::standalone::StandaloneBridge::connect(
+                    self.providers(),
+                    &spec,
+                    self.inner.app_db.clone(),
+                    agy_dir,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                StartError::Invalid("Antigravity did not initialize in 45 seconds".into())
+            })??;
+            let pid = standalone.pid();
+            let session_id = standalone.id.clone();
+            tracing::info!(
+                session = session_id,
+                pid,
+                "started native Antigravity session"
+            );
+            if pid > 0
+                && let Some(start) = procutil::start_time_us(pid)
+            {
+                let sid = session_id.to_owned();
+                let _ = self
+                    .inner
+                    .app_db
+                    .call(move |c| {
+                        c.execute(
+                            "INSERT OR REPLACE INTO child_processes(pid, start_time_us, session_id, started_at) VALUES (?1, ?2, ?3, ?4)",
+                            rusqlite::params![pid, start as i64, sid, now_ms()],
+                        )
+                    })
+                    .await;
+            }
+            let mut registry = self.inner.live.lock().unwrap_or_else(|p| p.into_inner());
+            let live = start_actor(
+                SpawnedChild {
+                    resumed: matches!(spec.target, Target::Resume { .. }),
+                    child: None,
+                    stdout: None,
+                    bridge: Some(EngineBridge::Agy(Box::new(standalone))),
+                    pid,
+                    session_id: session_id.to_owned(),
+                    cwd: cwd.display().to_string(),
+                },
+                observer,
+            )?;
+            registry.insert(session_id, live.clone());
+            reservation.1.take();
+            return Ok(live);
+        }
+
         let bin = self.claude_bin().ok_or(StartError::CliMissing)?;
         let env = self.environment().child_env();
         let mut cmd = tokio::process::Command::new(&bin);
@@ -427,9 +527,13 @@ impl SessionManager {
             )
             .await
             .map_err(|_| StartError::Invalid("Codex did not initialize in 45 seconds".into()))??;
-            Some(connected)
+            Some(EngineBridge::Codex(Box::new(connected)))
         };
-        let native_id = bridge.as_ref().map_or(&session_id, |b| &b.id).clone();
+        let native_id = match bridge.as_ref() {
+            Some(EngineBridge::Codex(b)) => b.id.clone(),
+            Some(EngineBridge::Agy(b)) => b.id.clone(),
+            None => session_id.clone(),
+        };
         if native_id != session_id {
             self.inner
                 .locks
@@ -457,9 +561,10 @@ impl SessionManager {
         let live = start_actor(
             SpawnedChild {
                 resumed: matches!(spec.target, Target::Resume { .. }),
-                child,
-                stdout,
+                child: Some(child),
+                stdout: Some(stdout),
                 bridge,
+                pid,
                 session_id: session_id.to_owned(),
                 cwd: cwd.display().to_string(),
             },

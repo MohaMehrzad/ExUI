@@ -50,7 +50,7 @@ export function TeamPicker(props: Props) {
             </span>
           )}
           {props.executorUsesAntigravity && (
-            <p className="basis-full px-1.5 text-fg-muted">This executor receives workspace context and attached images through Antigravity.</p>
+            <p className="basis-full px-1.5 text-fg-muted">This executor runs natively and receives workspace context and attached images through Antigravity.</p>
           )}
           {props.executorStatus && <p role="status" className="basis-full px-1.5 pb-1 text-warn">{props.executorStatus}</p>}
         </div>

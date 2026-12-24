@@ -45,6 +45,10 @@ pub fn spawn(
     if archives.is_dir() {
         watcher.watch(&archives, RecursiveMode::NonRecursive)?;
     }
+    if let Some(extra) = indexer.extra_dir() {
+        let _ = std::fs::create_dir_all(extra);
+        let _ = watcher.watch(extra, RecursiveMode::Recursive);
+    }
 
     tokio::spawn(async move {
         let mut pending: HashSet<PathBuf> = HashSet::new();

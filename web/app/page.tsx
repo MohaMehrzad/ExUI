@@ -175,7 +175,7 @@ function Home({ fromUrl }: { fromUrl: string | null }) {
           disabled={!canChat}
           disabledReason="View only: this device can't start sessions."
           autoFocus
-          placeholder={cwd ? `Ask ${team ? "your team" : "Codex"} to do something in ${basename(cwd)}…` : "Choose a folder to start"}
+          placeholder={cwd ? `Ask ${team ? "your team" : executor.routedThroughAntigravity ? "Antigravity" : "Codex"} to do something in ${basename(cwd)}…` : "Choose a folder to start"}
           teamBar={team ? teamControl : null}
           leading={
             <>

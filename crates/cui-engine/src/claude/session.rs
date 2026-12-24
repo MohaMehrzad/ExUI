@@ -157,6 +157,7 @@ pub struct LiveSession {
     /// Start time of this process (ms); `seq` numbers are only comparable within one epoch.
     pub epoch: i64,
     native: bool,
+    has_codex: bool,
     cmd: mpsc::Sender<Cmd>,
     shared: Arc<Shared>,
 }
@@ -195,8 +196,8 @@ impl LiveSession {
     /// Account for detached tools and subagents owned by this private
     /// app-server process. Never guess that a truncated or invalid reply is idle.
     pub(super) async fn background_idle_for_update(&self) -> bool {
-        if !self.native {
-            return true; // The offline fixture has no Codex app-server.
+        if !self.has_codex {
+            return true; // Standalone Antigravity and the offline fixture have no Codex app-server.
         }
         let Ok(loaded) = self.request("update_loaded_threads", json!({})).await else {
             return false;
@@ -380,11 +381,97 @@ pub(crate) trait SessionObserver: Send + Sync + 'static {
     fn exited(&self, session_id: &str, pid: i32);
 }
 
+pub(crate) enum EngineBridge {
+    Codex(Box<super::codex::Bridge>),
+    Agy(Box<super::agy::standalone::StandaloneBridge>),
+}
+
+impl EngineBridge {
+    fn is_codex(&self) -> bool {
+        matches!(self, Self::Codex(_))
+    }
+
+    fn busy_for_update(&self) -> bool {
+        match self {
+            Self::Codex(b) => b.busy_for_update(),
+            Self::Agy(b) => b.busy_for_update(),
+        }
+    }
+
+    async fn client(&mut self, line: &str) -> Vec<super::codex::Effect> {
+        match self {
+            Self::Codex(b) => b.client(line).await,
+            Self::Agy(b) => b.client(line).await,
+        }
+    }
+
+    async fn receive(&mut self, line: &str) -> anyhow::Result<Vec<super::codex::Effect>> {
+        match self {
+            Self::Codex(b) => b.receive(line).await,
+            Self::Agy(_) => Ok(vec![]),
+        }
+    }
+
+    async fn team_update(&mut self, update: crate::team::Update) -> Vec<super::codex::Effect> {
+        match self {
+            Self::Codex(b) => b.team_update(update).await,
+            Self::Agy(b) => b.team_update(update).await,
+        }
+    }
+
+    async fn agy_event(&mut self, event: super::agy::AgyEvent) -> Vec<super::codex::Effect> {
+        match self {
+            Self::Codex(b) => b.agy_event(event).await,
+            Self::Agy(b) => b.handle_agy_event(event).await,
+        }
+    }
+
+    fn cancel_team_job(&mut self) {
+        match self {
+            Self::Codex(b) => b.cancel_team_job(),
+            Self::Agy(b) => b.cancel_team_job(),
+        }
+    }
+
+    async fn team_exit(&mut self, stopping: bool) -> Vec<super::codex::Effect> {
+        match self {
+            Self::Codex(b) => b.team_exit(stopping).await,
+            Self::Agy(b) => {
+                b.shutdown().await;
+                vec![]
+            }
+        }
+    }
+
+    fn expire(&mut self, id: &str) -> bool {
+        match self {
+            Self::Codex(b) => b.expire(id),
+            Self::Agy(_) => false,
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        match self {
+            Self::Codex(b) => b.shutdown().await,
+            Self::Agy(b) => b.shutdown().await,
+        }
+    }
+}
+
+async fn next_bridge_event(bridge: &mut Option<EngineBridge>) -> super::codex::BridgeEvent {
+    match bridge.as_mut() {
+        Some(EngineBridge::Codex(b)) => super::codex::next_event(b).await,
+        Some(EngineBridge::Agy(b)) => b.next_event().await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(crate) struct SpawnedChild {
     pub resumed: bool,
-    pub child: Child,
-    pub stdout: super::codex::Output,
-    pub bridge: Option<super::codex::Bridge>,
+    pub child: Option<Child>,
+    pub stdout: Option<super::codex::Output>,
+    pub bridge: Option<EngineBridge>,
+    pub pid: i32,
     pub session_id: String,
     pub cwd: String,
 }
@@ -435,21 +522,31 @@ pub(crate) fn start_actor(
         mut child,
         stdout,
         bridge,
+        pid,
         session_id,
         cwd,
     } = spawned;
-    let pid = child.id().map(|p| p as i32).unwrap_or(-1);
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("child has no stdin"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("child has no stderr"))?;
+    let stdin = match child.as_mut() {
+        Some(c) => Some(
+            c.stdin
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("child has no stdin"))?,
+        ),
+        None => None,
+    };
+    let stderr = match child.as_mut() {
+        Some(c) => Some(FramedRead::new(
+            c.stderr
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("child has no stderr"))?,
+            LinesCodec::new_with_max_length(64 * 1024),
+        )),
+        None => None,
+    };
     let now = now_ms();
     let shared = initial_shared(&session_id, &cwd, now);
     let native = bridge.is_some();
+    let has_codex = bridge.as_ref().is_some_and(EngineBridge::is_codex);
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let actor = Actor {
         session_id: session_id.clone(),
@@ -457,7 +554,7 @@ pub(crate) fn start_actor(
         pid,
         shared: shared.clone(),
         observer,
-        stdin: Some(stdin),
+        stdin,
         bridge,
         child,
         host_requests: HashMap::new(),
@@ -471,12 +568,12 @@ pub(crate) fn start_actor(
         first_prompt: None,
         resumed,
     };
-    let stderr = FramedRead::new(stderr, LinesCodec::new_with_max_length(64 * 1024));
     tokio::spawn(actor.run(cmd_rx, stdout, stderr));
     Ok(LiveSession {
         id: session_id,
         pid,
         native,
+        has_codex,
         // Same value as `SessionSnapshot::started_at`.
         epoch: now,
         cmd: cmd_tx,
@@ -491,8 +588,8 @@ struct Actor {
     shared: Arc<Shared>,
     observer: Arc<dyn SessionObserver>,
     stdin: Option<ChildStdin>,
-    bridge: Option<super::codex::Bridge>,
-    child: Child,
+    bridge: Option<EngineBridge>,
+    child: Option<Child>,
     host_requests: HashMap<String, (oneshot::Sender<Result<Value, String>>, tokio::time::Instant)>,
     next_request: u64,
     turn_active: bool,
@@ -511,14 +608,15 @@ impl Actor {
     async fn run(
         mut self,
         mut cmd_rx: mpsc::Receiver<Cmd>,
-        mut stdout: FramedRead<tokio::process::ChildStdout, LinesCodec>,
-        mut stderr: FramedRead<tokio::process::ChildStderr, LinesCodec>,
+        mut stdout: Option<FramedRead<tokio::process::ChildStdout, LinesCodec>>,
+        mut stderr: Option<FramedRead<tokio::process::ChildStderr, LinesCodec>>,
     ) {
         // Ask for commands/models/account right away.
         self.host_request("initialize", json!({}), None).await;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let mut stdout_done = false;
-        let mut stderr_done = false;
+        let mut stdout_done = stdout.is_none();
+        let mut stderr_done = stderr.is_none();
+        let has_child = self.child.is_some();
         let mut exit_status: Option<std::process::ExitStatus> = None;
         let mut stop_deadline: Option<(tokio::time::Instant, Vec<i32>)> = None;
         let mut cmds_open = true;
@@ -528,17 +626,24 @@ impl Actor {
                 break;
             }
             tokio::select! {
-                update = super::codex::next_team(&mut self.bridge), if !self.stopping && exit_status.is_none() => {
+                event = next_bridge_event(&mut self.bridge), if !self.stopping && exit_status.is_none() => {
                     if let Some(bridge) = &mut self.bridge {
-                        let effects = bridge.team_update(update).await;
+                        let effects = match event {
+                            super::codex::BridgeEvent::Team(update) => {
+                                bridge.team_update(*update).await
+                            }
+                            super::codex::BridgeEvent::Agy(ev) => bridge.agy_event(ev).await,
+                        };
                         self.dispatch(effects).await;
                     }
                 }
-                line = stdout.next(), if !stdout_done => match line {
+                line = async { stdout.as_mut().unwrap().next().await }, if !stdout_done => match line {
                     Some(Ok(line)) => self.on_stdout(&line).await,
                     Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
                         self.notice("error", "Codex sent an oversized message. Stopping to avoid losing an approval.");
-                        let _ = self.child.start_kill();
+                        if let Some(c) = &mut self.child {
+                            let _ = c.start_kill();
+                        }
                     }
                     Some(Err(LinesCodecError::Io(e))) => {
                         tracing::warn!(session = %self.session_id, error = %e, "stdout read error");
@@ -546,7 +651,7 @@ impl Actor {
                     }
                     None => stdout_done = true,
                 },
-                line = stderr.next(), if !stderr_done => match line {
+                line = async { stderr.as_mut().unwrap().next().await }, if !stderr_done => match line {
                     Some(Ok(line)) => self.on_stderr(line),
                     Some(Err(_)) => {}
                     None => stderr_done = true,
@@ -558,6 +663,12 @@ impl Actor {
                         cmds_open=false;
                         if stop_deadline.is_none() {
                             stop_deadline = Some(self.begin_stop().await);
+                            if !has_child {
+                                if let Some(b) = &mut self.bridge {
+                                    b.shutdown().await;
+                                }
+                                exit_status = Some(std::os::unix::process::ExitStatusExt::from_raw(0));
+                            }
                         }
                     }
                     Some(cmd) => self.on_cmd(cmd).await,
@@ -566,10 +677,16 @@ impl Actor {
                         cmds_open = false;
                         if stop_deadline.is_none() {
                             stop_deadline = Some(self.begin_stop().await);
+                            if !has_child {
+                                if let Some(b) = &mut self.bridge {
+                                    b.shutdown().await;
+                                }
+                                exit_status = Some(std::os::unix::process::ExitStatusExt::from_raw(0));
+                            }
                         }
                     }
                 },
-                status = self.child.wait(), if exit_status.is_none() => {
+                status = async { self.child.as_mut().unwrap().wait().await }, if has_child && exit_status.is_none() => {
                     cmd_rx.close();
                     cmds_open=false;
                     if let Some(bridge) = &mut self.bridge {
@@ -577,9 +694,9 @@ impl Actor {
                     }
                     exit_status = Some(status.unwrap_or_else(|_| std::os::unix::process::ExitStatusExt::from_raw(1)));
                     // Give stdout a moment to drain after exit.
-                    if !stdout_done {
+                    if !stdout_done && let Some(out) = &mut stdout {
                         let drain = tokio::time::timeout(Duration::from_secs(2), async {
-                            while let Some(Ok(line)) = stdout.next().await {
+                            while let Some(Ok(line)) = out.next().await {
                                 self.on_stdout(&line).await;
                             }
                         });
@@ -589,14 +706,17 @@ impl Actor {
                 }
                 _ = tick.tick() => {
                     self.expire_host_requests();
-                    if let Some((deadline, descendants)) = &stop_deadline
-                        && tokio::time::Instant::now() >= *deadline && exit_status.is_none() {
-                            let descendants = descendants.clone();
-                            let pid = self.pid;
-                            // Escalate without blocking the loop.
-                            tokio::spawn(async move { procutil::terminate_tree(pid, &descendants, STOP_TERM_GRACE).await });
-                            stop_deadline = Some((tokio::time::Instant::now() + Duration::from_secs(3600), Vec::new()));
-                        }
+                    if has_child
+                        && let Some((deadline, descendants)) = &stop_deadline
+                        && tokio::time::Instant::now() >= *deadline
+                        && exit_status.is_none()
+                    {
+                        let descendants = descendants.clone();
+                        let pid = self.pid;
+                        // Escalate without blocking the loop.
+                        tokio::spawn(async move { procutil::terminate_tree(pid, &descendants, STOP_TERM_GRACE).await });
+                        stop_deadline = Some((tokio::time::Instant::now() + Duration::from_secs(3600), Vec::new()));
+                    }
                 }
             }
         }
@@ -640,18 +760,20 @@ impl Actor {
         }
 
         // The crash reason is usually the last thing written to stderr: drain it before reporting.
-        if !stderr_done {
+        if !stderr_done && let Some(err_stream) = &mut stderr {
             let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                while let Some(Ok(line)) = stderr.next().await {
+                while let Some(Ok(line)) = err_stream.next().await {
                     self.on_stderr(line);
                 }
             })
             .await;
         }
         // Kill stragglers that left the process group (background shells, MCP servers).
-        let leftovers = procutil::descendants(self.pid);
-        if !leftovers.is_empty() {
-            procutil::terminate_tree(self.pid, &leftovers, STOP_TERM_GRACE).await;
+        if self.pid > 0 {
+            let leftovers = procutil::descendants(self.pid);
+            if !leftovers.is_empty() {
+                procutil::terminate_tree(self.pid, &leftovers, STOP_TERM_GRACE).await;
+            }
         }
         for (_, (reply, _)) in self.host_requests.drain() {
             let _ = reply.send(Err("the session process has exited".into()));
@@ -703,7 +825,9 @@ impl Actor {
             match effect {
                 Effect::Wire(message) => {
                     if !self.write_wire(&message.to_string()).await {
-                        let _ = self.child.start_kill();
+                        if let Some(c) = &mut self.child {
+                            let _ = c.start_kill();
+                        }
                         return false;
                     }
                 }
@@ -719,7 +843,7 @@ impl Actor {
         self.shared.bridge_busy.store(
             self.bridge
                 .as_ref()
-                .is_some_and(super::codex::Bridge::busy_for_update),
+                .is_some_and(EngineBridge::busy_for_update),
             Ordering::Release,
         );
         true
@@ -792,7 +916,9 @@ impl Actor {
             if self.bridge.as_mut().is_some_and(|b| b.expire(&id)) {
                 self.stdin = None;
                 self.notice("error","Codex did not confirm the session settings change. The session has been stopped.");
-                let _ = self.child.start_kill();
+                if let Some(c) = &mut self.child {
+                    let _ = c.start_kill();
+                }
             }
             if let Some((tx, _)) = self.host_requests.remove(&id) {
                 let _ = tx.send(Err("timeout".into()));
@@ -905,7 +1031,11 @@ impl Actor {
                 .await;
             tokio::time::sleep(INTERRUPT_GRACE.min(Duration::from_millis(500))).await;
         }
-        let descendants = procutil::descendants(self.pid);
+        let descendants = if self.pid > 0 {
+            procutil::descendants(self.pid)
+        } else {
+            Vec::new()
+        };
         // Closing stdin lets the CLI finish writing its transcript and exit on its own.
         self.stdin = None;
         (tokio::time::Instant::now() + STOP_STDIN_GRACE, descendants)
@@ -930,7 +1060,9 @@ impl Actor {
                 }
                 Err(e) => {
                     self.notice("error", &format!("Stopped an invalid Codex stream: {e}"));
-                    let _ = self.child.start_kill();
+                    if let Some(c) = &mut self.child {
+                        let _ = c.start_kill();
+                    }
                 }
             }
         } else {
@@ -1293,6 +1425,7 @@ mod tests {
             pid: 0,
             epoch: 1,
             native: true,
+            has_codex: true,
             cmd,
             shared: initial_shared("chat", "/tmp", 1),
         };

@@ -192,6 +192,48 @@ fn can_read(dir: &Path) -> bool {
     !dir.exists() || std::fs::read_dir(dir).is_ok()
 }
 
+pub async fn agy_status(paths: &Paths, env: &EnvSnapshot) -> CliStatus {
+    let mut st = CliStatus {
+        tested_version: "1.6.4".into(),
+        ..Default::default()
+    };
+    let bin = std::env::var_os("EXUI_AGY_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| env.which("agy"))
+        .or_else(|| {
+            let native = paths.home.join(".local/bin/agy");
+            native.is_file().then_some(native)
+        });
+    let Some(bin) = bin else {
+        st.error = Some("The agy command was not found on your PATH.".into());
+        return st;
+    };
+    st.path = Some(bin.display().to_string());
+    match run(&bin, &["--version"], env, Duration::from_secs(10)).await {
+        Some((true, out)) => {
+            st.found = true;
+            st.version = out
+                .split_whitespace()
+                .find(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+                .map(str::to_owned);
+        }
+        _ => {
+            st.error = Some(format!("{} didn't run.", bin.display()));
+            return st;
+        }
+    }
+    if let Some((success, _)) =
+        run(&bin, &["login", "--status"], env, Duration::from_secs(15)).await
+    {
+        st.logged_in = Some(success);
+        if success {
+            st.auth_method = Some("Antigravity CLI".into());
+        }
+    }
+    st
+}
+
 /// `compat`: the running app's compatibility checker (None for the command-line `doctor`).
 pub async fn report(
     paths: &Paths,
@@ -200,21 +242,61 @@ pub async fn report(
     port_ok: bool,
     compat: Option<&CompatChecker>,
 ) -> DoctorReport {
-    let cli = cli_status(bin, env).await;
+    let (cli, agy) = tokio::join!(cli_status(bin, env), agy_status(paths, env));
+    let any_cli = cli.found || agy.found;
     let mut checks = vec![Check {
         id: "cli".into(),
-        ok: cli.found,
+        ok: cli.found || agy.found,
         title: if cli.found {
             format!("Codex {}", cli.version.clone().unwrap_or_default())
+        } else if agy.found {
+            "Codex not installed (optional)".into()
         } else {
             "Codex not found".into()
         },
-        detail: cli
-            .error
-            .clone()
-            .unwrap_or_else(|| cli.path.clone().unwrap_or_default()),
-        fix: (!cli.found).then(|| "install".into()),
+        detail: if cli.found {
+            cli.path.clone().unwrap_or_default()
+        } else if agy.found {
+            "Running in native Antigravity mode. Install Codex CLI anytime to add GPT models."
+                .into()
+        } else {
+            cli.error.clone().unwrap_or_else(|| {
+                "Install Codex CLI (codex) or Google Antigravity CLI (agy).".into()
+            })
+        },
+        fix: (!any_cli).then(|| "install".into()),
     }];
+    checks.push(Check {
+        id: "antigravity".into(),
+        ok: agy.found || cli.found,
+        title: if agy.found {
+            format!("Antigravity {}", agy.version.clone().unwrap_or_default())
+                .trim()
+                .to_owned()
+        } else {
+            "Antigravity CLI not installed (optional)".into()
+        },
+        detail: if agy.found {
+            match agy.logged_in {
+                Some(true) => format!("{} · Signed in", agy.path.clone().unwrap_or_default()),
+                Some(false) => "Found, but not signed in. Run `agy login` on your Mac.".into(),
+                None => agy.path.clone().unwrap_or_default(),
+            }
+        } else {
+            "Optional: install Google Antigravity CLI (agy) for native Gemini and Claude models."
+                .into()
+        },
+        fix: None,
+    });
+    if agy.found && agy.logged_in == Some(false) && !cli.found {
+        checks.push(Check {
+            id: "auth".into(),
+            ok: false,
+            title: "Not signed in to Antigravity".into(),
+            detail: "Run `agy login` on your Mac to sign in to Antigravity.".into(),
+            fix: Some("login".into()),
+        });
+    }
     if cli.found {
         checks.push(compat_check(cli.version.as_deref(), compat).await);
         // Only the running server has seen chat traffic (the command-line doctor has none).

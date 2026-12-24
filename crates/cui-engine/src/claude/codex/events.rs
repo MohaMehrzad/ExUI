@@ -17,15 +17,12 @@ impl Bridge {
         let error = v.get("error").map(|e| text(&e["message"]).to_owned());
         let mut out = Vec::new();
         match r {
-            Request::WorkspaceStart(client) => {
-                return self.workspace_started(&client, result, error).await;
-            }
             Request::WorkspaceSave(mut turn) => {
                 if let Some(e) = error {
                     turn["status"] = json!("failed");
                     turn["error"] = json!({"message":format!("Workspace actions may have completed, but saving the conversation failed. Check changes before resending. {e}")});
                 }
-                self.complete(&turn, &mut out).await;
+                self.complete_agy_saved(&turn, &mut out).await;
             }
             Request::Control(id) => {
                 if !id.is_empty() {
@@ -45,7 +42,11 @@ impl Bridge {
                     out.push(reply(&id, Err(anyhow::anyhow!(e))));
                     out.extend(self.cancel_queue());
                 } else {
+                    let mode_changed = self.settings.mode != settings.mode;
                     self.settings = settings;
+                    if mode_changed && let Some(rt) = &mut self.agy {
+                        let _ = rt.set_mode(&self.settings.mode).await;
+                    }
                     out.push(self.init());
                     out.push(reply(&id, Ok(result.clone())));
                     out.extend(self.next_queued());
@@ -119,15 +120,41 @@ impl Bridge {
         let turn = text(&p["turnId"]);
         let id = text(&item["id"]);
         let line = json!({"payload":item});
-        if kind == "commandExecution"
-            && done
-            && let Some(t) = &mut self.team
-            && t.run.options.share_changes == Some(true)
-            && t.run.turn_id.as_deref() == Some(turn)
-            && let Some(checks) = t.changes["exits"].as_array_mut()
-            && checks.len() < 100
-        {
-            checks.push(json!({"id":id,"exitCode":item["exitCode"],"status":item["status"]}));
+        if kind == "commandExecution" && done {
+            if let Some(cap) = &mut self.codex_capture {
+                let cmd = match &item["command"] {
+                    Value::Array(a) => a
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    Value::String(s) => s.clone(),
+                    _ => String::new(),
+                };
+                if !cmd.is_empty() {
+                    let output = item["aggregatedOutput"]
+                        .as_str()
+                        .or_else(|| item["aggregated_output"].as_str())
+                        .or_else(|| item["output"].as_str())
+                        .unwrap_or_default();
+                    cap.commands_run.push(continuity::CommandSummary {
+                        command: cmd,
+                        exit_code: item["exitCode"]
+                            .as_i64()
+                            .or_else(|| item["exit_code"].as_i64()),
+                        output_tail: (!output.trim().is_empty())
+                            .then(|| continuity::tail_chars(output, 400)),
+                    });
+                }
+            }
+            if let Some(t) = &mut self.team
+                && t.run.options.share_changes == Some(true)
+                && t.run.turn_id.as_deref() == Some(turn)
+                && let Some(checks) = t.changes["exits"].as_array_mut()
+                && checks.len() < 100
+            {
+                checks.push(json!({"id":id,"exitCode":item["exitCode"],"status":item["status"]}));
+            }
         }
         if kind == "userMessage" {
             if !done {
@@ -162,11 +189,26 @@ impl Bridge {
         }
         if kind == "fileChange" {
             self.changes.insert(id.into(), item["changes"].clone());
-            if done
-                && self.active.as_deref() == Some(turn)
-                && let Some(workspace) = self.team.as_mut().and_then(|t| t.workspace.as_mut())
-            {
-                workspace.edits.push(item.clone());
+            if done && let Some(cap) = &mut self.codex_capture {
+                for change in array(&item["changes"]) {
+                    if let Some(path) = change["path"].as_str() {
+                        let k = change
+                            .pointer("/kind/type")
+                            .and_then(Value::as_str)
+                            .or_else(|| change["type"].as_str())
+                            .unwrap_or("edit");
+                        let norm_kind = match k {
+                            "add" => "add",
+                            "delete" => "delete",
+                            _ => "edit",
+                        };
+                        cap.files_changed.push(continuity::FileChangeSummary {
+                            path: path.to_owned(),
+                            kind: norm_kind.into(),
+                            detail: None,
+                        });
+                    }
+                }
             }
         }
         if matches!(kind, "agentMessage" | "reasoning" | "plan") {
@@ -199,6 +241,13 @@ impl Bridge {
             let tool = msg["message"]["content"][0]["type"] == "tool_use";
             if done && kind == "agentMessage" && crate::team::final_answer(item) {
                 self.team_response(turn, id, &msg);
+                if let Some(cap) = &mut self.codex_capture
+                    && let Some(txt) = item["text"]
+                        .as_str()
+                        .or_else(|| msg["message"]["content"][0]["text"].as_str())
+                {
+                    cap.assistant_answer = txt.to_owned();
+                }
             }
             out.push(Ui(msg));
             if done
@@ -218,14 +267,40 @@ impl Bridge {
             return;
         }
         let failed = turn["status"] == "failed";
-        if self.team.as_ref().is_some_and(|t| t.workspace.is_some()) {
-            self.save_workspace(turn, out).await;
-            return;
-        }
         let stopped =
             turn["status"] == "interrupted" || self.team.as_ref().is_some_and(|t| t.cancelled);
         if stopped || failed {
             self.plan = None;
+        }
+        if let Some(cap) = self.codex_capture.take()
+            && (!cap.user_prompt.is_empty()
+                || !cap.assistant_answer.is_empty()
+                || !cap.files_changed.is_empty()
+                || !cap.commands_run.is_empty())
+        {
+            self.ledger.record_turn(continuity::TurnRecord {
+                turn_id: id.to_owned(),
+                engine: continuity::EngineKind::Codex,
+                model: cap.model,
+                was_team: cap.was_team,
+                user_prompt: cap.user_prompt,
+                had_images: cap.had_images,
+                files_changed: cap.files_changed,
+                commands_run: cap.commands_run,
+                assistant_answer: cap.assistant_answer,
+                team_plan: self.team.as_ref().map(|t| t.run.plan.clone()),
+                team_findings: self
+                    .team
+                    .as_ref()
+                    .map(|t| {
+                        crate::team::findings(&t.run)
+                            .into_iter()
+                            .filter_map(|f| f["report"].as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
+            let _ = self.ledger.save(&self.db, &self.id).await;
         }
         if let Some(message) = turn["error"]["message"].as_str() {
             out.push(Error(message.to_owned()));

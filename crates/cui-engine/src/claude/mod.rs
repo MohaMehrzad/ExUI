@@ -1,6 +1,8 @@
-//! Live Codex app-server sessions and the normalized event stream used by the UI.
+//! Live Codex and native Antigravity sessions over ExUI's normalized event stream.
 
+pub(crate) mod agy;
 mod codex;
+pub(crate) mod continuity;
 mod rewind;
 
 pub mod drift;

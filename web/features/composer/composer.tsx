@@ -359,7 +359,7 @@ export function Composer(props: ComposerProps) {
           executorMenu.status ? (
             <p role="status" className="px-4 pt-2 text-xs text-fg-muted">{executorMenu.status}</p>
           ) : executorMenu.routedThroughAntigravity ? (
-            <p className="px-4 pt-2 text-xs text-fg-muted">Antigravity receives your request, attached images, and tool results.</p>
+            <p className="px-4 pt-2 text-xs text-fg-muted">Native Antigravity session · chat context syncs when switching models.</p>
           ) : props.model === ASTRA ? (
             <p className="px-4 pt-2 text-xs text-fg-muted">Astra will run this message only.</p>
           ) : null
@@ -430,7 +430,7 @@ export function Composer(props: ComposerProps) {
           rows={1}
           disabled={disabled}
           aria-label={props.teamBar ? "Message team" : "Message Codex"}
-          placeholder={disabled ? props.disabledReason : (props.suggestion ?? props.placeholder ?? (running ? "Queue a follow-up…" : props.teamBar ? "Ask your team…" : "Ask Codex…"))}
+          placeholder={disabled ? props.disabledReason : (props.suggestion ?? props.placeholder ?? (running ? "Queue a follow-up…" : props.teamBar ? "Ask your team…" : executorMenu?.routedThroughAntigravity ? "Ask Antigravity…" : "Ask Codex…"))}
           onChange={(e) => {
             setText(e.target.value);
             updateMenu(e.target.value, e.target.selectionStart);

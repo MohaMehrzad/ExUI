@@ -693,9 +693,9 @@ pub async fn answer(
         }
     }
     let device = &caller.device;
-    // A custom denial note is also a new user instruction to Codex.
+    // A custom denial note is also a new user instruction to the active agent.
     if outcome == "deny"
-        && req.input_id.starts_with("rpc:")
+        && (req.input_id.starts_with("rpc:") || req.input_id.starts_with("agy:"))
         && response["message"] != "The user declined this action."
         && response["message"] != "The user chose not to answer."
     {
@@ -1095,17 +1095,22 @@ pub async fn delete(
         .await?
         .ok_or_else(|| ApiError::not_found("No such session."))?;
     let file = summary.path.clone();
-    // Only ever touch files inside the CLI's projects folder.
-    let projects = std::fs::canonicalize(if summary.is_archived() {
-        s.engine.paths.claude_dir.join("archived_sessions")
-    } else {
-        s.engine.paths.projects_dir()
-    })
-    .map_err(anyhow::Error::from)?;
+    // Only ever touch files inside the CLI's projects folder or ExUI's Antigravity sessions folder.
     let canonical = std::fs::canonicalize(&file).map_err(anyhow::Error::from)?;
-    if !canonical.starts_with(&projects) {
+    let allowed_roots: Vec<PathBuf> = [
+        if summary.is_archived() {
+            s.engine.paths.claude_dir.join("archived_sessions")
+        } else {
+            s.engine.paths.projects_dir()
+        },
+        s.engine.paths.agy_sessions_dir(),
+    ]
+    .into_iter()
+    .filter_map(|p| std::fs::canonicalize(p).ok())
+    .collect();
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
         return Err(ApiError::forbidden(
-            "Refusing to delete a file outside the Codex projects folder.",
+            "Refusing to delete a file outside ExUI's session folders.",
         ));
     }
     let sidecar = canonical.with_extension("");
@@ -1138,8 +1143,12 @@ pub async fn delete(
             tx.execute("DELETE FROM session_meta WHERE session_id = ?1", [&id])?;
             tx.execute("DELETE FROM checkpoints WHERE session_id = ?1", [&id])?;
             tx.execute(
-                "DELETE FROM kv WHERE key=?1 OR key=?2",
-                [format!("usage:{id}"), format!("team:inflight:{id}")],
+                "DELETE FROM kv WHERE key=?1 OR key=?2 OR key=?3",
+                [
+                    format!("usage:{id}"),
+                    format!("team:inflight:{id}"),
+                    format!("chat:ledger:{id}"),
+                ],
             )?;
             if uuid::Uuid::parse_str(&id).is_ok() {
                 tx.execute(

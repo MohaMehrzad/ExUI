@@ -4,7 +4,7 @@
 
 # ExUI
 
-**A native macOS web workspace for Codex and multi-model Google Antigravity Agent Teams (Gemini, GPT, Claude).**
+**A native macOS web workspace for Codex and Google Antigravity — with native `agy acp`, seamless cross-model continuity, and multi-model Agent Teams (Gemini, GPT, Claude).**
 
 [![CI](https://github.com/MohaMehrzad/ExUI/actions/workflows/ci.yml/badge.svg)](https://github.com/MohaMehrzad/ExUI/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/MohaMehrzad/ExUI?display_name=tag)](https://github.com/MohaMehrzad/ExUI/releases/latest)
@@ -25,9 +25,9 @@
 
 ## Features
 
-- **Multi-model direct chat with images** — Switch models right beside the permission mode. With Antigravity (`agy`) installed, **Neon XHigh** is the default. Gemini and Claude (Opus 5.5 & Sonnet 5.5) route through Antigravity with inline image attachments via `agy acp`; GPT routes through Codex with native `input_image` support.
-- **Multi-model Agent Teams** — Coordinate up to 6 specialists across Gemini, GPT, and Claude in structured DAGs with a 1,000-role specialty directory, live call timeline, independent cross-family review (`Changes requested` findings), persistent warm Antigravity workspace sessions, and automatic ACP fallback.
-- **Single workspace writer & Rewind** — Codex sandboxing and interactive command approvals stay in control. Preview and rewind supported file changes recorded during ExUI turns without losing the conversation.
+- **Native Codex & Antigravity engines with cross-model continuity** — Switch freely between Gemini, Claude (Opus 5.5 & Sonnet 5.5), and GPT inside one chat and project. Gemini and Claude run directly over a persistent `agy acp --stdio` session (real streaming, native tools, inline images, interactive approvals, live context usage, and instant `session/set_model` switching); switching between Codex (GPT) and Antigravity automatically syncs a bounded, secret-redacted continuity ledger (files changed, commands run, exit codes, and outcomes) so the next model picks up seamlessly. Works with both CLIs, Codex-only, or Antigravity-only.
+- **Multi-model Agent Teams** — Coordinate up to 6 specialists across Gemini, GPT, and Claude in structured DAGs with a 1,000-role specialty directory, live call timeline, independent cross-family review (`Changes requested` findings), and native workspace execution on either Antigravity (`agy acp`) or Codex.
+- **Single workspace writer, Changes & Rewind** — Sandboxing and interactive approvals stay in control across both engines. Preview and rewind supported file changes recorded on Codex or Antigravity turns without losing the conversation.
 - **Opt-in Shared Project Memory** — Approve project decisions with anchored file digests, secret-guard filtering, expiry, and automatic staleness detection before sharing context across providers.
 - **Try Several Ways** — Fork 2–4 parallel Codex sessions in isolated Git worktrees from `HEAD`, compare diffs side by side, and keep one or discard the rest.
 - **Live Usage & Reset Forecasting** — Track 5-hour and weekly quota windows in the top bar with burn-rate exhaustion estimates and exact reset timestamps.
@@ -51,7 +51,7 @@ flowchart LR
 
 - **Orchestrator (Lead)**: Defaults to **Neon XHigh** for new teams. Switch between **Neon XHigh** and **Astra 6.3 XHigh** at any time for future turns.
 - **Specialists**: Choose **Automatic** task-based routing (excludes Astra 6.3) or **Choose models** for an exact roster of up to 6 specialists across GPT, Gemini, and Claude. Specialists receive supplied text only (plus opt-in `@mentioned` files or approved Project Memory notes) and never run tools directly.
-- **Workspace Executor**: Defaults to **Neon XHigh** and runs tool steps inside a single warm isolated `agy` process per turn (with automatic `stream-json` → `agy acp` fallback). Switch **Executor** to any direct Gemini, Claude, or GPT model per chat; for hard tasks, select **GPT-6.3-Astra** at **Extra high** or above.
+- **Workspace Executor**: Defaults to **Neon XHigh** and runs natively on `agy acp --stdio` (real token streaming, native file/command/MCP tools, interactive approvals, and unified diff capture for Changes & Rewind) or natively on Codex when a GPT executor is selected. Switch **Executor** to any direct Gemini, Claude, or GPT model per chat; for hard tasks, select **GPT-6.3-Astra** at **Extra high** or above.
 - **Review & Accountability**: Cross-family reviewers verify producer deliverables and surface `Changes requested` findings alongside accepted reports without blocking the workspace when at least one producer succeeds. Every contribution appears in the **Team report** with call timeline metrics and optional usefulness ratings.
 
 See [docs/AGENT-TEAMS.md](docs/AGENT-TEAMS.md) for quotas, data sharing boundaries, and configuration details.
@@ -102,12 +102,14 @@ More previews: [Codex session](docs/previews/native-session.png) · [Command app
 ### Prerequisites
 
 - **macOS** on Apple Silicon
-- **[Codex CLI](https://github.com/openai/codex)** (`codex`) signed in to your account
-- **Optional:** Google Antigravity CLI (`agy`) signed in for Gemini and Claude direct chat & Agent Teams
+- At least one supported CLI signed in on your Mac:
+  - **[Codex CLI](https://github.com/openai/codex)** (`codex login`) for GPT models and Codex features
+  - **Google Antigravity CLI** (`agy login`) for native Gemini and Claude models
+  - Install **both** for full dual-engine cross-model switching and 3-family Agent Teams (Gemini + GPT + Claude)
 
 ### Option 1 — Download from GitHub Releases
 
-1. Download `ExUI-v0.4.9-macos-arm64.zip` from [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases/latest) (built cleanly on GitHub Actions with SHA-256 checksums in `SHA256SUMS.txt`).
+1. Download `ExUI-v0.5.0-macos-arm64.zip` from [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases/latest) (built cleanly on GitHub Actions with SHA-256 checksums in `SHA256SUMS.txt`).
 2. Unzip `ExUI.app` and move it where you like (e.g., `/Applications`).
 3. Because the launcher is ad hoc signed for local use, clear the macOS quarantine attribute on first launch:
    ```bash

@@ -59,6 +59,10 @@ impl Paths {
     pub fn projects_dir(&self) -> PathBuf {
         self.claude_dir.join("sessions")
     }
+    /// Standalone native Antigravity session transcripts (`<data_dir>/agy-sessions`).
+    pub fn agy_sessions_dir(&self) -> PathBuf {
+        self.data_dir.join("agy-sessions")
+    }
     /// Live-session registry of the CLI (`<pid>.json`).
     pub fn cli_sessions_dir(&self) -> PathBuf {
         self.claude_dir.join("sessions")

@@ -35,7 +35,7 @@ test("Ask Codex defaults to direct Neon, switches providers and uses Astra once 
   await stopSession(page, id);
   await page.reload();
   await expect(model).toHaveText("Neon XHigh · Default");
-  await expect(box).toHaveAttribute("placeholder", "Ask Codex…");
+  await expect(box).toHaveAttribute("placeholder", "Ask Antigravity…");
   await page.screenshot({ path: join(dir, "solo-chat.png"), animations: "disabled" });
   await model.click();
   await expect(item(/Gemini Neon.*XHigh/i)).toBeVisible();
@@ -78,7 +78,11 @@ test("Ask Codex defaults to direct Neon, switches providers and uses Astra once 
     ["SOLOHARD", "workspace", "gpt-6.3-astra"], ["SOLORETURN", "workspace", neon],
     ["SOLOCLAUDE", "workspace", "claude-sonnet-5-5-medium"], ["SOLOGPT", "workspace", "gpt-6.2-sol"],
   ]);
-  expect(rows[1]).toMatchObject({ priorDirect: true, sawPriorAnswer: true });
+  // After stop + resume, Antigravity natively reloads the same ACP session ID via session/load.
+  expect(rows[1].loadedExisting).toBe(true);
+  expect(rows[1].sessionId).toBe(rows[0].sessionId);
+  // Switching Neon -> Astra (Codex) passes cross-engine continuity from Antigravity.
+  expect(rows[2].hasContinuity).toBe(true);
   // Codex 0.179 records Ultra as the requested effort and transmits xhigh
   // to Responses. Check both ends of the adapter (docs/PROTOCOL.md).
   const sessions = join(dir, "codex", "sessions");
@@ -87,7 +91,14 @@ test("Ask Codex defaults to direct Neon, switches providers and uses Astra once 
     .map((line) => JSON.parse(line)).filter((r) => r.type === "turn_context");
   expect(contexts.some((r) => r.payload.model === "gpt-6.3-astra" && r.payload.effort === "ultra")).toBe(true);
   expect(rows[2].effort).toBe("xhigh");
-  expect(rows[3].priorDirect).toBe(false);
-  expect(rows[4].priorDirect).toBe(false);
+  // Returning Astra -> Neon delivers GPT's turn continuity into the persistent ACP session.
+  expect(rows[3].hasContinuity).toBe(true);
+  expect(rows[3].sawPriorGpt).toBe(true);
+  // Switching Neon -> Claude Sonnet reuses the exact same live ACP process & session natively.
+  expect(rows[4].pid).toBe(rows[3].pid);
+  expect(rows[4].sessionId).toBe(rows[3].sessionId);
+  expect(rows[4].hasContinuity).toBe(false);
+  // Switching Claude Sonnet -> GPT Sol delivers Antigravity's turns via cross-engine continuity.
+  expect(rows[5].hasContinuity).toBe(true);
   check();
 });
