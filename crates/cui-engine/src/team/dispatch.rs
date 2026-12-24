@@ -304,11 +304,20 @@ impl Graph<'_> {
         )
     }
     pub async fn run(&self, run: &mut TeamRun) -> Result<()> {
+        self.run_with_deadline(run, None).await.map(|_| ())
+    }
+
+    pub async fn run_with_deadline(
+        &self,
+        run: &mut TeamRun,
+        deadline: Option<std::time::Duration>,
+    ) -> Result<bool> {
         ensure!(
             run.agents.len() <= MAX_TASKS,
             "Too many planned assignments."
         );
         let schema = schema();
+        let deadline_at = deadline.map(|d| tokio::time::Instant::now() + d);
         let mut transport_retries = BTreeMap::<usize, u8>::new();
         let mut format_retries = BTreeSet::new();
         let mut consulted = BTreeSet::new();
@@ -316,6 +325,11 @@ impl Graph<'_> {
         let mut replaced = BTreeSet::new();
         let mut accepted_bytes = run.agents.iter().map(|a| a.output.len()).sum::<usize>();
         for _ in 0..MAX_ROUNDS {
+            if deadline_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                stop_incomplete(run);
+                let _ = self.events.send(run.clone());
+                return Ok(false);
+            }
             fail_dependents(&mut run.agents);
             if !run.agents.iter().any(pending) {
                 break;
@@ -329,7 +343,15 @@ impl Graph<'_> {
                 .iter()
                 .all(|&i| run.agents[i].state == State::Retrying)
             {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let expired = tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => false,
+                    _ = sleep_until_deadline(deadline_at) => true,
+                };
+                if expired {
+                    stop_incomplete(run);
+                    let _ = self.events.send(run.clone());
+                    return Ok(false);
+                }
             }
             let mut jobs = FuturesUnordered::new();
             let (sender, mut receiver) = mpsc::unbounded_channel::<(usize, u64)>();
@@ -385,6 +407,12 @@ impl Graph<'_> {
             let _ = self.events.send(run.clone());
             while !jobs.is_empty() {
                 tokio::select! {biased;
+                    _ = sleep_until_deadline(deadline_at) => {
+                        drop(jobs);
+                        stop_incomplete(run);
+                        let _ = self.events.send(run.clone());
+                        return Ok(false);
+                    }
                     Some((i,ms))=receiver.recv()=>{
                         mark_running(&mut run.agents[i],ms);
                         let _=self.events.send(run.clone());
@@ -462,7 +490,7 @@ impl Graph<'_> {
             );
         }
         let _ = self.events.send(run.clone());
-        Ok(())
+        Ok(true)
     }
 
     fn replace(&self, run: &mut TeamRun, i: usize, h: Handoff) {
@@ -542,6 +570,25 @@ impl Graph<'_> {
             .push(help.id.clone().context("Missing peer task ID")?);
         run.agents.push(help);
         Ok(())
+    }
+}
+fn stop_incomplete(run: &mut TeamRun) {
+    for a in run
+        .agents
+        .iter_mut()
+        .filter(|a| matches!(a.state, State::Waiting | State::Retrying | State::Running))
+    {
+        terminal(
+            a,
+            State::Stopped,
+            "Specialist did not finish before the team preparation window ended.",
+        );
+    }
+}
+async fn sleep_until_deadline(deadline_at: Option<tokio::time::Instant>) {
+    match deadline_at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 fn mark_running(a: &mut Assignment, ms: u64) {

@@ -133,7 +133,7 @@ impl Workspace {
         json!({"model_catalog_json":self.catalog.path(),"model_providers":{(PROVIDER):{
             "name":"ExUI Antigravity", "base_url":self.address, "wire_api":"responses",
             "requires_openai_auth":false,"request_max_retries":0,"stream_max_retries":0,
-            "supports_websockets":false
+            "stream_idle_timeout_ms":660_000,"supports_websockets":false
         }}})
     }
 }

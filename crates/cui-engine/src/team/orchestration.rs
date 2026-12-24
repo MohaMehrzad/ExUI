@@ -15,6 +15,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+const PREPARE_DEADLINE: Duration = Duration::from_secs(3600);
+const GRAPH_DEADLINE: Duration = Duration::from_secs(3300);
+const REVIEW_DEADLINE: Duration = Duration::from_secs(2700);
+
 /// The starting material is private to this live turn. It is never part of a
 /// progress event, saved report or automatic handoff to the next turn.
 #[derive(Debug)]
@@ -205,7 +209,7 @@ impl Job {
                     }
                 };
                 run.phase = TeamPhase::Delegating;
-                Graph {
+                let graph_completed = Graph {
                     providers: &providers,
                     pack: &pack,
                     input: &input,
@@ -214,7 +218,7 @@ impl Job {
                     events: &tx,
                     verification: None,
                 }
-                .run(&mut run)
+                .run_with_deadline(&mut run, Some(GRAPH_DEADLINE))
                 .await?;
                 let production = run
                     .agents
@@ -223,43 +227,48 @@ impl Job {
                         a.stage.as_deref() == Some("production") && a.state == AgentState::Done
                     })
                     .count();
-                ensure!(
-                    production > 0,
-                    "All specialists failed or were blocked from producing usable evidence. No workspace action was started."
-                );
-                let is_review_finding = |a: &super::Assignment| {
-                    a.state == AgentState::Blocked
-                        && (a.role == "review" || a.stage.as_deref() == Some("review"))
-                        && a.evidence.as_ref().is_some_and(|e| !e.is_empty())
-                };
-                let non_done: Vec<_> = run
-                    .agents
-                    .iter()
-                    .filter(|a| a.state != AgentState::Done)
-                    .collect();
-                if !non_done.is_empty() {
-                    if non_done.iter().all(|a| is_review_finding(a)) {
-                        run.warnings.push("A reviewer requested changes. Its findings reached the workspace alongside the accepted reports.".into());
-                    } else {
-                        run.warnings.push("Some assignments were blocked or failed. Only accepted evidence and separately labelled unresolved findings reached the workspace.".into());
-                    }
-                }
-                if substantial && run.options.workers.is_empty() && run.options.limit >= 2 {
-                    let owners = run
+                if !graph_completed {
+                    ensure!(production > 0, "Team preparation deadline reached.");
+                    run.warnings.push("Some specialists did not finish within the preparation window. Completed reports reached the workspace.".into());
+                } else {
+                    ensure!(
+                        production > 0,
+                        "All specialists failed or were blocked from producing usable evidence. No workspace action was started."
+                    );
+                    let is_review_finding = |a: &super::Assignment| {
+                        a.state == AgentState::Blocked
+                            && (a.role == "review" || a.stage.as_deref() == Some("review"))
+                            && a.evidence.as_ref().is_some_and(|e| !e.is_empty())
+                    };
+                    let non_done: Vec<_> = run
                         .agents
                         .iter()
-                        .filter(|a| {
-                            (a.state == AgentState::Done && a.stage.as_deref() != Some("help"))
-                                || (a.stage.as_deref() == Some("review")
-                                    && a.state == AgentState::Blocked
-                                    && a.evidence.as_ref().is_some_and(|e| !e.is_empty()))
-                        })
-                        .map(|a| routing::identity(&a.model))
-                        .collect::<std::collections::BTreeSet<_>>();
-                    ensure!(
-                        owners.len() >= 2,
-                        "The complex assignment did not receive independent specialist evidence. No workspace action was started."
-                    );
+                        .filter(|a| a.state != AgentState::Done)
+                        .collect();
+                    if !non_done.is_empty() {
+                        if non_done.iter().all(|a| is_review_finding(a)) {
+                            run.warnings.push("A reviewer requested changes. Its findings reached the workspace alongside the accepted reports.".into());
+                        } else {
+                            run.warnings.push("Some assignments were blocked or failed. Only accepted evidence and separately labelled unresolved findings reached the workspace.".into());
+                        }
+                    }
+                    if substantial && run.options.workers.is_empty() && run.options.limit >= 2 {
+                        let owners = run
+                            .agents
+                            .iter()
+                            .filter(|a| {
+                                (a.state == AgentState::Done && a.stage.as_deref() != Some("help"))
+                                    || (a.stage.as_deref() == Some("review")
+                                        && a.state == AgentState::Blocked
+                                        && a.evidence.as_ref().is_some_and(|e| !e.is_empty()))
+                            })
+                            .map(|a| routing::identity(&a.model))
+                            .collect::<std::collections::BTreeSet<_>>();
+                        ensure!(
+                            owners.len() >= 2,
+                            "The complex assignment did not receive independent specialist evidence. No workspace action was started."
+                        );
+                    }
                 }
                 catalog
                     .refresh_executor_after_plan(&providers, &models, &run)
@@ -273,7 +282,7 @@ impl Job {
                     catalog: Some(catalog),
                 })
             };
-            tokio::time::timeout(Duration::from_secs(900), work)
+            tokio::time::timeout(PREPARE_DEADLINE, work)
                 .await
                 .context("Team preparation deadline reached.")?
         });
@@ -468,7 +477,7 @@ impl Job {
                     catalog: None,
                 })
             };
-            tokio::time::timeout(Duration::from_secs(720), work)
+            tokio::time::timeout(REVIEW_DEADLINE, work)
                 .await
                 .context("Team review deadline reached.")?
         });

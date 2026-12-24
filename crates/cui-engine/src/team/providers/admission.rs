@@ -9,7 +9,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 const PROVIDER_LIMIT: usize = 3;
 const TOTAL_LIMIT: usize = 6;
-const QUEUE_LIMIT: Duration = Duration::from_secs(240);
+const QUEUE_LIMIT: Duration = Duration::from_secs(1800);
 
 pub(super) struct Pools {
     all: Semaphore,

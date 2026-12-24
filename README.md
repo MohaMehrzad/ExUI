@@ -107,7 +107,7 @@ More previews: [Codex session](docs/previews/native-session.png) · [Command app
 
 ### Option 1 — Download from GitHub Releases
 
-1. Download `ExUI-v0.4.6-macos-arm64.zip` from [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases/latest) (built cleanly on GitHub Actions with SHA-256 checksums in `SHA256SUMS.txt`).
+1. Download `ExUI-v0.4.7-macos-arm64.zip` from [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases/latest) (built cleanly on GitHub Actions with SHA-256 checksums in `SHA256SUMS.txt`).
 2. Unzip `ExUI.app` and move it where you like (e.g., `/Applications`).
 3. Because the launcher is ad hoc signed for local use, clear the macOS quarantine attribute on first launch:
    ```bash

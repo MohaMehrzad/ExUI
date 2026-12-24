@@ -44,7 +44,7 @@ if sys.argv[1]=='app-server':
         emit(dict(method='item/started',params=dict(threadId='f',turnId='t',item=dict(type='commandExecution'))))
     if model=='gpt-limit':
         turn.update(status='failed',error=dict(codexErrorInfo=dict(responseTooManyFailedAttempts=dict(httpStatusCode=429)),
-            retryAfterSeconds=300,message='secret diagnostic'))
+            retryAfterSeconds=1900,message='secret diagnostic'))
     if model=='gpt-late-error':
         turn.update(error=dict(codexErrorInfo='unauthorized',message='secret diagnostic'))
     if model=='gpt-cut':
@@ -93,7 +93,7 @@ else:
     if model=='gemini-unavailable-high':
         result.update(status='ERROR',error=dict(code='UNAUTHENTICATED',message='secret diagnostic'))
     if model=='claude-sonnet-limit-high':
-        result.update(status='ERROR',error=dict(code=429,message='secret diagnostic',retry_after=300))
+        result.update(status='ERROR',error=dict(code=429,message='secret diagnostic',retry_after=1900))
     emit(dict(event='result',result=result))
     if model=='gemini-late-error-high':
         emit(dict(event='error',error=dict(message='secret diagnostic')))

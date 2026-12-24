@@ -948,6 +948,89 @@ else:
 }
 
 #[tokio::test]
+async fn graph_deadline_preserves_completed_reports_and_stops_stragglers() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("agent");
+    std::fs::write(
+        &exe,
+        r#"#!/usr/bin/env python3
+import sys, json, time
+def emit(v): print(json.dumps(v), flush=True)
+def read(): return json.loads(sys.stdin.readline())
+model = sys.argv[sys.argv.index('--model') + 1]
+emit(dict(event='init', init=dict(model=model, permission_mode='request-review')))
+read()
+if 'carbon' in model:
+    time.sleep(10)
+out = dict(outcome='complete', report='completed report from ' + model, question='', evidence=['verified'])
+emit(dict(event='result', result=dict(status='SUCCESS', structured_output=out)))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env = BTreeMap::from([
+        ("HOME".into(), dir.path().to_string_lossy().into_owned()),
+        (
+            "PATH".into(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        ),
+    ]);
+    let providers = Providers::fixture(exe.clone(), exe, env);
+    let mut run = TeamRun::new(options(TeamLead::Neon), NEON.into(), "test");
+    run.agents = vec![
+        Assignment {
+            id: Some("T1".into()),
+            model: "gemini-4-neon-high".into(),
+            effort: Some("high".into()),
+            role: "verification".into(),
+            stage: Some("production".into()),
+            state: AgentState::Waiting,
+            ..Default::default()
+        },
+        Assignment {
+            id: Some("T2".into()),
+            model: "gemini-4-carbon-high".into(),
+            effort: Some("high".into()),
+            role: "analysis".into(),
+            stage: Some("production".into()),
+            state: AgentState::Waiting,
+            ..Default::default()
+        },
+    ];
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let pack = memory::pack(&db(), std::path::Path::new("/"), "test")
+        .await
+        .unwrap();
+    let input = json!({"request": "test"});
+    let cards = BTreeMap::new();
+    let started = std::time::Instant::now();
+    let completed = dispatch::Graph {
+        providers: &providers,
+        pack: &pack,
+        input: &input,
+        images: &[],
+        cards: &cards,
+        events: &tx,
+        verification: None,
+    }
+    .run_with_deadline(&mut run, Some(std::time::Duration::from_millis(750)))
+    .await
+    .unwrap();
+    assert!(!completed);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(run.agents[0].state, AgentState::Done);
+    assert_eq!(
+        run.agents[0].output,
+        "completed report from gemini-4-neon-high"
+    );
+    assert_eq!(run.agents[1].state, AgentState::Stopped);
+    assert_eq!(
+        run.agents[1].output,
+        "Specialist did not finish before the team preparation window ended."
+    );
+}
+
+#[tokio::test]
 #[ignore = "calls real installed codex and agy CLIs"]
 async fn live_team_prepare_and_workspace_with_real_clis() {
     let paths = crate::paths::Paths::detect().unwrap();

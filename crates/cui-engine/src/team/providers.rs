@@ -27,7 +27,7 @@ const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_STREAM: usize = 16 * 1024 * 1024;
 const STREAM_JSON_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(35);
-const TIMEOUT: Duration = Duration::from_secs(185);
+const TIMEOUT: Duration = Duration::from_secs(600);
 const DENY_PERMISSIONS: &str = r#"{"permissions":{"deny":["command(*)","unsandboxed(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
 static POOLS: LazyLock<Arc<Pools>> = LazyLock::new(|| Arc::new(Pools::new()));
 static PROBES: Semaphore = Semaphore::const_new(3);
@@ -526,10 +526,7 @@ impl Providers {
             timeout(TIMEOUT, live.send(prompt, step_images))
                 .await
                 .map_err(|_| {
-                    Failure::new(
-                        FailureKind::Transient,
-                        "Agent timed out after three minutes.",
-                    )
+                    Failure::new(FailureKind::Transient, "Agent timed out after ten minutes.")
                 })?
         }
         .await;
@@ -606,12 +603,8 @@ impl Providers {
                 Ok(())
             };
             if transport == Transport::Antigravity {
-                let expired = || {
-                    Failure::new(
-                        FailureKind::Transient,
-                        "Agent timed out after three minutes.",
-                    )
-                };
+                let expired =
+                    || Failure::new(FailureKind::Transient, "Agent timed out after ten minutes.");
                 if !request.images.is_empty() {
                     let (cli, sid) = start_google_acp(&mut cmd, request.model, true).await?;
                     timeout(TIMEOUT, run_google_acp(cli, sid, request, before_send))
@@ -684,10 +677,7 @@ impl Providers {
                 )
                 .await
                 .map_err(|_| {
-                    Failure::new(
-                        FailureKind::Transient,
-                        "Agent timed out after three minutes.",
-                    )
+                    Failure::new(FailureKind::Transient, "Agent timed out after ten minutes.")
                 })?
             }
         }

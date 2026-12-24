@@ -2,6 +2,17 @@
 
 All notable changes to ExUI are documented in this file.
 
+## [0.4.7] — 2026-12-24
+
+### Changed
+- Raised per-call advisor/workspace inference timeout from 3 minutes (`185s`) to 10 minutes (`600s`) so `xhigh`/`ultra` reasoning models and large contexts complete without premature timeouts.
+- Raised provider queue admission wait limit from 4 minutes (`240s`) to 30 minutes (`1800s`) so wave-2 specialists waiting behind `PROVIDER_LIMIT = 3` never time out in the queue.
+- Added `"stream_idle_timeout_ms": 660_000` (11 minutes) on the Antigravity loopback Codex provider so Codex's HTTP stream client never disconnects before ExUI's 10-minute inference timeout.
+- Raised team preparation window from 15 minutes to 60 minutes (with a 55-minute graceful specialist cutoff) and team review window from 12 minutes to 45 minutes.
+
+### Fixed
+- Added graceful specialist deadline handoff (`Graph::run_with_deadline`): if the specialist window expires while at least one production specialist has finished, ExUI marks unfinished tasks as **Stopped** and proceeds to the workspace with all completed reports and a visible warning instead of throwing away completed work.
+
 ## [0.4.6] — 2026-12-23
 
 ### Added
