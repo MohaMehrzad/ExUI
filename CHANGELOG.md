@@ -2,6 +2,15 @@
 
 All notable changes to ExUI are documented in this file.
 
+## [0.4.8] — 2026-12-24
+
+### Changed
+- Removed the hard 64-tool-step cap on Antigravity workspace executors (`Route::generate`); long runs now continue until the task completes or you press Stop. Repeated/stale step replay rejection remains enforced.
+- Changed `agy --print-timeout` from `180s` to `0s` in both `WorkspaceSession::start` and `start_google_stream_json` so ExUI's 10-minute per-call inference timeout is the sole timeout instead of `agy` prematurely killing slow turns at 3 minutes.
+
+### Fixed
+- Fixed a rolling `> 192 KiB` tool-history rollover bug in `antigravity.rs`: `sent_history_len` now tracks the untrimmed `total_entries` count instead of trimmed `history.len()`, preventing warm workspace sessions from receiving an empty `[]` delta prompt on long runs. Also guaranteed the most recent tool entry is retained even if a single entry exceeds 192 KiB.
+
 ## [0.4.7] — 2026-12-24
 
 ### Changed

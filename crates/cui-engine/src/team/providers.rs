@@ -1261,7 +1261,7 @@ impl WorkspaceSession {
                 "--output-format",
                 "stream-json",
                 "--print-timeout",
-                "180s",
+                "0s",
                 "--settings",
                 DENY_PERMISSIONS,
                 "--json-schema",
@@ -1618,7 +1618,7 @@ async fn start_google_stream_json(
         "--output-format",
         "stream-json",
         "--print-timeout",
-        "180s",
+        "0s",
         "--settings",
         DENY_PERMISSIONS,
     ]);

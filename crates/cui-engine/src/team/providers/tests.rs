@@ -75,6 +75,7 @@ if sys.argv[1]=='app-server':
 
 else:
     model=sys.argv[sys.argv.index('--model')+1]
+    assert sys.argv[sys.argv.index('--print-timeout')+1]=='0s'
     if model=='gemini-denied-high':
         emit(dict(event='result',result=dict(status='ERROR',error=dict(code='UNAUTHENTICATED'))))
         sys.exit(0)
