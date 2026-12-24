@@ -5,6 +5,45 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+fn is_masked_value(s: &str) -> bool {
+    let trimmed =
+        s.trim_matches(|c: char| matches!(c, '"' | '\'' | '\x60' | ',' | ';' | ')' | ']' | '}'));
+    let mask_count = trimmed.chars().filter(|c| matches!(c, '*' | '•')).count();
+    if mask_count < 3 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = [
+        "github_pat_",
+        "sk-proj-",
+        "sk-ant-",
+        "rk_live_",
+        "sk_live_",
+        "glpat-",
+        "xapp-",
+        "xoxb-",
+        "xoxp-",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "npm_",
+        "akia",
+        "asia",
+        "aiza",
+        "ya29.",
+        "sk-",
+    ]
+    .iter()
+    .find_map(|prefix| lower.strip_prefix(prefix))
+    .unwrap_or(&lower);
+    let visible = rest
+        .chars()
+        .filter(|c| !matches!(c, '*' | '•' | '.'))
+        .count();
+    visible <= 4
+}
+
 /// A conservative backstop for common credential formats. Explicit recipient
 /// selection and human review are still required. Hashes and code examples
 /// containing a word like "password" alone are not credentials.
@@ -15,11 +54,6 @@ pub fn safe_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if [
         "private key-----",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "sk-proj-",
-        "sk-ant-",
         "-----begin pgp private",
         "authorization: bearer ",
         "authorization: basic ",
@@ -28,6 +62,20 @@ pub fn safe_text(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
     {
         return false;
+    }
+    for needle in ["github_pat_", "xoxb-", "xoxp-", "sk-proj-", "sk-ant-"] {
+        for (idx, _) in lower.match_indices(needle) {
+            let tok = lower[idx..]
+                .split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '\x60' | ',' | ';' | '}' | ']' | '\\' | ')')
+                })
+                .next()
+                .unwrap_or("");
+            if !is_masked_value(tok) {
+                return false;
+            }
+        }
     }
     let mut bearer = false;
     for word in
@@ -193,6 +241,7 @@ pub fn safe_text(text: &str) -> bool {
             || ["<", "${", "{{", "option<", "vec<", "&str"]
                 .iter()
                 .any(|prefix| first.starts_with(prefix))
+            || is_masked_value(first)
             || (ambiguous
                 && (first.bytes().all(|b| b.is_ascii_digit())
                     || ["user", "system", "auto", "bearer", "basic", "oauth", "jwt"]

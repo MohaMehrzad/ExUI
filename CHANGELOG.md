@@ -2,6 +2,11 @@
 
 All notable changes to ExUI are documented in this file.
 
+## [0.4.9] — 2026-12-24
+
+### Fixed
+- Allowed genuinely masked/redacted CLI tokens in `safe_text()` (such as `gh auth status` printing `- Token: gho_************************************` or `github_pat_****...`, `sk-proj-****...abcd`, `••••••••••••`, and `********1234`), preventing false-positive `"Possible credential in workspace context"` aborts when running GitHub CLI commands. Real and partially exposed tokens (`> 4` unmasked characters) remain strictly blocked.
+
 ## [0.4.8] — 2026-12-24
 
 ### Changed

@@ -322,6 +322,12 @@ async fn rejected_content_and_links_do_not_get_previewed_or_saved() {
         r#"{"reasoning_token": "number", "token": "integer"}"#
     ));
     assert!(safe_text("Secret: must not leak into any report"));
+    assert!(safe_text(
+        "github.com\n  ✓ Logged in to github.com account example (keyring)\n  - Token: gho_************************************\n  - Token: github_pat_************************************"
+    ));
+    assert!(safe_text("api_key: sk-proj-************************abcd"));
+    assert!(safe_text("token: ••••••••••••"));
+    assert!(safe_text("secret: ********1234"));
     for secret in [
         r#"{"token": "abc123def456"}"#,
         "access_token=ghs_1234567890abcdef",
@@ -329,6 +335,11 @@ async fn rejected_content_and_links_do_not_get_previewed_or_saved() {
         "client_secret: supersecretvalue",
         "password:\n  synthetic",
         r#"{"password":"withheld-canary-90"}"#,
+        "Token: gho_1234567890abcdef1234567890abcdef",
+        "Token: gho_1234567890abcdef****",
+        "Token: github_pat_1234567890abcdef****",
+        "api_key: sk-proj-1234567890abcdef****",
+        "xoxb-1234567890-real-secret",
     ] {
         assert!(!safe_text(secret), "{secret}");
     }
