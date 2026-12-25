@@ -753,8 +753,11 @@ impl StandaloneBridge {
                         t.catalog = catalog;
                     }
                     if t.original.is_some() {
-                        t.writer = Some(team::Writer::acquire(&self.cwd, &self.add_dirs)?);
-                        team::begin_workspace(&self.db, &self.id).await?;
+                        if run.bypass.is_none() {
+                            t.writer =
+                                Some(team::Writer::acquire(&self.cwd, &self.add_dirs, &self.id)?);
+                            team::begin_workspace(&self.db, &self.id).await?;
+                        }
                         self.providers.check_workspace().await?;
                     }
                     Ok::<_, anyhow::Error>((run, input))
@@ -794,8 +797,11 @@ impl StandaloneBridge {
                     }
                     Err(e) => {
                         let reviewing = t.run.phase == TeamPhase::Reviewing;
+                        let direct = t.run.options.direct_chat == Some(true);
                         let msg = if reviewing {
                             format!("Final review failed. The workspace reply is preserved. {e}")
+                        } else if direct {
+                            format!("Request failed before starting. {e}")
                         } else {
                             format!("Team stopped before the workspace turn. {e}")
                         };

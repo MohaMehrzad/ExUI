@@ -35,6 +35,14 @@ const phases: Record<TeamRun["phase"], string> = {
   stopped: "Team stopped",
 };
 
+function phaseLabel(run: TeamRun) {
+  if (run.options.directChat) {
+    if (run.phase === "failed") return "Failed";
+    if (run.phase === "stopped") return "Stopped";
+  }
+  return phases[run.phase];
+}
+
 function Feedback({ session, turn, message, agent }: { session: string; turn: string; message: string; agent: TeamRun["agents"][number] }) {
   const queryClient = useQueryClient();
   const rating = useMutation({
@@ -181,7 +189,7 @@ function ReportDialog({ run, original, close }: { run: TeamRun; original?: strin
     : `${completed} of ${run.agents.length} completed`;
   return (
     <Dialog open onOpenChange={(open) => { if (!open) close(); }} className="sm:max-w-3xl"
-      title={`${runLabel(run)} · ${phases[run.phase]}`}
+      title={`${runLabel(run)} · ${phaseLabel(run)}`}
       description={`${progress}${run.finishedAt ? " · " + duration(Math.max(0, run.finishedAt - run.startedAt)) + " total" : ""}`}>
       <Details run={run} original={original} />
     </Dialog>
@@ -196,9 +204,9 @@ export function TeamProgress({ run }: { run: TeamRun }) {
   return (
     <div className="mx-auto mb-1.5 w-full max-w-(--prose-col) px-3 @2xl/workspace:px-4">
       <div className={clsx("flex items-center gap-1 rounded-control px-2", done ? "bg-warn-soft text-warn" : "bg-working-soft text-working")}>
-        <button type="button" aria-label={`${runLabel(run)} · ${phases[run.phase]} · View ${run.options.directChat ? "model" : "team"} details`} className="flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-control px-1 text-left text-[12.5px]" onClick={() => setOpen(true)}>
+        <button type="button" aria-label={`${runLabel(run)} · ${phaseLabel(run)} · View ${run.options.directChat ? "model" : "team"} details`} className="flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-control px-1 text-left text-[12.5px]" onClick={() => setOpen(true)}>
           {done ? <Network className="size-3.5 shrink-0" aria-hidden /> : <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden />}
-          <span role="status" className="min-w-0 flex-1 truncate">{runLabel(run)} · {phases[run.phase]}</span>
+          <span role="status" className="min-w-0 flex-1 truncate">{runLabel(run)} · {phaseLabel(run)}</span>
           {!!run.agents.length && <span className="shrink-0 tabular-nums">{run.agents.filter((a) => a.state === "running").length} active · {run.agents.filter((a) => a.state === "done").length}/{run.agents.length}</span>}
           <ChevronRight className="size-3.5 shrink-0" aria-hidden />
         </button>

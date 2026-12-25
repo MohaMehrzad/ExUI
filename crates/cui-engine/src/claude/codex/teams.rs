@@ -705,11 +705,20 @@ impl Bridge {
                     }
                     let mut use_agy = false;
                     if t.original.is_some() {
-                        t.writer = Some(team::Writer::acquire(&self.cwd, &self.settings.roots)?);
-                        if team::interrupted(&self.db, &self.id).await? {
-                            run.warnings.push("An earlier team turn was interrupted. Its work was not replayed. Check the native transcript for any changes.".into());
+                        // Only multi-agent Team turns hold a directory-tree writer lease and
+                        // team recovery marker. Solo direct chats (Antigravity or one-shot Astra)
+                        // run freely alongside other sessions just like solo Codex chats.
+                        if run.bypass.is_none() {
+                            t.writer = Some(team::Writer::acquire(
+                                &self.cwd,
+                                &self.settings.roots,
+                                &self.id,
+                            )?);
+                            if team::interrupted(&self.db, &self.id).await? {
+                                run.warnings.push("An earlier team turn was interrupted. Its work was not replayed. Check the native transcript for any changes.".into());
+                            }
+                            team::begin_workspace(&self.db, &self.id).await?;
                         }
-                        team::begin_workspace(&self.db, &self.id).await?;
                         self.providers.check_workspace().await?;
                         if run.memory.is_some() {
                             let pack = team::memory::pack(&self.db, &self.cwd, &t.prompt).await?;
@@ -770,8 +779,14 @@ impl Bridge {
                             .team
                             .as_ref()
                             .is_some_and(|t| t.run.phase == TeamPhase::Reviewing);
+                        let direct = self
+                            .team
+                            .as_ref()
+                            .is_some_and(|t| t.run.options.direct_chat == Some(true));
                         let message = if reviewing {
                             format!("Final review failed. The workspace reply is preserved. {e}")
+                        } else if direct {
+                            format!("Request failed before starting. {e}")
                         } else {
                             format!("Team stopped before the workspace turn. {e}")
                         };

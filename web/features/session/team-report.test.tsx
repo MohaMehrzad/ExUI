@@ -176,4 +176,20 @@ describe("team progress and review", () => {
     await screen.findByText("Tighten TC-1 to a binary check.");
     expect(screen.getByRole("heading", { name: "Review findings", level: 4 })).toBeTruthy();
   });
+
+  it("shows direct solo failure and stop labels without calling them team failures", () => {
+    const soloFailed: TeamRun = {
+      ...run,
+      options: { ...teamDefaults, limit: 1, workspaceOnly: true, directChat: true, workspace: { model: ASTRA, effort: "xhigh" } },
+      phase: "failed",
+      agents: [],
+      turnId: null,
+      messageId: null,
+      finishedAt: 100,
+    };
+    const view = render(<TeamProgress run={soloFailed} />);
+    expect(screen.getByRole("status").textContent).toBe("GPT-6.3-Astra · Failed");
+    view.rerender(<TeamProgress run={{ ...soloFailed, phase: "stopped" }} />);
+    expect(screen.getByRole("status").textContent).toBe("GPT-6.3-Astra · Stopped");
+  });
 });

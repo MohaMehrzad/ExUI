@@ -35,7 +35,10 @@ function Home({ fromUrl }: { fromUrl: string | null }) {
   const { data: doctor } = useDoctor();
   const saved = useStoredValue(LAST_CWD);
   const [picked, setPicked] = useState<string | null>(null);
-  const cwd = picked ?? fromUrl ?? saved ?? workspaces?.find((w) => w.exists)?.path ?? null;
+  const firstExisting = workspaces?.find((w) => w.exists)?.path ?? null;
+  // Never stick on a saved folder that no longer exists (e.g. a deleted temp or moved folder).
+  const validSaved = saved && (!workspaces || workspaces.some((w) => w.path === saved && w.exists) || !firstExisting) ? saved : null;
+  const cwd = picked ?? fromUrl ?? validSaved ?? firstExisting;
   const [picker, setPicker] = useState(false);
   const [model, setModel] = useState<string | null>(null);
   const [effort, setEffort] = useState<string | null>(null);

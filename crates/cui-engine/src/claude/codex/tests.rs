@@ -929,3 +929,154 @@ async fn antigravity_workspace_accepts_images_and_persists_input_image() {
     assert!(assistant.contains("img=True"), "{assistant}");
     b.shutdown().await;
 }
+
+#[tokio::test]
+async fn solo_chats_do_not_hold_or_block_on_team_writer_leases() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("parent");
+    let child = parent.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let exe = mock_agy_cli(root.path());
+    let env = std::collections::BTreeMap::from([
+        ("HOME".into(), root.path().display().to_string()),
+        (
+            "PATH".into(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        ),
+    ]);
+
+    // 1. Start a live solo Antigravity (Neon XHigh) turn in `parent/child`.
+    let mut solo_child = session();
+    solo_child.id = uuid::Uuid::new_v4().to_string();
+    solo_child.cwd = child.clone();
+    solo_child.providers = crate::team::Providers::fixture(exe.clone(), exe.clone(), env.clone());
+    let msg_child = json!({
+        "type": "user",
+        "uuid": "solo-child-turn",
+        "message": {"role": "user", "content": "WAIT_CANCEL"},
+        "team": {
+            "lead": "neon",
+            "limit": 1,
+            "workers": [],
+            "workspaceOnly": true,
+            "directChat": true,
+            "workspace": {"model": crate::team::NEON, "effort": null}
+        }
+    });
+    solo_child.enqueue(msg_child);
+    let mut run_child = solo_child.team.as_ref().unwrap().run.clone();
+    run_child.phase = crate::team::TeamPhase::Executing;
+    run_child.bypass = Some("Workspace follow-up. No advisor calls.".into());
+    solo_child
+        .team_update(crate::team::Update::Finished(Ok(
+            crate::team::StageOutput {
+                run: run_child,
+                input: Value::Null,
+                catalog: None,
+            },
+        )))
+        .await;
+    assert!(solo_child.agy_active);
+    assert!(
+        !crate::team::interrupted(&solo_child.db, &solo_child.id)
+            .await
+            .unwrap(),
+        "solo direct chats must not write team:inflight markers"
+    );
+
+    // 2. While solo Neon is active in `parent/child`, solo GPT-6.3-Astra in `parent` MUST NOT be blocked.
+    let mut solo_astra = session();
+    solo_astra.id = uuid::Uuid::new_v4().to_string();
+    solo_astra.cwd = parent.clone();
+    solo_astra.models.push(
+        json!({"value": crate::team::ASTRA, "supportedEffortLevels": ["high", "xhigh", "ultra"]}),
+    );
+    let msg_astra = json!({
+        "type": "user",
+        "uuid": "solo-astra-parent",
+        "message": {"role": "user", "content": "Check child status"},
+        "team": {
+            "lead": "neon",
+            "limit": 1,
+            "workers": [],
+            "workspaceOnly": true,
+            "directChat": true,
+            "workspace": {"model": crate::team::ASTRA, "effort": "xhigh"}
+        }
+    });
+    solo_astra.enqueue(msg_astra);
+    let mut run_astra = solo_astra.team.as_ref().unwrap().run.clone();
+    run_astra.phase = crate::team::TeamPhase::Executing;
+    run_astra.bypass = Some("Workspace follow-up. No advisor calls.".into());
+    let astra_effs = solo_astra
+        .team_update(crate::team::Update::Finished(Ok(
+            crate::team::StageOutput {
+                run: run_astra,
+                input: Value::Null,
+                catalog: None,
+            },
+        )))
+        .await;
+    assert!(
+        astra_effs
+            .iter()
+            .any(|e| matches!(e, Wire(v) if v["method"] == "turn/start" && v["params"]["model"] == crate::team::ASTRA)),
+        "solo GPT-6.3-Astra must not be blocked by a running solo chat: {astra_effs:?}"
+    );
+
+    // 3. A real multi-agent Team turn in `parent` also succeeds alongside solo chats,
+    //    and blocks a second overlapping multi-agent Team in `parent/child` with an actionable message.
+    let mut team_parent = session();
+    team_parent.id = "deadbeef-0000-4000-8000-000000000001".into();
+    team_parent.cwd = parent.clone();
+    let mut req_parent = team_request("team-parent");
+    req_parent["team"]["workspace"] = json!({"model": crate::team::SOL, "effort": "medium"});
+    team_parent.enqueue(req_parent);
+    let mut run_parent = team_parent.team.as_ref().unwrap().run.clone();
+    run_parent.phase = crate::team::TeamPhase::Executing;
+    let parent_effs = team_parent
+        .team_update(crate::team::Update::Finished(Ok(
+            crate::team::StageOutput {
+                run: run_parent,
+                input: json!({"request": "Plan"}),
+                catalog: None,
+            },
+        )))
+        .await;
+    assert!(
+        parent_effs
+            .iter()
+            .any(|e| matches!(e, Wire(v) if v["method"] == "turn/start"))
+    );
+
+    let mut team_child = session();
+    team_child.id = uuid::Uuid::new_v4().to_string();
+    team_child.cwd = child.clone();
+    let mut req_child = team_request("team-child");
+    req_child["team"]["workspace"] = json!({"model": crate::team::SOL, "effort": "medium"});
+    team_child.enqueue(req_child);
+    let mut run_team_child = team_child.team.as_ref().unwrap().run.clone();
+    run_team_child.phase = crate::team::TeamPhase::Executing;
+    let child_effs = team_child
+        .team_update(crate::team::Update::Finished(Ok(
+            crate::team::StageOutput {
+                run: run_team_child,
+                input: json!({"request": "Plan"}),
+                catalog: None,
+            },
+        )))
+        .await;
+    let err_msg = child_effs
+        .iter()
+        .find_map(|e| match e {
+            Error(msg) => Some(msg.as_str()),
+            _ => None,
+        })
+        .expect("overlapping real teams must conflict");
+    assert!(err_msg.contains("parent"), "{err_msg}");
+    assert!(err_msg.contains("deadbeef"), "{err_msg}");
+
+    team_parent.team_exit(true).await;
+    solo_astra.shutdown().await;
+    solo_child.shutdown().await;
+}
