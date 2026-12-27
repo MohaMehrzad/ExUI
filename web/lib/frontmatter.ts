@@ -9,22 +9,25 @@ export interface MarkdownDoc {
   doc: Document | null;
   /** The exact original frontmatter block (fences included) while it is unchanged. */
   head: string | null;
+  fences?: { opening: string; closing: string };
   body: string;
   /** YAML syntax error, if the frontmatter couldn't be parsed. */
   error: string | null;
 }
 
-const FENCE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n?---[ \t]*(?:\r?\n|$)/;
+// A fence starts at column zero. Consume whole lines so trailing dashes in
+// an unquoted scalar (or indented dashes inside a block) cannot end the YAML.
+const FENCE = /^(\uFEFF?---[ \t]*\r?\n)((?:[^\n]*\n)*?)(---[ \t]*(?:\r?\n|$))/;
 
 export function parseMarkdown(text: string): MarkdownDoc {
   const m = FENCE.exec(text);
   if (!m) return { doc: null, head: null, body: text, error: null };
   const head = m[0];
   const body = text.slice(head.length);
-  const doc = parseDocument(m[1] ?? "");
+  const doc = parseDocument(m[2] ?? "");
   const firstError = doc.errors[0];
   if (firstError) return { doc: null, head, body, error: firstError.message.split("\n")[0] ?? "Invalid YAML" };
-  return { doc, head, body, error: null };
+  return { doc, head, fences: { opening: m[1]!, closing: m[3]! }, body, error: null };
 }
 
 /** A top-level field as plain JS. */
@@ -78,7 +81,27 @@ export function setFields(md: MarkdownDoc, patch: Record<string, unknown>): Mark
       doc.set(key, doc.createNode(value));
     }
   }
-  return { doc, head: null, body: md.body, error: null };
+  const edited: MarkdownDoc = { ...md, doc, head: null, error: null };
+  // For an existing scalar, edit only the value span. YAML's serializer can
+  // otherwise reformat unrelated keys or change the indentation of a block.
+  const keys = Object.keys(patch);
+  if (md.head && md.fences && keys.length === 1) {
+    const key = keys[0]!;
+    const before = md.doc?.get(key, true);
+    const after = doc.get(key, true);
+    if (isScalar(before) && before.range && isScalar(after)) {
+      const fresh = serializeMarkdown(edited);
+      const value = parseMarkdown(fresh).doc?.get(key, true);
+      if (isScalar(value) && value.range && value.value === after.value) {
+        const start = md.fences.opening.length;
+        const replacement = fresh.slice(start + value.range[0], start + value.range[1]);
+        const head = md.head.slice(0, start + before.range[0]) + replacement + md.head.slice(start + before.range[1]);
+        const parsed = parseMarkdown(head + md.body);
+        if (parsed.head === head && !parsed.error && parsed.doc?.get(key) === after.value) return parsed;
+      }
+    }
+  }
+  return edited;
 }
 
 export function setBody(md: MarkdownDoc, body: string): MarkdownDoc {
@@ -87,11 +110,18 @@ export function setBody(md: MarkdownDoc, body: string): MarkdownDoc {
 
 /** Back to file text. Untouched documents are returned byte-for-byte. */
 export function serializeMarkdown(md: MarkdownDoc): string {
-  if (md.head !== null) return md.head + md.body;
+  if (md.head !== null) {
+    const separator = md.body && !md.head.endsWith("\n") ? (md.head.includes("\r\n") ? "\r\n" : "\n") : "";
+    return md.head + separator + md.body;
+  }
   if (!md.doc) return md.body;
-  const yaml = md.doc.toString({ lineWidth: 0 }).replace(/\n+$/, "");
-  if (!yaml || yaml === "{}") return md.body;
-  return `---\n${yaml}\n---\n${md.body}`;
+  const yaml = md.doc.toString({ lineWidth: 0 });
+  if (!yaml || yaml.trim() === "{}") return md.body;
+  const eol = (md.fences?.opening ?? md.body).includes("\r\n") ? "\r\n" : "\n";
+  const opening = md.fences?.opening ?? "---" + eol;
+  let closing = md.fences?.closing ?? "---" + eol;
+  if (md.body && !closing.endsWith("\n")) closing += eol;
+  return opening + yaml.replace(/\r?\n/g, eol) + closing + md.body;
 }
 
 /** Validates a frontmatter `name` the way Codex expects (lowercase, digits, dashes). */

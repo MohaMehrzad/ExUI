@@ -37,6 +37,13 @@ pub enum JobStatus {
 pub struct JobInfo {
     pub id: String,
     pub kind: String,
+    /// Identifies the install independently of the order of HTTP and socket replies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub plugin_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub request_id: Option<String>,
     pub title: String,
     pub status: JobStatus,
     pub log: Vec<String>,
@@ -55,6 +62,17 @@ struct JobState {
 }
 
 pub type OnDone = Box<dyn FnOnce(JobInfo) + Send + 'static>;
+
+pub(super) struct CliJob<'a> {
+    pub kind: &'a str,
+    pub title: &'a str,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub lock: Option<String>,
+    pub timeout: Duration,
+    pub on_done: Option<OnDone>,
+    pub install: Option<(&'a str, Option<&'a str>)>,
+}
 
 #[derive(Clone)]
 pub struct JobManager {
@@ -140,12 +158,37 @@ impl JobManager {
         timeout: Duration,
         on_done: Option<OnDone>,
     ) -> JobInfo {
+        self.spawn(CliJob {
+            kind,
+            title,
+            args,
+            cwd,
+            lock,
+            timeout,
+            on_done,
+            install: None,
+        })
+    }
+
+    pub(super) fn spawn(&self, job: CliJob<'_>) -> JobInfo {
+        let CliJob {
+            kind,
+            title,
+            args,
+            cwd,
+            lock,
+            timeout,
+            on_done,
+            install,
+        } = job;
         let id = uuid::Uuid::new_v4().to_string();
-        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
         let state = Arc::new(JobState {
             info: Mutex::new(JobInfo {
                 id: id.clone(),
                 kind: kind.into(),
+                plugin_id: install.map(|(plugin, _)| plugin.to_owned()),
+                request_id: install.and_then(|(_, token)| token.map(str::to_owned)),
                 title: title.into(),
                 status: JobStatus::Running,
                 log: Vec::new(),
@@ -159,18 +202,41 @@ impl JobManager {
         {
             let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             let mut order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+            // Compare and reserve under one lock. A lost response must not
+            // enqueue the same operation twice, even from two tabs.
+            if let Some((plugin, token)) = install {
+                let mut running = None;
+                for existing in jobs.values() {
+                    let current = existing.info.lock().unwrap_or_else(|p| p.into_inner());
+                    if current.plugin_id.as_deref() != Some(plugin) {
+                        continue;
+                    }
+                    // A repeated request always resolves to its own entry,
+                    // even if another tab has since started a retry.
+                    if token.is_some() && current.request_id.as_deref() == token {
+                        return current.clone();
+                    }
+                    if current.status == JobStatus::Running {
+                        running = Some(current.clone());
+                    }
+                }
+                if let Some(current) = running {
+                    return current;
+                }
+            }
             jobs.insert(id.clone(), state.clone());
             order.push_back(id.clone());
-            while order.len() > KEEP_FINISHED {
-                let oldest = order.front().cloned();
-                let done = oldest.as_ref().and_then(|o| jobs.get(o)).is_some_and(|j| {
+            let mut finished = 0;
+            for i in (0..order.len()).rev() {
+                let old = &order[i];
+                if jobs.get(old).is_some_and(|j| {
                     j.info.lock().unwrap_or_else(|p| p.into_inner()).status != JobStatus::Running
-                });
-                if !done {
-                    break;
-                }
-                if let Some(o) = order.pop_front() {
-                    jobs.remove(&o);
+                }) {
+                    finished += 1;
+                    if finished > KEEP_FINISHED {
+                        jobs.remove(old);
+                        order.remove(i);
+                    }
                 }
             }
         }
@@ -181,17 +247,20 @@ impl JobManager {
             let guard = lock.map(|k| this.cli.lock_for(&k));
             // A cancelled job must never start its subprocess after another job
             // releases the same target lock. Cancellation wins a simultaneous wake.
-            let outcome = tokio::select! {
-                biased;
-                _ = cancel_rx => Err(JobEnd::Cancelled),
-                outcome = async {
-                    let _held = match &guard {
-                        Some(g) => Some(g.lock().await),
-                        None => None,
-                    };
-                    this.run(&state, &args, &cwd, timeout).await
-                } => outcome,
-            };
+            let outcome = async {
+                let _held = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => return Err(JobEnd::Cancelled),
+                    held = async {
+                        match &guard {
+                            Some(g) => Some(g.lock().await),
+                            None => None,
+                        }
+                    } => held,
+                };
+                this.run(&state, &args, &cwd, timeout, cancel_rx).await
+            }
+            .await;
             let final_info = {
                 let mut info = state.info.lock().unwrap_or_else(|p| p.into_inner());
                 info.finished_at = Some(now_ms());
@@ -222,12 +291,17 @@ impl JobManager {
         args: &[String],
         cwd: &std::path::Path,
         timeout: Duration,
+        mut cancel: oneshot::Receiver<()>,
     ) -> Result<Option<Value>, JobEnd> {
         let mut cmd = self
             .cli
             .command(args, cwd)
             .map_err(|e| JobEnd::Failed(e.to_string()))?;
-        cmd.stdin(std::process::Stdio::null())
+        if cancel.try_recv().is_ok() {
+            return Err(JobEnd::Cancelled);
+        }
+        cmd.process_group(0)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let mut child = cmd
@@ -287,10 +361,26 @@ impl JobManager {
             tokio::try_join!(out_task, err_task)?;
             child.wait().await
         };
-        let status = tokio::time::timeout(timeout, wait)
-            .await
-            .map_err(|_| JobEnd::Failed(format!("Timed out after {} s.", timeout.as_secs())))?
-            .map_err(|e| JobEnd::Failed(e.to_string()))?;
+        let outcome = tokio::select! {
+            biased;
+            result = tokio::time::timeout(timeout, wait) => match result {
+                Ok(status) => status.map_err(|e| JobEnd::Failed(e.to_string())),
+                Err(_) => Err(JobEnd::Failed(format!("Timed out after {} s.", timeout.as_secs()))),
+            },
+            _ = cancel => Err(JobEnd::Cancelled),
+        };
+        // Retain the target lock until the installer and its process group
+        // have been stopped. Killing just the CLI leaves child installers alive.
+        if outcome.is_err()
+            && let Some(pid) = child.id()
+        {
+            crate::procutil::signal_group(pid as i32, libc::SIGKILL);
+            child
+                .wait()
+                .await
+                .map_err(|e| JobEnd::Failed(format!("Failed to stop command: {e}")))?;
+        }
+        let status = outcome?;
         let stdout = collected.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let result = last_json(&stdout);
         if status.success() {
@@ -330,6 +420,124 @@ enum JobEnd {
 mod tests {
     use super::*;
     use crate::{SessionManager, env::EnvSnapshot, locks::SessionLocks, store::Db};
+
+    #[tokio::test]
+    async fn running_cancellation_and_timeout_also_stop_the_worker() {
+        for cancel in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let cli = CliRunner::new(SessionManager::new(
+                Db::open_memory("").unwrap(),
+                EnvSnapshot {
+                    vars: Default::default(),
+                    source: "test".into(),
+                    captured_at_ms: 0,
+                },
+                Some("/bin/sh".into()),
+                SessionLocks::default(),
+            ));
+            let jobs = JobManager::new(cli);
+            let mut updates = jobs.subscribe();
+            let job = jobs.spawn_cli(
+                "test",
+                "test",
+                vec![
+                    "-c".into(),
+                    "(/bin/sleep 2 && /usr/bin/touch leaked) & echo $! > worker; echo ready; wait"
+                        .into(),
+                ],
+                temp.path().to_owned(),
+                Some("example".into()),
+                if cancel {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(1)
+                },
+                None,
+            );
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while updates.recv().await.unwrap().log.is_empty() {}
+                let pid = std::fs::read_to_string(temp.path().join("worker"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                assert!(crate::procutil::is_alive(pid));
+                if cancel {
+                    assert!(jobs.cancel(&job.id));
+                    assert!(!jobs.cancel(&job.id));
+                }
+                while updates.recv().await.unwrap().status == JobStatus::Running {}
+                assert!(jobs.idle_for_update());
+                let result = jobs.get(&job.id).unwrap();
+                if cancel {
+                    assert_eq!(result.status, JobStatus::Cancelled);
+                } else {
+                    assert_eq!(result.status, JobStatus::Failed);
+                    assert!(result.error.unwrap().contains("Timed out"));
+                }
+                while crate::procutil::is_alive(pid) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(!temp.path().join("leaked").exists());
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_never_reassigns_the_original_request_to_a_new_operation() {
+        let temp = tempfile::tempdir().unwrap();
+        let cli = CliRunner::new(SessionManager::new(
+            Db::open_memory("").unwrap(),
+            EnvSnapshot {
+                vars: Default::default(),
+                source: "test".into(),
+                captured_at_ms: 0,
+            },
+            Some("/usr/bin/touch".into()),
+            SessionLocks::default(),
+        ));
+        let target = cli.lock_for("install");
+        let held = target.lock().await;
+        let jobs = JobManager::new(cli);
+        let mut updates = jobs.subscribe();
+        let install = |token: &str| {
+            jobs.spawn(CliJob {
+                kind: "plugin-install",
+                title: "test",
+                args: vec!["file".into()],
+                cwd: temp.path().to_owned(),
+                lock: Some("install".into()),
+                timeout: Duration::from_secs(5),
+                on_done: None,
+                install: Some(("same", Some(token))),
+            })
+        };
+        let first = install("original");
+        assert!(jobs.cancel(&first.id));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while updates.recv().await.unwrap().status == JobStatus::Running {}
+        })
+        .await
+        .unwrap();
+        let retry = install("retry");
+        assert_ne!(first.id, retry.id);
+        assert_eq!(install("other tab").id, retry.id);
+        let original = install("original");
+        assert_eq!(original.id, first.id);
+        assert_eq!(original.status, JobStatus::Cancelled);
+        assert_eq!(jobs.list().len(), 2);
+        assert!(!jobs.cancel(&original.id));
+        assert!(jobs.cancel(&retry.id));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while updates.recv().await.unwrap().status == JobStatus::Running {}
+        })
+        .await
+        .unwrap();
+        drop(held);
+        assert!(!temp.path().join("file").exists());
+    }
 
     #[tokio::test]
     async fn queued_cancellation_never_starts_the_command() {

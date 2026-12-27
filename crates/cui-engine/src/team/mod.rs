@@ -16,9 +16,9 @@ mod workforce;
 pub use catalog::{AntigravityCatalog, GoogleModel, QuotaWindow};
 pub(crate) use dispatch::{findings, reports};
 pub(crate) use orchestration::{Job, ReviewContext, StageOutput, Update};
-pub(crate) use providers::Providers;
+pub(crate) use providers::{Providers, ensure_complete};
 pub use reports::{Performance, TeamRating, decorate, performance, rate};
-pub(crate) use reports::{begin_workspace, interrupted, previous, save};
+pub(crate) use reports::{authorize_workspace, checkpoint_review, interrupted, previous, save};
 pub(crate) use routing::Catalog;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,6 +338,9 @@ pub struct Assignment {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct TeamRun {
+    #[serde(skip)]
+    #[ts(skip)]
+    workspace_marker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub receipts: Option<Vec<TeamReceipt>>,
@@ -389,6 +392,7 @@ impl TeamRun {
             input_bytes: Some(0),
             bypass: None,
             memory: None,
+            workspace_marker: None,
             revision: 0,
             client_uuid: String::new(),
             options,
@@ -435,4 +439,4 @@ pub(crate) fn clipped(s: &str, limit: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

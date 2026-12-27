@@ -42,7 +42,7 @@ function NewHook({ project, close }: { project: string | null; close(): void }) 
         ...(allowMatcher && matcher.trim() ? { matcher: matcher.trim() } : {}),
         hooks: [{ type: "command", command: command.trim(), ...(timeout ? { timeout: Number(timeout) } : {}) }],
       });
-      await saveResource(qc, path, file.data.hash, JSON.stringify(data, null, 2) + "\n");
+      await saveResource(qc, path, file.data.hash, JSON.stringify(data, null, 2) + "\n", project);
       await qc.invalidateQueries({ queryKey: ["control", "hooks"] });
       toast.success("Hook added", { description: "Review hook trust in Codex before use." });
       close();

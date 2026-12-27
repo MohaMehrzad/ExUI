@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use super::cli::{CliRunner, args};
-use super::jobs::{JobInfo, JobManager, JobStatus, OnDone};
+use super::jobs::{CliJob, JobInfo, JobManager, JobStatus, OnDone};
 use super::probe::ProbeManager;
 use crate::claude::{RunState, SessionManager};
 
@@ -205,15 +205,29 @@ impl PluginService {
         )
     }
 
-    pub fn install(&self, id: &str, scope: &str, _accept_command: bool) -> Result<JobInfo> {
+    pub fn install(
+        &self,
+        id: &str,
+        scope: &str,
+        _accept_command: bool,
+        request_id: Option<&str>,
+    ) -> Result<JobInfo> {
         if !valid_id(id) || !valid_scope(scope) {
             bail!("Unknown plugin or scope.")
         }
-        Ok(self.job(
-            "plugin-install",
-            &format!("Installing {id}"),
-            args(["plugin", "add", id, "--json"]),
-        ))
+        if request_id.is_some_and(|value| uuid::Uuid::parse_str(value).is_err()) {
+            bail!("Invalid installation request ID.")
+        }
+        Ok(self.jobs.spawn(CliJob {
+            kind: "plugin-install",
+            title: &format!("Installing {id}"),
+            args: args(["plugin", "add", id, "--json"]),
+            cwd: self.home.clone(),
+            lock: Some(LOCK.into()),
+            timeout: INSTALL_TIMEOUT,
+            on_done: Some(self.after_change()),
+            install: Some((id, request_id)),
+        }))
     }
     pub fn uninstall(&self, id: &str, scope: &str, keep_data: bool) -> Result<JobInfo> {
         if !valid_id(id) || !valid_scope(scope) || keep_data {

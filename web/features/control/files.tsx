@@ -7,7 +7,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { ChevronLeft, Copy, History, Lock, Plus, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
+import { useCopyValue } from "@/components/copy-value";
 import { CodeEditor } from "@/components/control/code-editor";
 import {
   Badge,
@@ -30,6 +31,7 @@ import { Button, Dialog, EmptyState, Menu } from "@/components/ui";
 import { effortsFor, modelFor } from "@/lib/codex";
 import { agentFields, setAgentField } from "@/lib/codex-resources";
 import { ApiError, api, qs } from "@/lib/api";
+import { useControlDraft } from "@/lib/control/draft";
 import { saveResource, useModels, useResource, useResources } from "@/lib/control/queries";
 import { getField, getList, getString, parseMarkdown, serializeMarkdown, setBody, setFields, slugify } from "@/lib/frontmatter";
 import { timeAgo } from "@/lib/format";
@@ -357,7 +359,7 @@ function FieldInput({ spec, md, onChange, disabled }: { spec: FieldSpec; md: Ret
   }
 }
 
-function HistoryMenu({ path, onPick }: { path: string; onPick(content: string): void }) {
+function HistoryMenu({ path, onPick }: { path: string; onPick(content: string): boolean }) {
   const [versions, setVersions] = useState<HistoryEntry[] | null>(null);
   const canConfigure = useCan("configure");
   if (!canConfigure) return null;
@@ -389,7 +391,7 @@ function HistoryMenu({ path, onPick }: { path: string; onPick(content: string): 
             onSelect={async () => {
               try {
                 const r = await api.get<{ content: string }>(`/api/control/resources/version${qs({ path, id: v.id })}`);
-                onPick(r.content);
+                if (!onPick(r.content)) return toast.info("Kept your newer edits");
                 toast.info("Earlier version loaded", { description: "Review it, then Save to restore it." });
               } catch (e) {
                 toast.error("Couldn't load the earlier version", errorMessage(e));
@@ -423,47 +425,78 @@ function AgentEffort({ project, model, value, disabled, onChange }: {
   );
 }
 
-export function ResourceEditor({ config, path, onBack, embedded, project = null }: { project?: string | null; config: KindConfig; path: string; onBack?(): void; embedded?: boolean }) {
+type ResourceEditorProps = { project: string | null; config: KindConfig; path: string; onBack?(): void; embedded?: boolean };
+
+function resourceKey({ project, config, path }: ResourceEditorProps) {
+  return JSON.stringify(["resource", project, config.kind, path]);
+}
+
+function RecoverFile({ draftKey }: { draftKey: string }) {
+  const draft = useControlDraft(draftKey, "", "");
+  if (!draft.dirty) return null;
+  return (
+    <div className="space-y-2">
+      <p className="text-sm">Your unsaved version is still available to copy.</p>
+      <TextArea aria-label="Unsaved file" readOnly value={draft.value} rows={8} />
+      <Button size="sm" disabled={draft.saving} onClick={draft.discard}>Discard changes</Button>
+    </div>
+  );
+}
+
+export function ResourceEditor(props: ResourceEditorProps) {
+  const { project, config, path, onBack } = props;
+  const list = useResources(config.kind, project);
+  const item = list.data?.items.find((candidate) => candidate.path === path && candidate.kind === config.kind);
+  if (!item) {
+    if (list.isFetching || list.isLoading) return <SkeletonRows rows={4} />;
+    return (
+      <div className="space-y-3">
+        <Button variant="ghost" size="sm" onClick={onBack}><ChevronLeft className="size-4" /> Back</Button>
+        <ErrorBox error={list.error ?? new Error("This file isn't available under the selected project and section.")} retry={() => list.refetch()} />
+        <RecoverFile draftKey={resourceKey(props)} />
+      </div>
+    );
+  }
+  return <ScopedResource key={JSON.stringify([project, config.kind, path])} {...props} />;
+}
+
+function ScopedResource({ config, path, onBack, embedded, project }: ResourceEditorProps) {
   const qc = useQueryClient();
+  const copyPath = useCopyValue("Path", path);
   const { data: file, isLoading, error, refetch } = useResource(path);
-  const [draft, setDraft] = useState<{ text: string; hash: string } | null>(null);
-  const setText = (value: string | null) => setDraft((prior) => value === null || value === file?.content ? null : { text: value, hash: prior?.hash ?? file?.hash ?? "" });
+  const source = file?.exists ? file.content : config.kind === "hooks" ? config.template("", "") : "";
+  const draft = useControlDraft(resourceKey({ project, config, path }), source, file?.hash ?? "");
+  const { saving, set: setText, value: current } = draft;
   const [mode, setMode] = useState<"form" | "file">("form");
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [conflict, setConflict] = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  const [conflict, setConflict] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<{ hash: string; title: string } | null>(null);
   const [leaving, setLeaving] = useState(false);
 
-  const current = draft?.text ?? (file?.exists ? file.content : config.kind === "hooks" ? config.template("", "") : "");
   const agent = useMemo(() => config.kind === "agent" ? agentFields(current) : null, [config.kind, current]);
   const hasForm = config.kind === "skill" || !!agent;
   const language = config.kind === "hooks" ? "json" : config.kind === "rule" || config.kind === "agent" ? "text" : "markdown";
   const md = useMemo(() => parseMarkdown(current), [current]);
-  const dirty = file ? current !== file.content : false;
+  const dirty = !!file && (draft.dirty || current !== file.content);
   const readOnly = !!file?.readOnly;
   const name = (agent?.name || getString(md, "name")) || path.split("/").slice(-1)[0]?.replace(/\.(?:md|toml)$/, "") || config.noun;
   const isSkill = path.endsWith("/SKILL.md");
-  const title = isSkill ? path.split("/").slice(-2)[0] : name;
+  const title = isSkill ? path.split("/").at(-2) || name : name;
 
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
-
-  const save = async (baseHash = draft?.hash ?? file?.hash ?? "") => {
-    setSaving(true);
+  const save = async (replaceHash?: string) => {
+    if (!file || readOnly || !dirty || saving || file.path !== path) return;
     try {
-      await saveResource(qc, path, baseHash, current);
-      setText(null);
-      toast.success("Saved", { description: config.kind === "memory" ? "New sessions read the new instructions." : "Codex picks it up in new sessions." });
+      await draft.save(async (text, hash) => {
+        const saved = await saveResource(qc, path, hash, text, project);
+        toast.success("Saved", { description: config.kind === "memory" ? "New sessions read the new instructions." : "Codex picks it up in new sessions." });
+        return saved;
+      }, replaceHash);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) setConflict(true);
-      else toast.error("Couldn't save", errorMessage(e));
-    } finally {
-      setSaving(false);
+      if (e instanceof ApiError && e.status === 409) {
+        const fresh = await refetch();
+        if (fresh.isSuccess && fresh.data.path === path && replaceHash === undefined) setConflict(fresh.data.hash);
+        else toast.error("File changed again", "No changes were saved. Review the latest file before retrying.");
+      } else toast.error("Couldn't save", errorMessage(e));
     }
   };
 
@@ -477,7 +510,10 @@ export function ResourceEditor({ config, path, onBack, embedded, project = null 
   };
 
   if (isLoading) return <SkeletonRows rows={5} />;
-  if (error || !file) return <ErrorBox error={error ?? new Error("Not found")} retry={() => refetch()} />;
+  if (error || !file) return <>
+    <ErrorBox error={error ?? new Error("Not found")} retry={() => refetch()} />
+    <RecoverFile draftKey={resourceKey({ project, config, path })} />
+  </>;
 
   const fields = config.fields;
   const advanced = config.advanced ?? [];
@@ -485,7 +521,7 @@ export function ResourceEditor({ config, path, onBack, embedded, project = null 
   return (
     <div>
       {!embedded && (
-        <button type="button" onClick={() => (dirty ? setLeaving(true) : onBack?.())} className="-ml-1 mb-3 inline-flex items-center gap-0.5 rounded-md px-1 py-0.5 text-[13px] text-accent">
+        <button type="button" onClick={() => (dirty && !saving ? setLeaving(true) : onBack?.())} className="-ml-1 mb-3 inline-flex items-center gap-0.5 rounded-md px-1 py-0.5 text-[13px] text-accent">
           <ChevronLeft className="size-4" aria-hidden /> Back
         </button>
       )}
@@ -496,13 +532,15 @@ export function ResourceEditor({ config, path, onBack, embedded, project = null 
             <button
               type="button"
               title="Copy path"
-              onClick={() => navigator.clipboard?.writeText(path).then(() => toast.info("Path copied"))}
+              aria-label="Copy path"
+              onClick={copyPath.copy}
               className="mt-0.5 inline-flex max-w-full items-center gap-1 truncate font-mono text-[11.5px] text-fg-faint hover:text-fg"
             >
               <span className="truncate">{path.replace(/^\/Users\/[^/]+/, "~")}</span>
               <Copy className="size-3 shrink-0" aria-hidden />
             </button>
           </div>
+          {copyPath.dialog}
           {hasForm && <Segmented
             label="Editor"
             value={mode}
@@ -571,29 +609,27 @@ export function ResourceEditor({ config, path, onBack, embedded, project = null 
           <Button variant="primary" loading={saving} disabled={!dirty} onClick={() => save()}>
             {file.exists ? "Save" : "Create file"}
           </Button>
-          <Button variant="ghost" disabled={!dirty} onClick={() => setText(null)}>
+          <Button variant="ghost" disabled={!dirty || saving} onClick={draft.discard}>
             Discard changes
           </Button>
           <div className="flex-1" />
-          {file.exists && <HistoryMenu key={file.hash} path={path} onPick={setText} />}
+          {dirty && <span className="text-[12px] text-fg-muted">{draft.changed ? "File changed on disk" : "Unsaved edits"}</span>}
+          {file.exists && <HistoryMenu key={file.hash} path={path} onPick={draft.setIfCurrent} />}
           {file.exists && (
-            <Button variant="ghost" size="sm" className="text-danger" onClick={() => setDeleting(true)}>
+            <Button variant="ghost" size="sm" disabled={saving || dirty} className="text-danger" onClick={() => setDeleting({ hash: file.hash, title })}>
               <Trash2 className="size-3.5" aria-hidden /> Delete
             </Button>
           )}
         </div>
       )}
       <ConfirmDialog
-        open={conflict}
-        onOpenChange={setConflict}
+        open={conflict !== null}
+        onOpenChange={(open) => { if (!open) setConflict(null); }}
         title="This file changed on disk"
         description="Something else (maybe Codex itself) saved this file after you opened it. Keep your version and replace theirs, or load the new version and lose your edits."
         confirmLabel="Replace with mine"
         danger
-        onConfirm={async () => {
-          const fresh = await refetch();
-          if (fresh.data) await save(fresh.data.hash);
-        }}
+        onConfirm={() => { if (conflict !== null) return save(conflict); }}
       />
       <ConfirmDialog
         open={leaving}
@@ -602,18 +638,20 @@ export function ResourceEditor({ config, path, onBack, embedded, project = null 
         description="You have edits that aren't saved yet."
         confirmLabel="Discard"
         danger
-        onConfirm={() => onBack?.()}
+        onConfirm={() => { draft.discard(); onBack?.(); }}
       />
       <ConfirmDialog
-        open={deleting}
-        onOpenChange={setDeleting}
-        title={`Delete ${title}?`}
+        open={!!deleting}
+        onOpenChange={(open) => { if (!open) setDeleting(null); }}
+        title={`Delete ${deleting?.title ?? title}?`}
         description={<>It moves to the Trash on your Mac{isSkill ? " (with the rest of the skill's folder)" : ""}, so you can still get it back from there.</>}
         confirmLabel="Move to Trash"
         danger
         onConfirm={async () => {
+          if (!deleting) return;
           try {
-            await api.del(`/api/control/resources/item${qs({ path })}`);
+            await api.del(`/api/control/resources/item${qs({ path, project: project ?? undefined, baseHash: deleting.hash })}`);
+            qc.removeQueries({ queryKey: ["control", "resource", path] });
             await qc.invalidateQueries({ queryKey: ["control", "resources"] });
             toast.success(`${title} moved to the Trash`);
             onBack?.();
@@ -622,7 +660,7 @@ export function ResourceEditor({ config, path, onBack, embedded, project = null 
           }
         }}
       />
-      {dirty && conflict === false && <span className="sr-only" aria-live="polite">Unsaved changes</span>}
+      {dirty && conflict === null && <span className="sr-only" aria-live="polite">Unsaved changes</span>}
     </div>
   );
 }

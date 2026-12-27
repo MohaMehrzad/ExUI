@@ -79,6 +79,7 @@ impl From<cui_engine::claude::StartError> for ApiError {
         let code = match &e {
             E::CliMissing => "cli_missing",
             E::LockedByTerminal => "locked_by_terminal",
+            E::ParentBusy => "parent_busy",
             E::TooMany(_) => "too_many_sessions",
             E::MissingFolder(_) => "missing_folder",
             E::Invalid(_) => "invalid",

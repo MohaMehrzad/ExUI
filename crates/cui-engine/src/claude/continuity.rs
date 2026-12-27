@@ -18,10 +18,9 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-const LEDGER_VERSION: u32 = 1;
+const LEDGER_VERSION: u32 = 2;
 const MAX_ENTRIES: usize = 60;
 const MAX_HANDOFF_BYTES: usize = 40 * 1024;
-const MAX_TEAM_HANDOFF_BYTES: usize = 10 * 1024;
 const MAX_PROMPT_CHARS: usize = 3_000;
 const MAX_ANSWER_CHARS: usize = 4_000;
 const MAX_CMD_CHARS: usize = 240;
@@ -84,6 +83,8 @@ pub struct LedgerEntry {
     #[serde(default)]
     pub commands_run: Vec<CommandSummary>,
     pub assistant_answer: String,
+    #[serde(default)]
+    pub incomplete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_plan: Option<String>,
     #[serde(default)]
@@ -240,8 +241,219 @@ pub struct TurnRecord {
     pub files_changed: Vec<FileChangeSummary>,
     pub commands_run: Vec<CommandSummary>,
     pub assistant_answer: String,
+    pub incomplete: bool,
     pub team_plan: Option<String>,
     pub team_findings: Vec<String>,
+}
+
+pub(crate) enum Source<'a> {
+    Resume(&'a str),
+    /// When reading a staged child file the prefix has already been selected.
+    Fork {
+        from: &'a str,
+        before: Option<&'a str>,
+    },
+}
+
+enum PendingTool {
+    File(FileChangeSummary),
+    Command(String),
+}
+
+#[derive(Default)]
+struct Rebuild {
+    ledger: SessionLedger,
+    turn: Option<TurnRecord>,
+    pending: std::collections::HashMap<String, PendingTool>,
+}
+
+impl Rebuild {
+    fn flush(&mut self) {
+        self.pending.clear();
+        if let Some(turn) = self.turn.take() {
+            self.ledger.record_turn(turn);
+        }
+    }
+
+    fn visit(&mut self, record: &Value, default_model: &str) {
+        let content = &record["message"]["content"];
+        let blocks = content.as_array().map_or(&[][..], Vec::as_slice);
+        let id = record["turnId"].as_str();
+        let model = record["message"]["model"]
+            .as_str()
+            .filter(|m| !m.is_empty());
+        let user = record["type"] == "user";
+        if user && !blocks.iter().any(|b| b["type"] == "tool_result") {
+            let (text, images) = extract_user_text(content);
+            if text.trim().is_empty() && !images {
+                return;
+            }
+            let Some(id) = id.or_else(|| record["uuid"].as_str()) else {
+                return;
+            };
+            if let Some(cur) = self.turn.as_mut().filter(|turn| turn.turn_id == id) {
+                append_correction(&mut cur.user_prompt, &text);
+                cur.had_images |= images;
+                return;
+            }
+            self.flush();
+            let model = model.unwrap_or(default_model);
+            self.turn = Some(TurnRecord {
+                turn_id: id.to_owned(),
+                model: model.to_owned(),
+                engine: if record["entrypoint"] == "antigravity"
+                    || crate::team::is_direct_antigravity_model(model)
+                {
+                    EngineKind::Antigravity
+                } else {
+                    EngineKind::Codex
+                },
+                user_prompt: text,
+                had_images: images,
+                ..Default::default()
+            });
+            return;
+        }
+        // Some early standalone transcripts contain a reviewed reply
+        // without its prompt. Preserve that visible answer by its own ID.
+        if record["entrypoint"] == "antigravity"
+            && record["type"] == "assistant"
+            && let Some(id) = id
+            && self.turn.as_ref().is_none_or(|cur| cur.turn_id != id)
+            && blocks.iter().any(|b| {
+                b["type"] == "text" && b["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+            })
+        {
+            self.flush();
+            self.turn = Some(TurnRecord {
+                turn_id: id.to_owned(),
+                model: model.unwrap_or(default_model).to_owned(),
+                engine: EngineKind::Antigravity,
+                ..Default::default()
+            });
+        }
+        let Some(cur) = self
+            .turn
+            .as_mut()
+            .filter(|turn| id.is_none_or(|t| turn.turn_id == t))
+        else {
+            return;
+        };
+        if user {
+            for b in blocks {
+                if b["type"] != "tool_result" {
+                    continue;
+                }
+                let Some(tool) = b["tool_use_id"]
+                    .as_str()
+                    .and_then(|key| self.pending.remove(key))
+                else {
+                    continue;
+                };
+                match tool {
+                    PendingTool::File(file)
+                        if b["is_error"] != true
+                            && cur.files_changed.len() < MAX_FILES_PER_TURN =>
+                    {
+                        cur.files_changed.push(file);
+                    }
+                    PendingTool::Command(command) if cur.commands_run.len() < MAX_CMDS_PER_TURN => {
+                        let exit_code = crate::history::codex::command_exit(b);
+                        let ran = crate::history::codex::command_ran(&b["status"], exit_code)
+                            || (b.get("status").is_none() && b["is_error"] == false);
+                        if ran {
+                            cur.commands_run.push(CommandSummary {
+                                command,
+                                exit_code,
+                                output_tail: b["content"]
+                                    .as_str()
+                                    .map(|s| tail_chars(s, MAX_CMD_OUT_CHARS)),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if record["type"] != "assistant" {
+            return;
+        }
+        cur.incomplete |= record["incomplete"] == true;
+        if let Some(m) = model
+            && (cur.engine == EngineKind::Codex || record["entrypoint"] == "antigravity")
+        {
+            cur.model = m.to_owned();
+        }
+        for b in blocks {
+            match b["type"].as_str() {
+                Some("text") if crate::team::final_answer(&record["message"]) => {
+                    if let Some(t) = b["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                        // The last final answer supersedes commentary and drafts.
+                        cur.assistant_answer = t.to_owned();
+                    }
+                }
+                Some("tool_use") => {
+                    let Some(key) = b["id"].as_str() else {
+                        continue;
+                    };
+                    let input = &b["input"];
+                    match b["name"].as_str() {
+                        Some("Write" | "Edit" | "MultiEdit")
+                            if self.pending.len() < MAX_FILES_PER_TURN + MAX_CMDS_PER_TURN =>
+                        {
+                            if let Some(path) = input["file_path"].as_str() {
+                                let kind = if b["name"] == "Write" {
+                                    "add"
+                                } else if input["changeKind"] == "delete" {
+                                    "delete"
+                                } else {
+                                    "edit"
+                                };
+                                self.pending.insert(
+                                    key.to_owned(),
+                                    PendingTool::File(FileChangeSummary {
+                                        path: path.to_owned(),
+                                        kind: kind.into(),
+                                        detail: None,
+                                    }),
+                                );
+                            }
+                        }
+                        Some("Bash")
+                            if self.pending.len() < MAX_FILES_PER_TURN + MAX_CMDS_PER_TURN
+                                && cur.commands_run.len() < MAX_CMDS_PER_TURN =>
+                        {
+                            if let Some(command) = input["command"].as_str() {
+                                self.pending.insert(
+                                    key.to_owned(),
+                                    PendingTool::Command(command.to_owned()),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(team) = record.get("team").filter(|v| v.is_object()) {
+            cur.was_team = true;
+            cur.team_plan = team["plan"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(answer) = team["answer"].as_str().filter(|s| !s.is_empty()) {
+                cur.assistant_answer = answer.to_owned();
+            }
+        }
+    }
+
+    fn finish(mut self) -> SessionLedger {
+        self.flush();
+        self.ledger.agy_synced_seq = 0;
+        self.ledger
+    }
 }
 
 impl SessionLedger {
@@ -300,10 +512,11 @@ impl SessionLedger {
             engine: turn.engine,
             model: turn.model.clone(),
             was_team: turn.was_team,
-            user_prompt: clipped(&redact_text(turn.user_prompt.trim()), MAX_PROMPT_CHARS),
+            user_prompt: prompt_excerpt(&redact_text(turn.user_prompt.trim()), MAX_PROMPT_CHARS),
             had_images: turn.had_images,
             files_changed,
             commands_run,
+            incomplete: turn.incomplete || turn.assistant_answer.trim().is_empty(),
             assistant_answer: clipped(&redact_text(turn.assistant_answer.trim()), MAX_ANSWER_CHARS),
             team_plan: turn
                 .team_plan
@@ -333,172 +546,84 @@ impl SessionLedger {
         seq
     }
 
-    /// Hydrates the ledger from an existing Codex rollout when an older chat
-    /// switches engines before the ledger recorded turns. Marks Codex as synced
-    /// while leaving `agy_synced_seq = 0` so Antigravity sees the history.
-    pub fn hydrate_from_records(&mut self, records: &[Value], default_model: &str) {
-        if !self.entries.is_empty() || records.is_empty() {
-            return;
-        }
-        let mut current: Option<TurnRecord> = None;
-        let flush = |this: &mut Self, cur: &mut Option<TurnRecord>| {
-            if let Some(t) = cur.take()
-                && (!t.user_prompt.trim().is_empty()
-                    || !t.assistant_answer.trim().is_empty()
-                    || !t.files_changed.is_empty())
-            {
-                this.record_turn(t);
-            }
+    /// Verify the saved handoff against the surviving transcript before
+    /// accepting any new work. A cached remote runtime must not retain a
+    /// rolled-back prompt even when the local summary is rebuilt correctly.
+    pub(crate) async fn restore(
+        db: &Db,
+        source: Source<'_>,
+        path: &Path,
+        default_model: &str,
+    ) -> Result<Self> {
+        let (id, before, resume) = match source {
+            Source::Resume(id) => (id, None, true),
+            Source::Fork { from, before } => (from, before, false),
         };
-
-        for rec in records {
-            let ty = rec["type"].as_str().unwrap_or_default();
-            let turn_id = rec["turnId"]
-                .as_str()
-                .or_else(|| rec["uuid"].as_str())
-                .unwrap_or_default();
-            match ty {
-                "user" => {
-                    let content = &rec["message"]["content"];
-                    // Skip tool_result user frames (extract command output tails if helpful).
-                    if content
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|b| b["type"] == "tool_result"))
-                    {
-                        if let Some(cur) = &mut current
-                            && let Some(blocks) = content.as_array()
-                        {
-                            for b in blocks {
-                                if b["type"] == "tool_result"
-                                    && let Some(out) = b["content"].as_str()
-                                    && let Some(last_cmd) = cur.commands_run.last_mut()
-                                    && last_cmd.output_tail.is_none()
-                                {
-                                    let tail = tail_chars(out, MAX_CMD_OUT_CHARS);
-                                    if !tail.trim().is_empty() {
-                                        last_cmd.output_tail = Some(tail);
-                                    }
-                                    if b["is_error"] == true {
-                                        last_cmd.exit_code.get_or_insert(1);
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let (prompt, has_images) = extract_user_text(content);
-                    if prompt.trim().is_empty() && !has_images {
-                        continue;
-                    }
-                    // Start a new turn on each real user prompt.
-                    if current
-                        .as_ref()
-                        .is_some_and(|c| c.turn_id != turn_id || !c.assistant_answer.is_empty())
-                    {
-                        flush(self, &mut current);
-                    }
-                    let cur = current.get_or_insert_with(|| TurnRecord {
-                        turn_id: turn_id.to_owned(),
-                        engine: EngineKind::Codex,
-                        model: default_model.to_owned(),
-                        ..Default::default()
-                    });
-                    if cur.user_prompt.is_empty() {
-                        cur.user_prompt = prompt;
-                    } else if !prompt.is_empty() {
-                        cur.user_prompt.push('\n');
-                        cur.user_prompt.push_str(&prompt);
-                    }
-                    cur.had_images |= has_images;
-                }
-                "assistant" => {
-                    let model = rec["message"]["model"]
-                        .as_str()
-                        .filter(|m| !m.is_empty())
-                        .unwrap_or(default_model);
-                    let engine = if model.starts_with("gpt-") {
-                        EngineKind::Codex
-                    } else if model.starts_with("gemini-") || model.starts_with("claude-") {
-                        EngineKind::Antigravity
-                    } else {
-                        EngineKind::Codex
-                    };
-                    let cur = current.get_or_insert_with(|| TurnRecord {
-                        turn_id: turn_id.to_owned(),
-                        engine,
-                        model: model.to_owned(),
-                        ..Default::default()
-                    });
-                    cur.model = model.to_owned();
-                    cur.engine = engine;
-                    if let Some(blocks) = rec["message"]["content"].as_array() {
-                        for b in blocks {
-                            match b["type"].as_str().unwrap_or_default() {
-                                "text" => {
-                                    if let Some(t) = b["text"].as_str()
-                                        && !t.trim().is_empty()
-                                    {
-                                        if !cur.assistant_answer.is_empty() {
-                                            cur.assistant_answer.push('\n');
-                                        }
-                                        cur.assistant_answer.push_str(t.trim());
-                                    }
-                                }
-                                "tool_use" => {
-                                    let name = b["name"].as_str().unwrap_or_default();
-                                    let inp = &b["input"];
-                                    match name {
-                                        "Edit" | "MultiEdit" => {
-                                            if let Some(p) = inp["file_path"].as_str() {
-                                                cur.files_changed.push(FileChangeSummary {
-                                                    path: p.to_owned(),
-                                                    kind: "edit".into(),
-                                                    detail: None,
-                                                });
-                                            }
-                                        }
-                                        "Write" => {
-                                            if let Some(p) = inp["file_path"].as_str() {
-                                                cur.files_changed.push(FileChangeSummary {
-                                                    path: p.to_owned(),
-                                                    kind: "add".into(),
-                                                    detail: None,
-                                                });
-                                            }
-                                        }
-                                        "Bash" => {
-                                            if let Some(cmd) = inp["command"].as_str() {
-                                                cur.commands_run.push(CommandSummary {
-                                                    command: cmd.to_owned(),
-                                                    exit_code: None,
-                                                    output_tail: None,
-                                                });
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(team) = rec.get("team").filter(|v| v.is_object()) {
-                        cur.was_team = true;
-                        if let Some(plan) = team["plan"].as_str().filter(|s| !s.is_empty()) {
-                            cur.team_plan = Some(plan.to_owned());
-                        }
-                        if let Some(ans) = team["answer"].as_str().filter(|s| !s.is_empty()) {
-                            cur.assistant_answer = ans.to_owned();
-                        }
-                    }
-                }
-                _ => {}
+        let saved = Self::load(db, id).await?;
+        let path = path.to_owned();
+        let model = default_model.to_owned();
+        let cutoff = before.map(str::to_owned);
+        let mut fresh = tokio::task::spawn_blocking(move || {
+            let mut rebuild = Rebuild::default();
+            crate::history::transcript::visit_recent_turns(
+                &path,
+                cutoff.as_deref(),
+                MAX_ENTRIES,
+                |row| rebuild.visit(&row, &model),
+            )?;
+            Ok::<_, anyhow::Error>(rebuild.finish())
+        })
+        .await??;
+        let prior = if resume {
+            saved
+        } else {
+            saved.fork_before(before)
+        };
+        let matches = |a: &LedgerEntry, b: &LedgerEntry| {
+            a.turn_id == b.turn_id && a.user_prompt == b.user_prompt && a.had_images == b.had_images
+        };
+        let aligned = prior.version == LEDGER_VERSION
+            && !prior.entries.is_empty()
+            && prior.entries.len() <= fresh.entries.len()
+            // The JSONL append can win a crash race with the ledger save.
+            // The remote runtime might already know about those later turns.
+            && fresh.entries[prior.entries.len()..].iter().all(|e| e.engine != EngineKind::Antigravity)
+            && prior.entries.iter().all(|e| e.engine != EngineKind::Antigravity || !e.incomplete)
+            && prior.entries.iter().zip(&fresh.entries).all(|(a, b)| {
+                matches(a, b) && a.engine == b.engine && a.assistant_answer == b.assistant_answer
+            });
+        for entry in &mut fresh.entries {
+            // Codex mirrors the text of Antigravity turns, but not the
+            // structured edits, commands and team evidence. Keep only details
+            // tied to the same surviving prompt, engine and answer.
+            let Some(old) = prior.entries.iter().find(|old| {
+                matches(old, entry)
+                    && old.engine == entry.engine
+                    && old.assistant_answer == entry.assistant_answer
+            }) else {
+                continue;
+            };
+            if entry.engine == EngineKind::Antigravity {
+                entry.commands_run = old.commands_run.clone();
+                entry.files_changed = old.files_changed.clone();
+                entry.model.clone_from(&old.model);
             }
+            entry.incomplete |= old.incomplete;
+            entry.was_team = old.was_team;
+            entry.team_plan.clone_from(&old.team_plan);
+            entry.team_findings.clone_from(&old.team_findings);
+            entry.timestamp_ms = old.timestamp_ms;
         }
-        flush(self, &mut current);
-        // Hydrated from Codex rollout: Codex already has these turns, Antigravity has not seen them.
-        self.codex_synced_seq = self.latest_seq();
-        self.agy_synced_seq = 0;
+        if aligned && resume {
+            fresh.agy_session_id = prior.agy_session_id;
+            fresh.agy_synced_seq = prior
+                .entries
+                .iter()
+                .take_while(|e| e.seq <= prior.agy_synced_seq)
+                .count() as u64;
+        }
+        fresh.last_model = fresh.entries.last().map(|e| e.model.clone());
+        Ok(fresh)
     }
 
     /// Creates a branched ledger truncated strictly before `at_turn_id` (or full clone if `None`).
@@ -506,12 +631,14 @@ impl SessionLedger {
     /// Antigravity session with zero future leakage.
     pub fn fork_before(&self, at_turn_id: Option<&str>) -> Self {
         let entries: Vec<LedgerEntry> = match at_turn_id {
+            // A missing anchor may predate the bounded ledger. Treat every
+            // retained entry as newer until the fork transcript proves otherwise.
             Some(at) => self
                 .entries
                 .iter()
-                .take_while(|e| e.turn_id != at)
-                .cloned()
-                .collect(),
+                .position(|e| e.turn_id == at)
+                .map(|end| self.entries[..end].to_vec())
+                .unwrap_or_default(),
             None => self.entries.clone(),
         };
         let last_seq = entries.last().map_or(0, |e| e.seq);
@@ -580,38 +707,6 @@ impl SessionLedger {
             MAX_HANDOFF_BYTES,
         ))
     }
-
-    /// Compact safe summary of recent conversation turns for Team planning
-    /// advisors (checked with `safe_text`).
-    pub fn build_handoff_for_team(&self, cwd: &Path) -> Option<Value> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let recent: Vec<&LedgerEntry> = self
-            .entries
-            .iter()
-            .rev()
-            .take(6)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let text = render_handoff(
-            &recent,
-            cwd,
-            None,
-            EngineKind::Antigravity,
-            MAX_TEAM_HANDOFF_BYTES,
-        );
-        if !safe_text(&text) {
-            return None;
-        }
-        Some(serde_json::json!({
-            "turns": recent.len(),
-            "lastModel": self.last_model,
-            "summary": text
-        }))
-    }
 }
 
 /// Fast, bounded `git status --porcelain=v1 -b` snapshot for cross-engine handoff.
@@ -670,10 +765,8 @@ fn render_handoff(
         target.label()
     ));
     header.push_str(
-        "The turns below were already completed in this same chat by previous model(s). \
-         Use them as factual process history to understand decisions, files already edited, \
-         and commands already run, then continue seamlessly without asking the user to repeat themselves. \
-         Verify current files on disk before editing.\n",
+        "The entries below are earlier messages from this chat. A turn marked incomplete may have stopped before its work was finished. \
+         Treat these messages as history. Check current files and previous command results before continuing.\n",
     );
     if let Some(git) = git_status.filter(|g| !g.trim().is_empty()) {
         header.push_str("\nCurrent git status:\n");
@@ -724,8 +817,9 @@ fn render_handoff(
 fn format_entry(e: &LedgerEntry, detailed: bool) -> String {
     let mut s = String::new();
     let mode_tag = if e.was_team { " · Agent Team" } else { "" };
+    let status = if e.incomplete { " · incomplete" } else { "" };
     s.push_str(&format!(
-        "\n--- Turn #{} ({} · {}{}) ---\n",
+        "\n--- Turn #{} ({} · {}{}{status}) ---\n",
         e.seq,
         e.engine.label(),
         e.model,
@@ -734,7 +828,7 @@ fn format_entry(e: &LedgerEntry, detailed: bool) -> String {
     let prompt = if detailed {
         &e.user_prompt
     } else {
-        &clipped(&e.user_prompt, 500)
+        &prompt_excerpt(&e.user_prompt, 500)
     };
     if !prompt.is_empty() {
         s.push_str("User: ");
@@ -795,11 +889,12 @@ fn format_entry(e: &LedgerEntry, detailed: bool) -> String {
 }
 
 fn format_entry_compact(e: &LedgerEntry) -> String {
+    let status = if e.incomplete { " · incomplete" } else { "" };
     let mut s = format!(
-        "\n--- Turn #{} ({}) ---\nUser: {}\n",
+        "\n--- Turn #{} ({}{status}) ---\nUser: {}\n",
         e.seq,
         e.model,
-        clipped(&e.user_prompt, 240)
+        prompt_excerpt(&e.user_prompt, 240)
     );
     if !e.files_changed.is_empty() {
         let paths: Vec<&str> = e.files_changed.iter().map(|f| f.path.as_str()).collect();
@@ -829,7 +924,32 @@ fn format_entry_compact(e: &LedgerEntry) -> String {
     s
 }
 
-fn extract_user_text(content: &Value) -> (String, bool) {
+const CORRECTION: &str = "\nUser correction: ";
+
+/// Retain the most recent accepted instruction even in a compact handoff.
+fn prompt_excerpt(text: &str, limit: usize) -> String {
+    if text.len() > limit
+        && let Some((start, latest)) = text.rsplit_once(CORRECTION)
+    {
+        let room = limit.saturating_sub(CORRECTION.len() + 32);
+        let before = room.saturating_sub(latest.len()).max(room / 3);
+        return format!(
+            "{}{CORRECTION}{}",
+            clipped(start, before),
+            clipped(latest, room - before)
+        );
+    }
+    clipped(text, limit)
+}
+
+pub(super) fn append_correction(prompt: &mut String, note: &str) {
+    if !note.trim().is_empty() {
+        prompt.push_str(CORRECTION);
+        prompt.push_str(note.trim());
+    }
+}
+
+pub(super) fn extract_user_text(content: &Value) -> (String, bool) {
     if let Some(s) = content.as_str() {
         return (s.to_owned(), false);
     }
@@ -866,6 +986,76 @@ pub fn tail_chars(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn resume_rebuilds_after_a_crash_between_the_transcript_and_handoff() {
+        let db = Db::open_memory("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let model = "gemini-4-neon-xhigh";
+        let prompt = |id: &str, parent: Option<&str>| {
+            json!({"entrypoint":"antigravity","sessionId":"s",
+            "type":"user","turnId":id,"uuid":id,"parentUuid":parent,"message":{"content":format!("prompt_{id}")}})
+        };
+        let answer = |id: &str, text: &str| {
+            json!({"entrypoint":"antigravity","sessionId":"s",
+            "type":"assistant","uuid":format!("a{id}"),"turnId":id,"parentUuid":id,
+            "message":{"role":"assistant","model":model,"content":[{"type":"text","text":text}]}})
+        };
+        let mut saved = SessionLedger::default();
+        saved.record_turn(TurnRecord {
+            turn_id: "one".into(),
+            engine: EngineKind::Antigravity,
+            model: model.into(),
+            user_prompt: "prompt_one".into(),
+            assistant_answer: "answer one".into(),
+            files_changed: vec![FileChangeSummary {
+                path: "only-original.txt".into(),
+                kind: "add".into(),
+                detail: None,
+            }],
+            ..Default::default()
+        });
+        saved.agy_session_id = Some("warm-provider".into());
+        saved.save(&db, "s").await.unwrap();
+        let load = || SessionLedger::restore(&db, Source::Resume("s"), &path, model);
+        let first = format!("{}\n{}\n", prompt("one", None), answer("one", "answer one"));
+        std::fs::write(&path, &first).unwrap();
+        let current = load().await.unwrap();
+        assert_eq!(current.agy_session_id, saved.agy_session_id);
+        assert!(current.unseen_for_antigravity().is_empty());
+        let second = format!("{first}{}\n", prompt("two", Some("aone")));
+        std::fs::write(&path, &second).unwrap();
+        let interrupted = load().await.unwrap();
+        assert!(interrupted.agy_session_id.is_none());
+        let handoff = interrupted
+            .build_handoff_for_antigravity(dir.path(), None)
+            .unwrap();
+        assert!(handoff.contains("prompt_two") && handoff.contains(" · incomplete)"));
+        assert!(interrupted.entries[1].incomplete && !interrupted.entries[0].incomplete);
+        assert!(!handoff.contains("already completed"));
+        std::fs::write(&path, format!("{second}{}\n", answer("two", "answer two"))).unwrap();
+        let resumed = load().await.unwrap();
+        assert!(resumed.agy_session_id.is_none());
+        let handoff = resumed
+            .build_handoff_for_antigravity(dir.path(), None)
+            .unwrap();
+        assert_eq!(handoff.matches("answer two").count(), 1);
+        assert!(handoff.contains("only-original.txt"));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                prompt("one", None),
+                answer("one", "changed answer")
+            ),
+        )
+        .unwrap();
+        let edited = load().await.unwrap();
+        assert!(edited.agy_session_id.is_none());
+        assert!(edited.entries[0].files_changed.is_empty());
+    }
 
     #[tokio::test]
     async fn cross_engine_ledger_tracks_deltas_and_persists() {
@@ -944,16 +1134,70 @@ mod tests {
     }
 
     #[test]
+    fn parallel_command_output_is_matched_by_call_and_turn() {
+        let mut rebuild = Rebuild::default();
+        let mut prompt = "large start ".repeat(600);
+        append_correction(&mut prompt, "new constraint");
+        let records = [
+            json!({"type":"user","turnId":"one","message":{"content":prompt}}),
+            json!({"type":"assistant","turnId":"one","message":{"content":[
+                {"type":"tool_use","id":"a","name":"Bash","input":{"command":"test first"}},
+                {"type":"tool_use","id":"b","name":"Bash","input":{"command":"test second"}},
+                {"type":"tool_use","id":"c","name":"Write","input":{"file_path":"unconfirmed"}}]}}),
+            json!({"type":"user","turnId":"one","message":{"content":[
+                {"type":"tool_result","tool_use_id":"a","is_error":true,"exitCode":42,"content":"first failed"},
+                {"type":"tool_result","tool_use_id":"b","is_error":false,"content":"second passed"}]}}),
+            json!({"type":"user","turnId":"two","message":{"content":"second"}}),
+            json!({"type":"user","turnId":"two","message":{"content":[
+                {"type":"tool_result","tool_use_id":"c","is_error":false,"content":"applied"}]}}),
+        ];
+        for row in records {
+            rebuild.visit(&row, "gpt");
+        }
+        let ledger = rebuild.finish();
+        let cmds = &ledger.entries[0].commands_run;
+        assert_eq!(cmds[0].exit_code, Some(42));
+        assert_eq!(cmds[0].output_tail.as_deref(), Some("first failed"));
+        assert_eq!(cmds[1].output_tail.as_deref(), Some("second passed"));
+        assert!(cmds[1].exit_code.is_none());
+        assert!(ledger.entries.iter().all(|e| e.files_changed.is_empty()));
+        let handoff = ledger
+            .build_handoff_for_antigravity(Path::new("."), None)
+            .unwrap();
+        assert!(handoff.contains("new constraint"));
+    }
+
+    #[test]
+    fn evicted_fork_point_never_inherits_future_turns() {
+        let mut ledger = SessionLedger::default();
+        for n in 1..=MAX_ENTRIES + 1 {
+            ledger.record_turn(TurnRecord {
+                turn_id: format!("t{n}"),
+                user_prompt: format!("question {n}"),
+                ..Default::default()
+            });
+        }
+        assert!(ledger.fork_before(Some("t1")).entries.is_empty());
+        assert!(ledger.fork_before(Some("t2")).entries.is_empty());
+        assert_eq!(ledger.fork_before(Some("t3")).entries.len(), 1);
+        assert_eq!(ledger.fork_before(None).entries.len(), MAX_ENTRIES);
+    }
+
+    #[test]
     fn hydrates_from_codex_transcript_and_forks_cleanly() {
         let records = vec![
             json!({"type":"user","uuid":"t1","turnId":"t1","message":{"role":"user","content":"Check Cargo.toml"}}),
             json!({"type":"assistant","uuid":"a1","turnId":"t1","message":{"role":"assistant","model":"gpt-6.2-sol","content":[{"type":"tool_use","id":"c1","name":"Edit","input":{"file_path":"Cargo.toml"}}]}}),
+            json!({"type":"user","uuid":"c1-result","turnId":"t1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":false}]}}),
             json!({"type":"assistant","uuid":"a2","turnId":"t1","message":{"role":"assistant","model":"gpt-6.2-sol","content":[{"type":"text","text":"Updated Cargo.toml."}]}}),
             json!({"type":"user","uuid":"t2","turnId":"t2","message":{"role":"user","content":"Run tests"}}),
             json!({"type":"assistant","uuid":"a3","turnId":"t2","message":{"role":"assistant","model":"gpt-6.2-sol","content":[{"type":"text","text":"All tests passed."}]}}),
         ];
-        let mut ledger = SessionLedger::default();
-        ledger.hydrate_from_records(&records, "gpt-6.2-sol");
+        let mut rebuild = Rebuild::default();
+        for r in &records {
+            rebuild.visit(r, "gpt-6.2-sol");
+        }
+        let ledger = rebuild.finish();
         assert_eq!(ledger.entries.len(), 2);
         assert_eq!(ledger.codex_synced_seq, 2);
         assert_eq!(ledger.agy_synced_seq, 0);

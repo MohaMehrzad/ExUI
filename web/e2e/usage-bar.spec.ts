@@ -30,6 +30,16 @@ test("both Codex windows stay visible across chat, rotation and settings scroll"
   await startSession(page, "hello from the usage bar test");
   await expect(page.getByText("You said:")).toBeVisible();
   await capture(page, "usage-chat");
+  for (const width of [1360, 1440, 2000]) {
+    await page.setViewportSize({ width, height: 900 });
+    await checkBar(page);
+    const title = (await page.locator(".session-identity").boundingBox())!;
+    const meters = (await usageBar(page).locator(".liquid").boundingBox())!;
+    const tools = (await page.getByRole("group", { name: "Session tools" }).boundingBox())!;
+    expect(title.x + title.width).toBeLessThanOrEqual(meters.x);
+    expect(meters.x + meters.width).toBeLessThanOrEqual(tools.x);
+    expect(Math.abs(meters.y + meters.height / 2 - tools.y - tools.height / 2)).toBeLessThan(2);
+  }
   for (const viewport of [{ width: 844, height: 390 }, { width: 320, height: 670 }]) {
     await page.setViewportSize(viewport);
     await checkBar(page);

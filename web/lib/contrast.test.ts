@@ -73,14 +73,28 @@ function surfaces(t: Record<string, string>): [string, Rgba][] {
     ["field", base],
     ["field+bloom1", over(color(t, "--field-bloom-1"), base)],
     ["field+bloom2", over(color(t, "--field-bloom-2"), base)],
-    // The blooms sit in opposite corners and fade out before the middle, so they never overlap.
   ];
   const out: [string, Rgba][] = [...field];
   for (const level of ["--pane-glass", "--raised-glass", "--float-glass"]) {
-    for (const [name, bg] of field) out.push([`${level} on ${name}`, over(color(t, level), bg)]);
+    for (const [name, bg] of field) {
+      const face = over(color(t, level), bg);
+      out.push([`${level} on ${name}`, face]);
+      out.push([`reflection on ${level} on ${name}`, over(color(t, "--lens-light"), face)]);
+    }
   }
   // A floating layer can sit over anything, even text of the foreground colour.
   out.push(["--float-glass on --fg content", over(color(t, "--float-glass"), color(t, "--fg"))]);
+  // A sheet can cover a black terminal or a white attachment. Apply the
+  // background filter, scrim and sheet without relying on backdrop-filter.
+  for (const backdrop of [0, 255]) {
+    const k = Number(t["--popup-contrast"]);
+    const value = ((backdrop - 127.5) * k + 127.5) * Number(t["--popup-brightness"]);
+    const channel = Math.min(255, Math.max(0, value));
+    const dimmed = over(color(t, "--scrim"), [channel, channel, channel, 1]);
+    const face = over(color(t, "--popup-glass"), dimmed);
+    out.push([`popup on ${backdrop}`, face]);
+    out.push([`reflection on popup on ${backdrop}`, over(color(t, "--lens-light"), face)]);
+  }
   for (const solid of ["--pane-solid", "--raised-solid", "--float-solid", "--well"]) out.push([solid, color(t, solid)]);
   const pane = over(color(t, "--pane-glass"), over(color(t, "--field-bloom-1"), base));
   out.push(["--hover on pane", over(color(t, "--hover"), pane)]);

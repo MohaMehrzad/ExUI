@@ -7,6 +7,7 @@
 import { Dialog as RDialog } from "radix-ui";
 import { Fragment, useEffect, useRef } from "react";
 import { create } from "zustand";
+import { useCan } from "@/lib/store";
 import { Dialog, Kbd } from "@/components/ui";
 import { readStorage, useClientValue } from "@/lib/client-values";
 import { SHORTCUTS, comboLabel, matchShortcut, type KeyContext, type ShortcutGroup } from "@/lib/shortcuts";
@@ -87,7 +88,13 @@ export function ShortcutSheet() {
   const setOpen = useShortcutSheet((s) => s.setOpen);
   const apple = useClientValue(isApple, true);
   useShortcut("sheet", () => setOpen(true));
-  const shown = SHORTCUTS.filter((d) => apple || !d.appleOnly);
+  const canChat = useCan("chat");
+  const canApprove = useCan("approve");
+  const canTerminal = useCan("terminal");
+  const shown = SHORTCUTS.filter((d) => (apple || !d.appleOnly)
+    && (canChat || !d.id.startsWith("composer."))
+    && (canTerminal || d.id !== "terminal")
+    && (canApprove || d.id !== "card.allow"));
   return (
     <Dialog
       open={open}
@@ -97,7 +104,7 @@ export function ShortcutSheet() {
       className="max-w-2xl"
     >
       <div className="grid gap-x-8 gap-y-5 sm:grid-cols-2">
-        {GROUPS.map((g) => (
+        {GROUPS.filter((g) => shown.some((d) => d.group === g)).map((g) => (
           <section key={g}>
             <h3 className="mb-1.5 text-xs font-medium text-fg-muted">{g}</h3>
             <dl className="space-y-1">

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui";
 import { api } from "@/lib/api";
 import { runAction, useAudit, usePolicy } from "@/lib/control/queries";
 import { timeAgo } from "@/lib/format";
+import { clearBrowserPush } from "@/lib/push";
 import { useMe } from "@/lib/queries";
 import { useCan } from "@/lib/store";
 import type { Capability, Device, PendingCodeInfo } from "@/lib/types";
@@ -113,26 +114,26 @@ export default function Devices() {
   const qc = useQueryClient();
   const { data: me } = useMe();
   const { data: devices, isLoading } = useQuery({ queryKey: ["devices"], queryFn: () => api.get<Device[]>("/api/devices") });
-  const { data: codes } = useQuery({ queryKey: ["auth-codes"], queryFn: () => api.get<PendingCodeInfo[]>("/api/auth/codes"), refetchInterval: 4000 });
-  const [revoking, setRevoking] = useState<Device | null>(null);
   const canManage = useCan("devices");
+  const { data: codes } = useQuery({ enabled: canManage, queryKey: ["auth-codes"], queryFn: () => api.get<PendingCodeInfo[]>("/api/auth/codes"), refetchInterval: 4000 });
+  const [revoking, setRevoking] = useState<Device | null>(null);
   // The server's view: reached remotely now, or signed in remotely.
   const remote = me?.remote ?? true;
   return (
     <>
       <PageHeader title="Devices" description="Phones and computers that can open ExUI." />
-      <Section title="Add a device">
-        <Row
-          title="Open ExUI on the new device"
-          description={
-            <>
-              On your phone, use your Mac&apos;s Tailscale address. It shows a code — approve it here, or run <code className="rounded bg-subtle px-1 font-mono text-[12px]">exui approve CODE</code> on this Mac.
-            </>
-          }
-        />
-        {(codes ?? []).map((c) => (
-          <Row key={c.code} title={`${c.deviceName} is waiting`} description={<>Code <span className="font-mono font-semibold text-fg">{c.code}</span> · {c.remote ? "another device" : "this Mac"}</>}>
-            {canManage && (
+      {canManage && (
+        <Section title="Add a device">
+          <Row
+            title="Open ExUI on the new device"
+            description={
+              <>
+                On your phone, use your Mac&apos;s Tailscale address. It shows a code — approve it here, or run <code className="rounded bg-subtle px-1 font-mono text-[12px]">exui approve CODE</code> on this Mac.
+              </>
+            }
+          />
+          {(codes ?? []).map((c) => (
+            <Row key={c.code} title={`${c.deviceName} is waiting`} description={<>Code <span className="font-mono font-semibold text-fg">{c.code}</span> · {c.remote ? "another device" : "this Mac"}</>}>
               <Button
                 variant="primary"
                 onClick={async () => {
@@ -143,10 +144,10 @@ export default function Devices() {
               >
                 Approve
               </Button>
-            )}
-          </Row>
-        ))}
-      </Section>
+            </Row>
+          ))}
+        </Section>
+      )}
       <Section title="Signed-in devices" flush>
         {isLoading ? (
           <SkeletonRows rows={2} />
@@ -189,6 +190,9 @@ export default function Devices() {
           if (!revoking) return;
           if (revoking.id === me?.device.id) {
             await api.post("/api/auth/logout");
+            // Revocation already removed this device server-side. Clear any older
+            // browser subscription as well without stranding sign-out on a stalled worker.
+            await Promise.race([clearBrowserPush().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 1500))]);
             // Full reload on purpose: drops every cached query of the signed-out device.
             // eslint-disable-next-line @next/next/no-location-assign-relative-destination
             location.assign("/login");

@@ -37,7 +37,7 @@ export function Compare({ id }: { id: string }) {
   const { data: group, error, isLoading, refetch } = useQuery({
     queryKey: ["attempts", id],
     queryFn: () => api.get<AttemptGroup>(`/api/attempts/${id}`),
-    refetchInterval: (q) => (q.state.data?.status === "open" ? REFRESH_MS : false),
+    refetchInterval: (q) => (q.state.data?.status === "open" || q.state.data?.status === "preparing" ? REFRESH_MS : false),
   });
   const [discarding, setDiscarding] = useState(false);
   const [keeping, setKeeping] = useState<Attempt | null>(null);
@@ -54,9 +54,9 @@ export function Compare({ id }: { id: string }) {
       <span className="truncate px-1 text-[14px] font-medium">{group ? `Trying ${group.attempts.length} ways` : "Attempts"}</span>
       {group && <span className="hidden truncate text-[12px] text-fg-faint sm:inline">{basename(group.repo)} · from {group.base}</span>}
       <div className="flex-1" />
-      {group?.status === "open" && !cleanup && canKeep && (
+      {(group?.status === "open" || group?.status === "interrupted") && canKeep && (
         <Button size="sm" variant="ghost" onClick={() => setDiscarding(true)}>
-          <Trash2 className="size-3.5" aria-hidden /> Discard all
+          <Trash2 className="size-3.5" aria-hidden /> {cleanup ? "Discard remaining copies" : "Discard all"}
         </Button>
       )}
     </div>,
@@ -66,7 +66,7 @@ export function Compare({ id }: { id: string }) {
   const refresh = () => qc.invalidateQueries({ queryKey: ["attempts", id], exact: true });
   const keep = async (a: Attempt) => {
     try {
-      await api.post(`/api/attempts/${id}/${a.n}/keep`);
+      await api.post(`/api/attempts/${id}/${a.n}/keep`, { revision: a.revision });
       toast.success(`Kept attempt ${a.n}`, { description: "Its changes are in your working tree, not committed." });
       await refresh();
       await qc.invalidateQueries({ queryKey: ["sessions"] });
@@ -129,7 +129,16 @@ export function Compare({ id }: { id: string }) {
           </p>
           <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[13.5px]">{group.prompt}</p>
         </section>
-        {group.status !== "open" ? (
+        {group.status === "preparing" || group.status === "interrupted" ? (
+          <div role="status" className="mb-4 rounded-well border border-warn/30 px-4 py-3 text-[13px]">
+            {group.status === "preparing" ? "Preparing the worktrees…" : (
+              <>
+                Setup was interrupted. Check these locations for work to save before you discard the remaining copies.
+                {group.attempts.map((a) => <p key={a.n} className="mt-1 break-all font-mono">{a.worktree}</p>)}
+              </>
+            )}
+          </div>
+        ) : group.status !== "open" ? (
           <div role="status" className="mb-4 flex items-center gap-2 rounded-well border border-ok/30 bg-ok/10 px-4 py-3 text-[13px]">
             <Check className="size-4 text-ok" aria-hidden />
             {group.status === "kept"
@@ -162,7 +171,7 @@ export function Compare({ id }: { id: string }) {
           )}
           style={{ "--cols": `repeat(${group.attempts.length}, minmax(0, 1fr))` } as React.CSSProperties}
         >
-          {group.attempts.map((a) => (
+          {group.status !== "preparing" && group.status !== "interrupted" && group.attempts.map((a) => (
             <AttemptCard
               key={a.n}
               groupId={id}
@@ -195,9 +204,9 @@ export function Compare({ id }: { id: string }) {
       <ConfirmDialog
         open={discarding}
         onOpenChange={setDiscarding}
-        title="Discard every attempt?"
+        title={cleanup ? "Discard remaining copies and any later edits?" : "Discard every attempt?"}
         description="Their sessions stop and their copies of the repository are removed. Your working tree isn't touched."
-        confirmLabel="Discard all"
+        confirmLabel={cleanup ? "Discard remaining copies" : "Discard all"}
         danger
         onConfirm={discard}
       />
@@ -225,6 +234,14 @@ function AttemptCard({
   onKeep(): void;
 }) {
   const [showDiff, setShowDiff] = useState(false);
+  const diff = useQuery({
+    queryKey: ["attempts", groupId, a.n, "diff", a.revision],
+    queryFn: () => api.get<AttemptDiff>(`/api/attempts/${groupId}/${a.n}/diff`),
+    enabled: open && showDiff && !!a.revision && a.files.length > 0,
+    refetchInterval: (q) => q.state.data?.revision !== a.revision ? REFRESH_MS : false,
+    gcTime: 0,
+  });
+  const matching = a.revision && diff.data?.revision === a.revision ? diff.data : null;
   const working = status === "running" || status === "starting";
   const label = status ? (STATE_LABEL[status] ?? "") : open ? "Done" : "";
   return (
@@ -241,7 +258,9 @@ function AttemptCard({
         {kept && <span className="text-[12px] font-medium text-ok">Kept</span>}
       </header>
       <div className="flex-1 px-4 py-3">
-        {open && a.files.length === 0 ? (
+        {open && a.previewError ? (
+          <p role="alert" className="text-[13px] text-danger">{a.previewError}</p>
+        ) : open && a.files.length === 0 ? (
           <p className="py-4 text-center text-[13px] text-fg-faint">{working ? "Working… changes show up here." : "No changes yet."}</p>
         ) : open ? (
           <>
@@ -274,7 +293,9 @@ function AttemptCard({
               <ChevronRight className={clsx("size-3.5 transition-transform", showDiff && "rotate-90")} aria-hidden />
               {showDiff ? "Hide the diff" : "Show the diff"}
             </button>
-            {showDiff && <AttemptDiffView groupId={groupId} n={a.n} />}
+            {showDiff && (diff.error ? <p role="alert" className="mt-3 text-[12.5px] text-danger">{errorMessage(diff.error)}</p> : matching ? (
+              <div className="mt-3"><CodeBlock code={matching.diff || "(no changes)"} lang="diff" maxHeight={420} /></div>
+            ) : <Spinner className="mt-3" />)}
           </>
         ) : (
           <p className="py-2 text-[12.5px] text-fg-faint">Cleaned up.</p>
@@ -286,25 +307,11 @@ function AttemptCard({
         </Link>
         <div className="flex-1" />
         {open && canKeep && (
-          <Button size="sm" variant="primary" onClick={onKeep} disabled={busy || a.files.length === 0}>
+          <Button size="sm" variant="primary" onClick={onKeep} disabled={busy || !a.revision || a.files.length === 0 || (showDiff && (!matching || !!diff.error))}>
             Keep this one
           </Button>
         )}
       </footer>
     </section>
-  );
-}
-
-function AttemptDiffView({ groupId, n }: { groupId: string; n: number }) {
-  const { data, isLoading, error } = useQuery({
-    queryKey: ["attempts", groupId, n, "diff"],
-    queryFn: () => api.get<AttemptDiff>(`/api/attempts/${groupId}/${n}/diff`),
-  });
-  if (isLoading) return <Spinner className="mt-3" />;
-  if (error) return <p className="mt-3 text-[12.5px] text-danger">{errorMessage(error)}</p>;
-  return (
-    <div className="mt-3">
-      <CodeBlock code={data?.diff || "(no changes)"} lang="diff" maxHeight={420} />
-    </div>
   );
 }

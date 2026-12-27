@@ -21,7 +21,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::auth::AuthedDevice;
 use crate::state::AppState;
@@ -35,6 +35,7 @@ enum ClientMsg {
     Subscribe {
         session_id: String,
         since: Option<u64>,
+        subscription_id: Option<u64>,
         /// Epoch of `since`.
         epoch: Option<i64>,
     },
@@ -49,22 +50,37 @@ pub async fn handler(
     State(s): State<AppState>,
     Extension(device): Extension<AuthedDevice>,
     ws: WebSocketUpgrade,
-) -> Response {
-    ws.max_message_size(1024 * 1024)
-        .on_upgrade(move |socket| client(socket, s, device))
+) -> crate::error::ApiResult<Response> {
+    let access = s.auth.socket_access(&device.0.id, false).await?;
+    Ok(ws
+        .max_message_size(1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            tokio::select! {
+                biased;
+                _ = access.closed() => {},
+                _ = client(socket, s, device) => {},
+            }
+        }))
 }
 
-fn event_frame(session_id: &str, epoch: i64, seq: u64, payload: &str) -> String {
+fn event_frame(
+    session_id: &str,
+    subscription_id: Option<u64>,
+    epoch: i64,
+    seq: u64,
+    payload: &str,
+) -> String {
     format!(
-        r#"{{"type":"event","sessionId":{},"epoch":{epoch},"seq":{seq},"event":{payload}}}"#,
-        serde_json::Value::from(session_id)
+        r#"{{"type":"event","sessionId":{},"subscriptionId":{},"epoch":{epoch},"seq":{seq},"event":{payload}}}"#,
+        serde_json::Value::from(session_id),
+        serde_json::Value::from(subscription_id)
     )
 }
 
 async fn client(socket: WebSocket, s: AppState, device: AuthedDevice) {
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(2048);
-    let writer = tokio::spawn(async move {
+    let writer = async move {
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
         loop {
@@ -76,29 +92,36 @@ async fn client(socket: WebSocket, s: AppState, device: AuthedDevice) {
                 _ = ping.tick() => if sink.send(Message::Ping(Default::default())).await.is_err() { break },
             }
         }
-    });
+    };
 
     let mut usage_rx = s.engine.control.probes.subscribe_usage();
-    let hello = json!({
-        "type": "hello",
-        "buildId": s.site.build_id,
-        "device": device.0.name,
-        "live": s.engine.sessions.statuses(),
-    });
-    let _ = out_tx.send(hello.to_string()).await;
+    let mut status_rx = s.engine.sessions.subscribe_status();
+    let sessions = s.engine.sessions.clone();
+    let hello = move || {
+        json!({
+            "type": "hello",
+            "buildId": s.site.build_id,
+            "device": device.0.name,
+            "live": sessions.statuses(),
+        })
+    };
+    let _ = out_tx.send(hello().to_string()).await;
 
     // Global feeds: live status of all sessions and index changes.
-    let mut status_rx = s.engine.sessions.subscribe_status();
     let mut changed_rx = s.engine.sessions_changed.subscribe();
     let mut config_rx = s.engine.config_changed.subscribe();
     let mut jobs_rx = s.engine.control.jobs.subscribe();
     let global_tx = out_tx.clone();
-    let global = tokio::spawn(async move {
+    let global = async move {
         loop {
             tokio::select! {
                 st = status_rx.recv() => match st {
                     Ok(status) => { let _ = global_tx.send(json!({"type": "live", "status": status}).to_string()).await; }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Drop the tail of the stale backlog and replace the entire live set.
+                        status_rx = status_rx.resubscribe();
+                        if global_tx.send(hello().to_string()).await.is_err() { break; }
+                    }
                     Err(_) => break,
                 },
                 ids = changed_rx.recv() => match ids {
@@ -127,73 +150,88 @@ async fn client(socket: WebSocket, s: AppState, device: AuthedDevice) {
                 },
             }
         }
-    });
+    };
 
-    let mut subs: HashMap<String, JoinHandle<()>> = HashMap::new();
-    while let Some(Ok(msg)) = stream.next().await {
-        let text = match msg {
-            Message::Text(t) => t,
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        let Ok(cmd) = serde_json::from_str::<ClientMsg>(text.as_str()) else {
-            continue;
-        };
-        match cmd {
-            ClientMsg::Ping => {
-                let _ = out_tx.send(r#"{"type":"pong"}"#.to_owned()).await;
-            }
-            ClientMsg::Unsubscribe { session_id } => {
-                if let Some(h) = subs.remove(&session_id) {
-                    h.abort();
+    // Cancelling the connection drops both socket halves and aborts every forwarder.
+    let incoming = async move {
+        let mut tasks = JoinSet::new();
+        let mut subs: HashMap<String, AbortHandle> = HashMap::new();
+        while let Some(Ok(msg)) = stream.next().await {
+            while tasks.try_join_next().is_some() {}
+            let text = match msg {
+                Message::Text(t) => t,
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            let Ok(cmd) = serde_json::from_str::<ClientMsg>(text.as_str()) else {
+                continue;
+            };
+            match cmd {
+                ClientMsg::Ping => {
+                    let _ = out_tx.send(r#"{"type":"pong"}"#.to_owned()).await;
                 }
-            }
-            ClientMsg::Subscribe {
-                session_id,
-                since,
-                epoch,
-            } => {
-                if let Some(h) = subs.remove(&session_id) {
-                    h.abort();
-                }
-                match s.engine.sessions.get(&session_id) {
-                    Some(live) => {
-                        subs.insert(
-                            session_id.clone(),
-                            tokio::spawn(forward(live, since, epoch, out_tx.clone())),
-                        );
+                ClientMsg::Unsubscribe { session_id } => {
+                    if let Some(h) = subs.remove(&session_id) {
+                        h.abort();
                     }
-                    None => {
-                        let _ = out_tx
-                            .send(json!({"type": "not_live", "sessionId": session_id}).to_string())
-                            .await;
+                }
+                ClientMsg::Subscribe {
+                    session_id,
+                    since,
+                    epoch,
+                    subscription_id,
+                } => {
+                    if let Some(h) = subs.remove(&session_id) {
+                        h.abort();
+                    }
+                    match s.engine.sessions.get(&session_id) {
+                        Some(live) => {
+                            subs.insert(
+                                session_id.clone(),
+                                tasks.spawn(forward(
+                                    live,
+                                    since,
+                                    epoch,
+                                    subscription_id,
+                                    out_tx.clone(),
+                                )),
+                            );
+                        }
+                        None => {
+                            let _ = out_tx
+                                .send(
+                                    json!({"type": "not_live", "sessionId": session_id, "subscriptionId":subscription_id})
+                                        .to_string(),
+                                )
+                                .await;
+                        }
                     }
                 }
             }
         }
-    }
-    for (_, h) in subs {
-        h.abort();
-    }
-    global.abort();
-    drop(out_tx);
-    let _ = writer.await;
+    };
+    tokio::select! { _ = writer => {}, _ = global => {}, _ = incoming => {} }
 }
 
 async fn forward(
     live: LiveSession,
     since: Option<u64>,
     epoch: Option<i64>,
+    subscription_id: Option<u64>,
     out: mpsc::Sender<String>,
 ) {
     let id = live.id.clone();
-    let (sub, _guard) = live.subscribe(since, epoch);
+    let (sub, _guard) = if subscription_id.is_some() {
+        live.subscribe_view(since, epoch)
+    } else {
+        live.subscribe(since, epoch)
+    };
     let (mut last, mut rx) = match sub {
         Subscription::Replay { backlog, rx } => {
             let mut last = since.unwrap_or(0);
             for (seq, payload) in backlog {
                 if out
-                    .send(event_frame(&id, live.epoch, seq, &payload))
+                    .send(event_frame(&id, subscription_id, live.epoch, seq, &payload))
                     .await
                     .is_err()
                 {
@@ -205,7 +243,7 @@ async fn forward(
         }
         Subscription::Resync { snapshot, rx } => {
             let last = snapshot.last_seq;
-            let frame = json!({"type": "snapshot", "sessionId": id, "snapshot": snapshot});
+            let frame = json!({"type": "snapshot", "sessionId": id,"subscriptionId": subscription_id, "snapshot": snapshot});
             if out.send(frame.to_string()).await.is_err() {
                 return;
             }
@@ -220,7 +258,7 @@ async fn forward(
                 }
                 last = seq;
                 if out
-                    .send(event_frame(&id, live.epoch, seq, &payload))
+                    .send(event_frame(&id, subscription_id, live.epoch, seq, &payload))
                     .await
                     .is_err()
                 {
@@ -229,9 +267,9 @@ async fn forward(
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // Too slow to keep up: start over from a fresh snapshot.
-                let snapshot = Arc::new(live.snapshot());
+                let snapshot = Arc::new(live.view_snapshot());
                 last = snapshot.last_seq;
-                let frame = json!({"type": "snapshot", "sessionId": id, "snapshot": *snapshot});
+                let frame = json!({"type": "snapshot", "sessionId": id,"subscriptionId": subscription_id, "snapshot": *snapshot});
                 if out.send(frame.to_string()).await.is_err() {
                     return;
                 }
@@ -245,10 +283,17 @@ async fn forward(
 mod tests {
     #[test]
     fn frames_are_valid_json() {
-        let f = super::event_frame("a\"b", 1_796_626_800_000, 7, r#"{"type":"state"}"#);
+        let f = super::event_frame(
+            "a\"b",
+            Some(42),
+            1_796_626_800_000,
+            7,
+            r#"{"type":"state"}"#,
+        );
         let v: serde_json::Value = serde_json::from_str(&f).unwrap();
         assert_eq!(v["sessionId"], "a\"b");
         assert_eq!(v["epoch"], 1_796_626_800_000i64);
+        assert_eq!(v["subscriptionId"], 42);
         assert_eq!(v["seq"], 7);
         assert_eq!(v["event"]["type"], "state");
     }

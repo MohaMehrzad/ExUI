@@ -52,7 +52,7 @@ function InstructionFiles({ project }: { project: string | null }) {
 export default function Memory({ project }: SectionProps) {
   const { params, go } = useControlNav();
   const item = params.get("item");
-  if (item) return <ResourceEditor key={item} config={configFor(item)} path={item} onBack={() => go("memory", { extra: {} })} />;
+  if (item) return <ResourceEditor key={item} project={project} config={configFor(item)} path={item} onBack={() => go("memory", { extra: {} })} />;
   return (
     <>
       <PageHeader title="Memory" description="Codex reads AGENTS.md instructions from your home configuration and your trusted projects." />

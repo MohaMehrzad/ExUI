@@ -80,8 +80,17 @@ test.describe("sessions", () => {
       await route.continue();
     });
     try {
-      await page.getByRole("button", { name: "Close terminal" }).click();
+      let closes = 0;
+      await page.route("**/api/terminals/*", (route) => {
+        if (route.request().method() === "DELETE") closes++;
+        return route.continue();
+      });
+      await page.getByRole("button", { name: "Close terminal" }).evaluate((button) => {
+        (button as HTMLButtonElement).click();
+        (button as HTMLButtonElement).click();
+      });
       await expect(page.locator(".xterm")).toHaveCount(0);
+      expect(closes).toBe(1);
       await expect(box).toBeEnabled();
       await expect(page.getByRole("button", { name: "Open in terminal" })).toBeVisible();
     } finally {
@@ -166,5 +175,38 @@ test("a delayed send acknowledgement preserves the next draft", async ({ page })
   await expect(page.getByRole("button", { name: "Copy code" })).toHaveCount(2);
   await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled();
   await expect(box).toHaveValue(draft);
+  check();
+});
+
+test("a delayed acknowledgement cannot dismiss a newer file suggestion", async ({ page }) => {
+  const check = watchConsole(page);
+  await startSession(page, "First message for file suggestions");
+  await expect(page.getByRole("button", { name: "Copy code" })).toBeVisible();
+  const box = page.getByRole("textbox", { name: "Message Codex" });
+  const option = page.getByRole("option", { name: /beta.txt/ });
+  await page.route("**/api/fs/suggest?*", (route) => route.fulfill({ json: [{ path: "beta.txt", isDir: false }] }));
+  const release = Promise.withResolvers<void>();
+  let messages = 0;
+  await page.route("**/api/sessions/*/messages", async (route) => {
+    if (route.request().method() === "POST") {
+      messages++;
+      await release.promise;
+    }
+    await route.continue();
+  });
+  await box.fill("Review a file");
+  await box.press("Enter");
+  try {
+    await expect.poll(() => messages).toBe(1);
+    await box.fill("@beta");
+    await expect(option).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+  await expect(page.getByRole("button", { name: "Copy code" })).toHaveCount(2);
+  await expect(option).toBeVisible();
+  await box.press("Enter");
+  await expect(box).toHaveValue("@beta.txt ");
+  expect(messages).toBe(1);
   check();
 });

@@ -162,6 +162,17 @@ describe("session reducer", () => {
     expect(s.applied).toEqual({ epoch: 2, seq: 1 });
   });
 
+  it("restores finished worker counters exactly once at the snapshot boundary", () => {
+    const snap = { startedAt: 1, lastSeq: 7, state: "idle", subagentSteps: { parent: 4 }, inflight: [], pending: [], queue: [] } as unknown as SessionSnapshot;
+    let s = applySnapshot(emptySession("s"), snap);
+    expect(s.subagentSteps).toEqual({ parent: 4 });
+    const step = { type: "cli", message: { type: "assistant", parent_tool_use_id: "parent" } } as const;
+    s = applyEvents(applySnapshot(s, snap), [{ epoch: 1, seq: 7, event: step }, { epoch: 1, seq: 8, event: step }]);
+    expect(s.subagentSteps).toEqual({ parent: 5 });
+    expect(applySnapshot(s, snap).subagentSteps).toEqual({ parent: 5 });
+    expect(s.order).toEqual([]);
+  });
+
   it("counts subagent steps under their Task call instead of rendering them", () => {
     let s = emptySession("s");
     s = applyCli(s, { ...asst("x", "m", [{ type: "text", text: "inner" }]), parent_tool_use_id: "toolu_1" } as never);
@@ -180,6 +191,35 @@ describe("conversation items", () => {
     const items = buildItems(records, ["u", "a", "r"], null, false);
     const tools = items[1]!.kind === "assistant" ? items[1]!.parts : [];
     expect(tools.map((t) => (t.kind === "tool" ? t.status : null))).toEqual(["done", "stopped"]);
+  });
+
+  it("shows user markup with images and skips only internal context", () => {
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } };
+    const prompt = { ...user("x", ""), message: { role: "user", content: [
+      { type: "text", text: "<system-reminder>internal</system-reminder>" },
+      { type: "text", text: "<p>valid</p>" }, image,
+    ] } } as ChatRecord;
+    const items = buildItems({ x: prompt, y: user("y", "<root/>") }, ["x", "y"], null, false);
+    expect(items).toMatchObject([{ kind: "user", text: "<p>valid</p>", images: [image] }, { kind: "user", text: "<root/>" }]);
+  });
+
+  it("joins review to the first visible text and rejects delayed checkpoints", () => {
+    const reply = { ...asst("answer", "answer", [
+      { type: "thinking", thinking: "working" }, { type: "text", text: " " }, { type: "text", text: "workspace" },
+    ]), turnId: "turn" };
+    const team = { turnId: "turn", messageId: "answer", phase: "complete", answer: "review", revision: 1 };
+    const final = { ...reply, team } as ChatRecord;
+    const initial = mergePage(emptySession("s"), page([final]), false);
+    for (const revision of [0, 1]) {
+      const checkpoint = { ...reply, team: { ...team, revision, phase: "partial", answer: "" } } as ChatRecord;
+      const s = mergePage(initial, page([checkpoint, checkpoint]), false);
+      expect(s.order).toEqual(["answer"]);
+      expect(buildItems(s.records, s.order, null, false)[0]).toMatchObject({
+        kind: "assistant", parts: [{ kind: "thinking" }, { kind: "text", text: "review", original: "workspace" }],
+      });
+      const promoted = mergePage(mergePage(emptySession("s"), page([checkpoint]), false), page([final]), false);
+      expect(promoted.records.answer?.team?.phase).toBe("complete");
+    }
   });
 
   it("shows slash commands and their output, hides injected context", () => {

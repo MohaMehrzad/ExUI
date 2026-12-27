@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "cui-app"
-version = "0.5.3"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "clap",
@@ -389,6 +389,7 @@ dependencies = [
  "cui-server",
  "libc",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-appender",
@@ -397,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "cui-engine"
-version = "0.5.3"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -410,25 +411,28 @@ dependencies = [
  "libc",
  "notify",
  "portable-pty",
+ "regex-automata",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-util",
  "toml_edit",
  "tracing",
  "trash",
  "ts-rs",
+ "url",
  "uuid",
  "zstd",
 ]
 
 [[package]]
 name = "cui-protocol"
-version = "0.5.3"
+version = "0.5.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -437,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "cui-server"
-version = "0.5.3"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -556,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "fake-claude"
-version = "0.5.3"
+version = "0.5.6"
 dependencies = [
  "serde_json",
  "toml_edit",

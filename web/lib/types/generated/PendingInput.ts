@@ -8,4 +8,8 @@ export type PendingInput = {
 /**
  * The CLI's control request id; answering uses it.
  */
-id: string, kind: InputKind, toolName: string, displayName: string | null, description: string | null, input: unknown, toolUseId: string | null, suggestions: unknown[], blockedPath: string | null, decisionReason: string | null, agentId: string | null, createdAt: number, };
+id: string, kind: InputKind, toolName: string, displayName: string | null, description: string | null, input: unknown, toolUseId: string | null, suggestions: unknown[], 
+/**
+ * False when the provider does not offer a one-time approval.
+ */
+allowOnce?: boolean, blockedPath: string | null, decisionReason: string | null, agentId: string | null, createdAt: number, };

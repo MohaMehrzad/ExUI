@@ -6,7 +6,7 @@
 import { useState } from "react";
 import { Segmented, SourceChip, Notice } from "@/components/control/kit";
 import { effectiveSettings, settingSource, settingsFile, useSettings, useSettingsSave, type CliSettings } from "@/lib/control/queries";
-import type { PatchOp, Scope } from "@/lib/types";
+import type { PatchOp, Scope, SettingsFile } from "@/lib/types";
 import { Users } from "lucide-react";
 
 export const SCOPE_SOURCE: Record<Scope, string> = {
@@ -66,6 +66,8 @@ export interface SettingsEditor {
   error: unknown;
   refetch(): void;
   target: Scope;
+  targetFile: SettingsFile | undefined;
+  project: string | null;
   setTarget(s: Scope): void;
   /** Effective (merged) value. */
   get<T = unknown>(path: readonly string[]): T | undefined;
@@ -83,9 +85,7 @@ export interface SettingsEditor {
   chip(path: readonly string[]): React.ReactNode;
   set(path: readonly string[], value: unknown, label: string): void;
   remove(path: readonly string[], label: string): void;
-  ops(ops: PatchOp[], label: string): Promise<unknown>;
-  /** Ops on a specific file (e.g. remove a rule from wherever it lives). */
-  opsIn(scope: Scope, ops: PatchOp[], label: string, opts?: { noRetry?: boolean }): Promise<unknown>;
+  ops(ops: PatchOp[], label: string, baseHash?: string): Promise<SettingsFile>;
   /** The parsed content of one settings file. */
   fileValue(scope: Scope): Record<string, unknown>;
   saving: boolean;
@@ -94,10 +94,12 @@ export interface SettingsEditor {
 
 export function useSettingsEditor(project: string | null): SettingsEditor {
   const q = useSettings(project);
-  const save = useSettingsSave(project);
+  const save = useSettingsSave();
   const [target, setTarget] = useWriteTarget(project);
   const eff = effectiveSettings(q.data);
-  const ownFile = settingsFile(q.data, target)?.value ?? {};
+  const targetFile = settingsFile(q.data, target);
+  const ownFile = targetFile?.value ?? {};
+  const change = (ops: PatchOp[], label: string, baseHash?: string) => ({ ops, label, before: targetFile, project, baseHash });
   const sourceOf = (path: readonly string[]) => settingSource(q.data, [...path]);
   const setBy = (path: readonly string[]) =>
     ((q.data?.cli as CliSettings | undefined)?.sources ?? []).filter((s) => getPath(s.settings, path) !== undefined).map((s) => s.source);
@@ -107,6 +109,8 @@ export function useSettingsEditor(project: string | null): SettingsEditor {
     error: q.error,
     refetch: () => void q.refetch(),
     target,
+    targetFile,
+    project,
     setTarget,
     get: <T,>(path: readonly string[]) => getPath(eff, path) as T | undefined,
     own: <T,>(path: readonly string[]) => getPath(ownFile, path) as T | undefined,
@@ -114,18 +118,17 @@ export function useSettingsEditor(project: string | null): SettingsEditor {
     setBy,
     setOrClear: (path, value, defaultValue, label) => {
       const others = setBy(path).filter((s) => s !== SCOPE_SOURCE[target]);
-      if (value === defaultValue && others.length === 0) save.mutate({ scope: target, ops: [{ op: "remove", path: pointer(path) }], opts: { label } });
-      else save.mutate({ scope: target, ops: [{ op: "set", path: pointer(path), value }], opts: { label } });
+      if (value === defaultValue && others.length === 0) save.mutate(change([{ op: "remove", path: pointer(path) }], label));
+      else save.mutate(change([{ op: "set", path: pointer(path), value }], label));
     },
     locked,
     chip: (path) => {
       const src = sourceOf(path);
       return src && src !== SCOPE_SOURCE[target] ? <SourceChip source={src} /> : null;
     },
-    set: (path, value, label) => save.mutate({ scope: target, ops: [{ op: "set", path: pointer(path), value }], opts: { label } }),
-    remove: (path, label) => save.mutate({ scope: target, ops: [{ op: "remove", path: pointer(path) }], opts: { label } }),
-    ops: (ops, label) => save.mutateAsync({ scope: target, ops, opts: { label } }),
-    opsIn: (scope, ops, label, opts) => save.mutateAsync({ scope, ops, opts: { label, ...opts } }).catch(() => undefined),
+    set: (path, value, label) => save.mutate(change([{ op: "set", path: pointer(path), value }], label)),
+    remove: (path, label) => save.mutate(change([{ op: "remove", path: pointer(path) }], label)),
+    ops: async (ops, label, hash) => (await save.mutateAsync(change(ops, label, hash))).saved.file,
     fileValue: (scope) => (settingsFile(q.data, scope)?.value as Record<string, unknown> | null) ?? {},
     saving: save.isPending,
     cliError: q.data?.cliError ?? null,
@@ -140,16 +143,4 @@ export function ResetLink({ editor, path, label }: { editor: SettingsEditor; pat
       Reset
     </button>
   );
-}
-
-/** Local editable copy of `source` that resets whenever `source` changes (React's recommended
- *  render-time pattern, instead of an effect). */
-export function useSyncedState<T>(source: T): [T, (v: T) => void] {
-  const [state, setState] = useState(source);
-  const [prev, setPrev] = useState(source);
-  if (!Object.is(source, prev)) {
-    setPrev(source);
-    setState(source);
-  }
-  return [state, setState];
 }

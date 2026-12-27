@@ -9,6 +9,7 @@ import { Kbd, Spinner } from "@/components/ui";
 import { buildBaseItems, withDraft, type Item } from "@/lib/conversation";
 import { formatDuration, formatTokens } from "@/lib/format";
 import { loadOlder, retryLoad } from "@/lib/session-controller";
+import { errorMessage } from "@/lib/toast";
 import { emptySession } from "@/lib/session-reducer";
 import { useSessions } from "@/lib/store";
 import { useSessionUi } from "@/lib/session-ui";
@@ -56,12 +57,12 @@ interface ListContext {
 
 function ListHeader({ context }: { context?: ListContext }) {
   // Room for the spinner only while older messages load (short screens need every row).
-  return <div className="flex items-center justify-center py-2">{context?.loadingOlder ? <Spinner /> : null}</div>;
+  return <div className="transcript-start flex items-center justify-center py-2">{context?.loadingOlder ? <Spinner /> : null}</div>;
 }
 
 function ListFooter({ context }: { context?: ListContext }) {
   return (
-    <div className="mx-auto w-full max-w-(--code-col) px-4 pb-6 pt-2 @2xl/workspace:px-6">
+    <div className="transcript-end mx-auto w-full max-w-(--code-col) px-4 pb-6 pt-2 @2xl/workspace:px-6">
       <div className="mx-auto max-w-(--prose-col)">{context?.working && <Working since={context.since} tokens={context.tokens} />}</div>
     </div>
   );
@@ -76,7 +77,7 @@ export function Transcript({ id, cwd }: { id: string; cwd: string | null }) {
   const running = s.runState === "running" || s.runState === "awaiting_input" || s.runState === "starting";
   // Two layers: the stored records change per finished message, the draft per streamed token. Only
   // the last item is rebuilt while Codex writes; every other row keeps its props and skips rendering.
-  const base = useMemo(() => buildBaseItems(s.records, s.order, running), [s.records, s.order, running]);
+  const base = useMemo(() => buildBaseItems(s.records, s.order, running, s.pending), [s.records, s.order, running, s.pending]);
   const items = useMemo(() => withDraft(base, s.draft), [base, s.draft]);
   const ref = useRef<VirtuosoHandle>(null);
   const [atBottom, setAtBottom] = useState(true);
@@ -84,12 +85,26 @@ export function Transcript({ id, cwd }: { id: string; cwd: string | null }) {
   const prevCount = useRef(0);
   const prevFirstKey = useRef<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderFailure, setOlderFailure] = useState<{ id: string; cursor: string | null; message: string } | null>(null);
+  const olderError = olderFailure?.id === s.id && olderFailure.cursor === s.cursor ? olderFailure.message : null;
+  const earlier = async () => {
+    if (!s.hasMore || loadingOlder) return;
+    setLoadingOlder(true);
+    setOlderFailure(null);
+    try {
+      await loadOlder(s.id);
+    } catch (error) {
+      setOlderFailure({ id: s.id, cursor: s.cursor, message: errorMessage(error) });
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
   const reveal = useSessionUi((st) => st.reveal);
   const revealed = useRef(0);
   const section = useRef<HTMLElement>(null);
-  // Stay at the end once you get there. Virtuoso's followOutput only follows new items, but a turn
-  // mostly grows its last item (streamed text, tool calls), which left the view behind. Only your
-  // own upward scroll lets go; content growing below never does.
+  // Follow new rows and streamed text in one place. Enabling Virtuoso's
+  // followOutput also schedules scrolls when a row grows past the bottom
+  // threshold, even after an upward gesture has released the stream.
   const stuck = useRef(true);
   const scroller = useRef<HTMLElement | null>(null);
   const detach = useRef<() => void>(() => {});
@@ -102,25 +117,44 @@ export function Transcript({ id, cwd }: { id: string; cwd: string | null }) {
     if (!el) return;
     let touchY = 0;
     let lastTop = el.scrollTop;
+    let lastRange = el.scrollHeight - el.clientHeight;
+    let correction: number | null = null;
     let movingUp = false;
     const release = () => {
+      if (el.scrollHeight <= el.clientHeight + 1) return;
       movingUp = true;
       lastTop = el.scrollTop;
       stuck.current = false;
     };
+    // Navigation to the first row of a long history can coincide with an
+    // alert resizing the dock. Respect it even before the scroll event.
+    // A short list, by contrast, can clamp to zero while rows are measured.
+    const jumpedToStart = (top: number, range: number) => top <= 0 && lastTop > 1 && range >= el.clientHeight;
     // A late bottom notification during an upward gesture must not reattach
     // the stream. Only movement back down to the end resumes following.
     const onScroll = () => {
       const top = el.scrollTop;
-      const remaining = el.scrollHeight - el.clientHeight - top;
+      const range = el.scrollHeight - el.clientHeight;
+      const remaining = range - top;
       if (!movingUp && top > lastTop && remaining <= 80) stuck.current = true;
-      if (top < lastTop && remaining > 1) stuck.current = false;
+      // Rotation, the dock and the typing indicator can clamp scrollTop, then
+      // grow the list again before the browser dispatches scroll. Explicit
+      // gestures already released the stream, even during a size change.
+      if (jumpedToStart(top, range) || (top < lastTop && range === lastRange && correction === null && remaining > 1)) {
+        stuck.current = false;
+      }
       lastTop = top;
+      lastRange = range;
     };
     const followEnd = () => {
-      if (stuck.current && el.scrollTop + el.clientHeight < el.scrollHeight - 1) {
-        el.scrollTop = el.scrollHeight;
+      if (!stuck.current) return;
+      lastRange = el.scrollHeight - el.clientHeight;
+      if (jumpedToStart(el.scrollTop, lastRange)) {
+        stuck.current = false;
+        return;
       }
+      if (el.scrollTop < lastRange - 1) el.scrollTop = el.scrollHeight;
+      lastTop = el.scrollTop;
     };
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey) return;
@@ -152,8 +186,21 @@ export function Transcript({ id, cwd }: { id: string; cwd: string | null }) {
         movingUp = false;
       }
     };
-    // Whenever the content grows (a streamed answer, a new tool call), keep the end in view.
-    const grow = new ResizeObserver(followEnd);
+    // Virtuoso measures rows on the next frame. Its resulting scrollBy can
+    // arrive *after* we've pinned a streamed reply, without another resize.
+    // Recheck just after its measurement, still honoring any intervening
+    // wheel, touch, keyboard or scrollbar gesture through stuck.current.
+    const grow = new ResizeObserver(() => {
+      if (!stuck.current) return;
+      followEnd();
+      if (correction !== null) cancelAnimationFrame(correction);
+      correction = requestAnimationFrame(() => {
+        correction = requestAnimationFrame(() => {
+          correction = null;
+          followEnd();
+        });
+      });
+    });
     // Momentum can finish at an older bottom after another chunk arrives.
     el.addEventListener("scroll", onScroll, { passive: true });
     el.addEventListener("scrollend", followEnd);
@@ -162,7 +209,8 @@ export function Transcript({ id, cwd }: { id: string; cwd: string | null }) {
     grow.observe(el);
     const viewport = el.querySelector('[data-viewport-type="element"]');
     if (viewport) {
-      for (const child of viewport.children) grow.observe(child);
+      // Include the list's virtual padding as rows enter or leave the window.
+      for (const child of viewport.children) grow.observe(child, { box: "border-box" });
     }
     // Process direction before the browser scrolls. Otherwise a concurrent
     // resize can pin the viewport again before the wheel event arrives.
@@ -172,6 +220,7 @@ export function Transcript({ id, cwd }: { id: string; cwd: string | null }) {
     el.addEventListener("keydown", onKey);
     el.addEventListener("pointerdown", onPointer);
     detach.current = () => {
+      if (correction !== null) cancelAnimationFrame(correction);
       grow.disconnect();
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener("scrollend", followEnd);
@@ -273,7 +322,30 @@ export function Transcript({ id, cwd }: { id: string; cwd: string | null }) {
   };
 
   return (
-    <section ref={section} aria-label="Conversation" className="relative min-h-0 flex-1">
+    <section ref={section} aria-label="Conversation" className="transcript relative flex min-h-0 flex-1 flex-col">
+      {s.historyWarning && (
+        <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-edge px-3 py-2 text-[13px]">
+          <AlertTriangle className="size-4 shrink-0 text-warn" aria-hidden />
+          <span className="min-w-0 break-words">{s.historyWarning}</span>
+        </div>
+      )}
+      {olderError && s.hasMore && (
+        <div role="alert" className="flex shrink-0 items-center justify-center gap-2 border-b border-edge px-3 py-2 text-[13px]">
+          <span className="min-w-0 break-words">Earlier messages couldn’t load. {olderError}</span>
+          <button type="button" className="shrink-0 rounded-control px-2 py-1 font-medium text-accent hover:bg-hover" onClick={() => void earlier()}>
+            Retry earlier messages
+          </button>
+        </div>
+      )}
+      {(items.length > 0 || running) && s.error && (
+        <div role="alert" className="flex shrink-0 items-center justify-center gap-2 border-b border-edge px-3 py-2 text-[13px]">
+          <AlertTriangle className="size-4 shrink-0 text-warn" aria-hidden />
+          <span className="min-w-0 break-words">History may be out of date. {s.error}</span>
+          <button type="button" className="shrink-0 rounded-control px-2 py-1 font-medium text-accent hover:bg-hover" onClick={() => void retryLoad(s.id)}>
+            Try again
+          </button>
+        </div>
+      )}
       {items.length === 0 && !running && s.error ? (
         <div role="alert" className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-[13px]">
           <AlertTriangle className="size-5 text-warn" aria-hidden />
@@ -289,25 +361,16 @@ export function Transcript({ id, cwd }: { id: string; cwd: string | null }) {
         <Virtuoso<Item, ListContext>
           ref={ref}
           scrollerRef={attachScroller}
-          className="h-full"
+          className="transcript-flow min-h-0 flex-1"
           data={items}
           context={context}
           firstItemIndex={firstIndex}
           initialTopMostItemIndex={{ index: "LAST", align: "end" }}
           computeItemKey={(_, item: Item) => item.key}
-          followOutput={() => (stuck.current ? "auto" : false)}
           atBottomStateChange={setAtBottom}
           atBottomThreshold={80}
           increaseViewportBy={{ top: 600, bottom: 400 }}
-          startReached={async () => {
-            if (!s.hasMore || loadingOlder) return;
-            setLoadingOlder(true);
-            try {
-              await loadOlder(s.id);
-            } finally {
-              setLoadingOlder(false);
-            }
-          }}
+          startReached={() => { if (!olderError) void earlier(); }}
           components={LIST_COMPONENTS}
           itemContent={(_, item: Item) => (
             // Each row is as wide as the code column and an inline-size container (code breaks
@@ -334,7 +397,8 @@ export function Transcript({ id, cwd }: { id: string; cwd: string | null }) {
           type="button"
           onClick={() => {
             stuck.current = true;
-            ref.current?.scrollToIndex({ index: "LAST", align: "end", behavior: "smooth" });
+            const instant = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            ref.current?.scrollToIndex({ index: "LAST", align: "end", behavior: instant ? "auto" : "smooth" });
           }}
           className="glass-float absolute bottom-3 left-1/2 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border border-edge text-fg-muted hover:text-fg pointer-coarse:size-10"
           aria-label="Scroll to latest"

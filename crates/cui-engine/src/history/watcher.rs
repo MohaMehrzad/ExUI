@@ -54,8 +54,6 @@ pub fn spawn(
         let mut pending: HashSet<PathBuf> = HashSet::new();
         let mut first_at = tokio::time::Instant::now();
         let mut last_at = first_at;
-        let mut reconcile = tokio::time::interval(RECONCILE_EVERY);
-        reconcile.tick().await;
         loop {
             // Flush after DEBOUNCE of quiet, but never later than MAX_WAIT after the first change.
             let flush_at = (last_at + DEBOUNCE).min(first_at + MAX_WAIT);
@@ -72,15 +70,7 @@ pub fn spawn(
                 _ = tokio::time::sleep_until(flush_at), if !pending.is_empty() => {
                     flush(&indexer, &mut pending, &changes).await;
                 }
-                _ = reconcile.tick() => {
-                    match indexer.scan().await {
-                        Ok(stats) if stats.parsed > 0 || stats.removed > 0 => {
-                            let _ = changes.send(Vec::new());
-                        }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!(error = %e, "index reconcile failed"),
-                    }
-                }
+
             }
         }
     });

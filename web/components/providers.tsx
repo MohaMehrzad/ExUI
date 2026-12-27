@@ -4,13 +4,17 @@ import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/reac
 import { Tooltip } from "radix-ui";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
+import { GlassProvider } from "@/components/glass";
+import { trackDialogOpeners } from "@/lib/dialog-focus";
+import { followVisualViewport } from "@/lib/visual-viewport";
 import { followDisplayPrefsFromOtherTabs } from "@/lib/display-prefs";
-import { PUSH_KEY } from "@/lib/push";
+import { PUSH_KEY, pushState, pushSupport } from "@/lib/push";
 import { useApp } from "@/lib/store";
-import type { LiveStatus } from "@/lib/types";
+import { refreshHealth } from "@/lib/queries";
+import type { JobInfo, LiveStatus } from "@/lib/types";
 import type { UsageReply } from "@/lib/control/queries";
 import { latestUsage, usageKey } from "@/lib/usage";
-import { socket } from "@/lib/ws";
+import { socket, type Hello } from "@/lib/ws";
 
 export const NOTIFY_KEY = "exui-notify";
 
@@ -38,9 +42,21 @@ function Wiring() {
   useEffect(() => {
     const app = useApp.getState();
     let invalidate: ReturnType<typeof setTimeout> | null = null;
-    const onStatus = (s: typeof socket.status) => app.setConnection(s);
-    const onHello = (h: { buildId: string }) => {
+    const onStatus = (status: typeof socket.status) => {
+      app.setConnection(status);
+      if (status === "closed") void qc.invalidateQueries({ queryKey: ["me"] });
+    };
+    let connected = false;
+    const onHello = (h: Hello) => {
+      if (connected) void refreshHealth(qc);
+      connected = true;
+      app.replaceLive(h.live);
+      prev.current = Object.fromEntries(h.live.map((s) => [s.sessionId, s.state]));
+      onChanged();
       app.setServerBuild(h.buildId);
+      if (pushSupport() === "ok") {
+        void qc.fetchQuery({ queryKey: ["push"], queryFn: pushState, staleTime: 0 }).catch(() => {});
+      }
       if (qc.getQueryData(usageKey)) void qc.invalidateQueries({ queryKey: usageKey }, { cancelRefetch: false });
     };
     const onUsage = (usage: UsageReply) => {
@@ -76,8 +92,16 @@ function Wiring() {
     // The Mac changed the remote policy: refresh what this device may do.
     const onConfig = (topic: string) => {
       if (topic === "policy" || topic === "all") void qc.invalidateQueries({ queryKey: ["me"] });
-      if (topic === "account") void qc.resetQueries({ queryKey: usageKey });
+      if (topic === "account" || topic === "environment" || topic === "all") void refreshHealth(qc);
+      if (topic === "account") {
+        void qc.resetQueries({ queryKey: usageKey });
+        void qc.resetQueries({ queryKey: ["control", "account"] });
+      }
     };
+    const onJob = (job: JobInfo) => {
+      if (job.kind === "cli-update" && job.status !== "running") void refreshHealth(qc);
+    };
+    socket.jobListeners.add(onJob);
     socket.statusListeners.add(onStatus);
     socket.helloListeners.add(onHello);
     socket.liveListeners.add(onLive);
@@ -86,6 +110,7 @@ function Wiring() {
     socket.usageListeners.add(onUsage);
     onStatus(socket.status);
     return () => {
+      socket.jobListeners.delete(onJob);
       socket.statusListeners.delete(onStatus);
       socket.helloListeners.delete(onHello);
       socket.liveListeners.delete(onLive);
@@ -111,11 +136,17 @@ function Wiring() {
     return () => observer.disconnect();
   }, [waiting]);
 
-  // The service worker: an offline shell for the installed app, and push notifications. Only in
-  // secure contexts (localhost and HTTPS through Tailscale), where browsers allow one.
+  // The one-time link replaces the entire login document. Starting an
+  // install on that page can leave WebKit stuck in "installing" after the
+  // redirect. Register once the signed-in workspace has loaded instead.
+  const signedIn = useApp((s) => s.me !== null);
+  useEffect(() => {
+    if (!signedIn || !window.isSecureContext || !("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((e) => console.warn("[ExUI] service worker", e));
+  }, [signedIn]);
+
   useEffect(() => {
     if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
-    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((e) => console.warn("[ExUI] service worker", e));
     // A notification was clicked while this window was open: go to its session here.
     const onMessage = (e: MessageEvent) => {
       const msg = e.data as { type?: string; url?: string } | null;
@@ -128,7 +159,9 @@ function Wiring() {
   }, [router]);
 
   // Glass, density and code size changed in another tab apply here too.
-  useEffect(() => followDisplayPrefsFromOtherTabs(), []);
+  useEffect(followDisplayPrefsFromOtherTabs, []);
+  useEffect(followVisualViewport, []);
+  useEffect(trackDialogOpeners, []);
   return null;
 }
 
@@ -153,7 +186,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
     <QueryClientProvider client={qc}>
       <Tooltip.Provider delayDuration={350}>
         <Wiring />
-        {children}
+        <GlassProvider>{children}</GlassProvider>
       </Tooltip.Provider>
     </QueryClientProvider>
   );

@@ -119,14 +119,19 @@ pub struct State {
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
-    pub tokens: i64,
+    pub tokens: Option<i64>,
     pub seen_user: bool,
+    #[serde(default)]
+    pub native_open: bool,
+    /// One boundary signal for both the search index and the page scanner.
+    #[serde(skip)]
+    pub began_turn: bool,
     legacy_last: Option<(bool, bool, u64)>,
 }
 
 pub enum Event {
     Meta(Value),
-    Start,
+    Usage { total: i64, model: Option<String> },
     Context(Value),
     Rollback(usize),
     Entry(Entry),
@@ -139,11 +144,46 @@ pub struct Entry {
     pub text: Option<(&'static str, String)>,
 }
 
+fn usage(payload: &Value, path: &str) -> Event {
+    let Some(total) = payload
+        .pointer(path)
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+    else {
+        return Event::Ignore;
+    };
+    let model = payload["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Event::Usage { total, model }
+}
+
 impl State {
     fn start(&mut self, turn: Option<&str>) {
-        self.turn = turn.map(str::to_owned);
+        self.turn = turn.filter(|id| !id.trim().is_empty()).map(str::to_owned);
         self.seen_user = false;
         self.legacy_last = None;
+    }
+
+    fn native_start(&mut self, id: Option<&str>, explicit: bool) {
+        let id = id.filter(|id| !id.trim().is_empty());
+        if !explicit && self.native_open {
+            if id.is_none() || self.turn.as_deref() == id {
+                return;
+            }
+            // The start event can lack the ID supplied by its first context.
+            if self.turn.is_none() && !self.seen_user {
+                self.turn = id.map(str::to_owned);
+                return;
+            }
+        }
+        if explicit && id.is_some() && self.turn.as_deref() == id && self.native_open {
+            return;
+        }
+        self.start(id);
+        self.native_open = true;
+        self.began_turn = true;
     }
 
     pub fn parse(
@@ -152,6 +192,7 @@ impl State {
         offset: u64,
         for_index: bool,
     ) -> Option<(Option<String>, Event)> {
+        self.began_turn = false;
         let rec: Line = serde_json::from_str(line).ok()?;
         let raw = rec.payload.get();
         let event = match rec.kind {
@@ -164,11 +205,7 @@ impl State {
             }
             "turn_context" => {
                 let p: Value = serde_json::from_str(raw).ok()?;
-                if let Some(id) = p["turn_id"].as_str()
-                    && self.turn.as_deref() != Some(id)
-                {
-                    self.start(Some(id));
-                }
+                self.native_start(p["turn_id"].as_str(), false);
                 self.model = p["model"].as_str().map(str::to_owned);
                 self.effort = p["effort"]
                     .as_str()
@@ -182,43 +219,30 @@ impl State {
             }
             "token_usage_record" if for_index => {
                 let p: Value = serde_json::from_str(raw).ok()?;
-                if let Some(n) = p
-                    .pointer("/thread_token_usage/total_tokens")
-                    .and_then(Value::as_i64)
-                {
-                    self.tokens = n.max(0);
-                }
-                Event::Ignore
+                usage(&p, "/thread_token_usage/total_tokens")
             }
             "event_msg" => {
                 let payload: Payload = serde_json::from_str(raw).ok()?;
                 match payload.kind {
                     "task_started" | "turn_started" => {
-                        self.start(payload.turn_id);
-                        Event::Start
+                        self.native_start(payload.turn_id, true);
+                        Event::Ignore
                     }
                     "token_count" if for_index => {
                         let p: Value = serde_json::from_str(raw).ok()?;
-                        if let Some(n) = p
-                            .pointer("/info/total_token_usage/total_tokens")
-                            .and_then(Value::as_i64)
-                        {
-                            self.tokens = n.max(0);
-                        }
-                        Event::Ignore
+                        usage(&p, "/info/total_token_usage/total_tokens")
                     }
                     "thread_rolled_back" => {
                         let p: Value = serde_json::from_str(raw).ok()?;
                         self.start(None);
+                        self.native_open = false;
                         Event::Rollback(p["num_turns"].as_u64()?.try_into().ok()?)
                     }
                     "item_completed" => {
-                        if let Some(turn) = payload.turn_id
-                            && self.turn.as_deref() != Some(turn)
-                        {
-                            self.start(Some(turn));
-                        }
                         let item = payload.item?.get();
+                        if payload.turn_id.is_some_and(|id| !id.trim().is_empty()) {
+                            self.native_start(payload.turn_id, false);
+                        }
                         if for_index
                             && !matches!(
                                 serde_json::from_str::<Payload>(item).ok()?.kind,
@@ -252,6 +276,7 @@ impl State {
                     && v["role"] == "user"
                 {
                     self.start(Some(turn));
+                    self.native_open = false;
                     // Keep the native model and effort for solo resume. The
                     // team report carries the actual workspace model.
                 } else if self.paginated
@@ -297,6 +322,11 @@ impl State {
                 if user {
                     if v["type"] == "message" && injected(&plain) {
                         return None;
+                    }
+                    if self.turn.is_none() && (!self.native_open || self.seen_user) {
+                        // Legacy rollouts can have neither start events nor turn IDs.
+                        self.began_turn = true;
+                        self.native_open = true;
                     }
                     if !self.seen_user
                         && let Some(turn) = &self.turn
@@ -496,7 +526,7 @@ fn changes(v: &Value) -> Vec<(String, Value)> {
                 } else {
                     diff_parts(f["unified_diff"].as_str().unwrap_or(content))
                 };
-                ("Edit".into(),json!({"file_path":path, "old_string":old, "new_string":new, "move_path":f["move_path"]}))
+                ("Edit".into(),json!({"file_path":path, "old_string":old, "new_string":new, "move_path":f["move_path"],"changeKind":kind}))
             }
         }
     }).collect()
@@ -580,19 +610,38 @@ fn tools(kind: &str, v: &Value) -> Vec<(String, Value)> {
     vec![pair]
 }
 
+pub(crate) fn command_ran(status: &Value, exit: Option<i64>) -> bool {
+    match status.as_str() {
+        Some("completed") => true,
+        Some("declined" | "denied" | "inProgress" | "cancelled" | "canceled") => false,
+        _ => exit.is_some(),
+    }
+}
+
+pub(crate) fn command_exit(item: &Value) -> Option<i64> {
+    item["exitCode"]
+        .as_i64()
+        .or_else(|| item["exit_code"].as_i64())
+}
+
+pub(crate) fn applied_change(item: &Value) -> bool {
+    item["status"] == "completed" && item["success"] != false && item["result"]["isError"] != true
+}
+
 fn tool_blocks(kind: &str, v: &Value, id: &str, result: bool) -> Value {
     let mut entries = tools(kind, v);
     if entries.is_empty() {
         entries.push(("FileChange".into(), json!({})));
     }
-    let failed = matches!(
-        v["status"].as_str(),
-        Some("failed" | "declined" | "denied" | "cancelled" | "canceled")
-    ) || v
-        .get("exitCode")
-        .unwrap_or(&v["exit_code"])
-        .as_i64()
-        .is_some_and(|c| c != 0)
+    let failed = (kind == "file" && !applied_change(v))
+        || matches!(
+            v["status"].as_str(),
+            Some("failed" | "declined" | "denied" | "cancelled" | "canceled")
+        )
+        || v.get("exitCode")
+            .unwrap_or(&v["exit_code"])
+            .as_i64()
+            .is_some_and(|c| c != 0)
         || v["success"] == false
         || v["result"]["isError"] == true;
     let text = if result && kind == "generate" {
@@ -628,7 +677,12 @@ fn tool_blocks(kind: &str, v: &Value, id: &str, result: bool) -> Value {
     let blocks:Vec<_> = entries.into_iter().enumerate().map(|(i,(name,input))| {
         let call_id = if i == 0 {id.to_owned()} else {format!("{id}-{i}")};
         if result {
-            json!({"type":"tool_result","tool_use_id":call_id,"content":if i==0 {&text} else {""}, "is_error":failed})
+            let mut block=json!({"type":"tool_result","tool_use_id":call_id,"content":if i==0 {&text} else {""}, "is_error":failed});
+            if kind=="command" {
+                block["status"]=v["status"].clone();
+                block["exitCode"]=json!(command_exit(v));
+            }
+            block
         } else {
             json!({"type":"tool_use","name":name,"id":call_id,"input":input})
         }
@@ -654,6 +708,15 @@ pub fn render(
     } else {
         kind(v)?
     };
+    // Injected workspace turns carry their actual provider on the user
+    // message. Do not change the native settings used for a GPT resume.
+    let model = v["id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("msg_exui_u_"))
+        .and_then(|suffix| suffix.split_once('_'))
+        .filter(|(t, _)| Some(*t) == turn && kind == "user")
+        .map(|(_, provider)| provider)
+        .or(model);
     let (role, content) = match kind {
         "user" => ("user", user_content(v)),
         "assistant" => ("assistant", json!([{"type":"text","text":message_text(v)}])),
@@ -691,6 +754,6 @@ pub fn render(
     };
     Some(
         json!({"type":role,"uuid":id,"turnId":turn,"timestamp":line["timestamp"],
-        "message":{"role":role,"content":content,"id":id,"model":model},"clientUuid":v.get("clientId").unwrap_or(&v["client_id"])}),
+        "message":{"role":role,"content":content,"id":id,"model":model,"phase":v["phase"]},"clientUuid":v.get("clientId").unwrap_or(&v["client_id"])}),
     )
 }

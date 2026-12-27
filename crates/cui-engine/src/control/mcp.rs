@@ -2,7 +2,7 @@
 
 use super::CliValidator;
 use super::probe::array;
-use super::settings::{PatchOp, Scope, SettingsFile, SettingsStore};
+use super::settings::{PatchOp, Scope, SettingsError, SettingsFile, SettingsStore, hash_content};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use ts_rs::TS;
 
 use super::cli::CliRunner;
-use super::probe::ProbeManager;
-use crate::claude::{RunState, SessionManager};
+use super::probe::{LoginAccess, ProbeManager};
+use crate::claude::{LiveSession, SessionManager};
 
 pub const MASK: &str = "••••••";
 #[derive(Debug, Clone, Serialize, TS)]
@@ -45,6 +45,8 @@ pub struct McpServer {
     pub tool_count: usize,
     /// Only explicit user and project registrations can be edited.
     pub editable: bool,
+    /// Binds an edit to the original registration, scope and file revision.
+    pub revision: Option<String>,
 }
 
 #[derive(Clone)]
@@ -109,6 +111,7 @@ fn parse_server(v: &Value) -> Option<McpServer> {
         name: s("name")?,
         status: s("status").unwrap_or_else(|| "pending".into()),
         error: s("error"),
+        revision: None,
         editable: matches!(scope.as_deref(), Some("user" | "project")),
         scope,
         source: s("source"),
@@ -121,6 +124,21 @@ fn parse_server(v: &Value) -> Option<McpServer> {
             .unwrap_or(tools.len()),
         tools,
     })
+}
+
+fn revision(file: &SettingsFile, name: &str) -> String {
+    hash_content(
+        json!([file.scope, file.path, name, file.hash])
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+enum RegistrationChange<'a> {
+    Add(&'a Value),
+    Replace(&'a Value),
+    Toggle(bool),
+    Remove,
 }
 
 fn scope_for(scope: &str) -> Result<Scope> {
@@ -219,6 +237,35 @@ fn registration(name: &str, scope: &str, cfg: Option<&Value>, status: Option<&Va
         "transport":config.as_ref().map(|v|v["type"].clone()),"tools":tools,"config":config})
 }
 
+#[derive(Debug, Serialize)]
+pub struct ReloadReport {
+    pub reloaded: usize,
+    pub failed: Vec<String>,
+}
+
+pub(crate) async fn reload_idle(
+    sessions: Vec<LiveSession>,
+    project: Option<&Path>,
+) -> ReloadReport {
+    let tasks = sessions
+        .into_iter()
+        .filter(|live| {
+            !live.standalone_agy()
+                && live.idle_check(None).is_some()
+                && project.is_none_or(|cwd| Path::new(&live.snapshot().cwd) == cwd)
+        })
+        .map(|live| async move {
+            let result = live.request("mcp_reconnect", json!({})).await;
+            result.map(|_| ()).map_err(|_| live.id.clone())
+        });
+    let results = futures_util::future::join_all(tasks).await;
+    let reloaded = results.iter().filter(|result| result.is_ok()).count();
+    ReloadReport {
+        reloaded,
+        failed: results.into_iter().filter_map(Result::err).collect(),
+    }
+}
+
 impl McpService {
     pub fn new(
         probes: ProbeManager,
@@ -239,20 +286,23 @@ impl McpService {
         }
         Ok(self.settings.read(scope, Some(cwd))?)
     }
-    fn lookup(&self, cwd: &Path, name: &str) -> Result<Option<(Scope, Value)>> {
-        for scope in [Scope::Project, Scope::User] {
-            if scope == Scope::Project && cwd == self.probes.neutral_cwd() {
-                continue;
-            }
-            if let Some(cfg) = self
-                .file(cwd, scope)?
+    fn checked_file(
+        &self,
+        cwd: &Path,
+        scope: Scope,
+        name: &str,
+        version: &str,
+    ) -> Result<SettingsFile> {
+        let file = self.file(cwd, scope)?;
+        if revision(&file, name) != version
+            || file
                 .value
-                .and_then(|v| v["mcp_servers"].get(name).cloned())
-            {
-                return Ok(Some((scope, cfg)));
-            }
+                .as_ref()
+                .is_none_or(|v| v["mcp_servers"].get(name).is_none())
+        {
+            return Err(SettingsError::Conflict(Box::new(file)).into());
         }
-        Ok(None)
+        Ok(file)
     }
     async fn discover(&self, cwd: &Path, home: Option<&Path>) -> Result<Vec<Value>> {
         let raw = self
@@ -267,11 +317,12 @@ impl McpService {
             if scope == Scope::Project && cwd == self.probes.neutral_cwd() {
                 continue;
             }
-            if let Some(v) = self.file(cwd, scope)?.value
+            let file = self.file(cwd, scope)?;
+            if let Some(v) = &file.value
                 && let Some(map) = v["mcp_servers"].as_object()
             {
                 for (name, config) in map {
-                    configs.insert(name.clone(), (label, config.clone()));
+                    configs.insert(name.clone(), (label, config.clone(), revision(&file, name)));
                 }
             }
         }
@@ -289,27 +340,31 @@ impl McpService {
                     "managed"
                 }
             });
-            if let Some(server) = parse_server(&registration(
+            if let Some(mut server) = parse_server(&registration(
                 name,
                 scope,
                 existing.as_ref().map(|v| &v.1),
                 Some(&entry),
             )) {
+                server.revision = existing.map(|tuple| tuple.2);
                 servers.push(server);
             }
         }
-        for (name, (scope, cfg)) in configs {
-            if let Some(server) = parse_server(&registration(&name, scope, Some(&cfg), None)) {
+        for (name, (scope, cfg, version)) in configs {
+            if let Some(mut server) = parse_server(&registration(&name, scope, Some(&cfg), None)) {
+                server.revision = Some(version);
                 servers.push(server);
             }
         }
         servers.sort_by_key(|s| s.name.to_lowercase());
         Ok(servers)
     }
-    pub async fn secret(
+    pub fn secret(
         &self,
         cwd: &Path,
         name: &str,
+        scope: &str,
+        version: &str,
         field: &str,
         key: &str,
     ) -> Result<Option<String>> {
@@ -318,9 +373,13 @@ impl McpService {
             "headers" => "http_headers",
             _ => bail!("Unknown secret field."),
         };
-        Ok(self
-            .lookup(cwd, name)?
-            .and_then(|(_, v)| v[native].get(key)?.as_str().map(str::to_owned)))
+        let file = self.checked_file(cwd, scope_for(scope)?, name, version)?;
+        Ok(file.value.and_then(|v| {
+            v["mcp_servers"][name][native]
+                .get(key)?
+                .as_str()
+                .map(str::to_owned)
+        }))
     }
     fn check_config(config: &Value) -> Result<()> {
         let obj = config
@@ -369,34 +428,32 @@ impl McpService {
         cwd: &Path,
         name: &str,
         scope: Scope,
-        config: Option<&Value>,
-        create: bool,
-        toggle: Option<bool>,
+        version: Option<&str>,
+        change: RegistrationChange<'_>,
     ) -> Result<()> {
         if !valid_name(name) {
             bail!("Use letters, numbers, dots, underscores or dashes in the server name.")
         }
-        let file = self.file(cwd, scope)?;
+        let file = if matches!(change, RegistrationChange::Add(_)) {
+            self.file(cwd, scope)?
+        } else {
+            self.checked_file(cwd, scope, name, version.unwrap_or_default())?
+        };
         let old = file.value.as_ref().and_then(|v| v["mcp_servers"].get(name));
-        if create && old.is_some() {
-            bail!("A server with this name already exists.")
-        }
-        if !create && old.is_none() {
-            bail!("The server no longer exists.")
-        }
         let path = format!("/mcp_servers/{name}");
-        let op = if let Some(enabled) = toggle {
-            PatchOp::Set {
-                path: format!("{path}/enabled"),
-                value: json!(enabled),
+        let op = match change {
+            RegistrationChange::Add(_) if old.is_some() => {
+                bail!("A server with this name already exists.")
             }
-        } else if let Some(config) = config {
-            PatchOp::Set {
+            RegistrationChange::Add(config) | RegistrationChange::Replace(config) => PatchOp::Set {
                 path,
                 value: native_config(config, old)?,
-            }
-        } else {
-            PatchOp::Remove { path }
+            },
+            RegistrationChange::Toggle(enabled) => PatchOp::Set {
+                path: format!("{path}/enabled"),
+                value: json!(enabled),
+            },
+            RegistrationChange::Remove => PatchOp::Remove { path },
         };
         let validator = CliValidator {
             probes: self.probes.clone(),
@@ -404,28 +461,64 @@ impl McpService {
         self.settings
             .patch(scope, Some(cwd), Some(&file.hash), &[op], &validator)
             .await?;
+        self.recheck_logins();
         Ok(())
     }
     pub async fn add(&self, cwd: &Path, name: &str, scope: &str, config: &Value) -> Result<()> {
-        self.save(cwd, name, scope_for(scope)?, Some(config), true, None)
-            .await
+        self.save(
+            cwd,
+            name,
+            scope_for(scope)?,
+            None,
+            RegistrationChange::Add(config),
+        )
+        .await
     }
-    pub async fn update(&self, cwd: &Path, name: &str, scope: &str, config: &Value) -> Result<()> {
-        self.save(cwd, name, scope_for(scope)?, Some(config), false, None)
-            .await
+    pub async fn update(
+        &self,
+        cwd: &Path,
+        name: &str,
+        scope: &str,
+        version: &str,
+        config: &Value,
+    ) -> Result<()> {
+        self.save(
+            cwd,
+            name,
+            scope_for(scope)?,
+            Some(version),
+            RegistrationChange::Replace(config),
+        )
+        .await
     }
-    pub async fn remove(&self, cwd: &Path, name: &str, scope: &str) -> Result<()> {
-        self.save(cwd, name, scope_for(scope)?, None, false, None)
-            .await
+    pub async fn remove(&self, cwd: &Path, name: &str, scope: &str, version: &str) -> Result<()> {
+        self.save(
+            cwd,
+            name,
+            scope_for(scope)?,
+            Some(version),
+            RegistrationChange::Remove,
+        )
+        .await
     }
-    pub async fn toggle(&self, cwd: &Path, name: &str, enabled: bool) -> Result<()> {
-        let (scope, _) = self
-            .lookup(cwd, name)?
-            .ok_or_else(|| anyhow!("Only explicitly configured servers can be changed."))?;
-        self.save(cwd, name, scope, None, false, Some(enabled))
-            .await
+    pub async fn toggle(
+        &self,
+        cwd: &Path,
+        name: &str,
+        scope: &str,
+        version: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        self.save(
+            cwd,
+            name,
+            scope_for(scope)?,
+            Some(version),
+            RegistrationChange::Toggle(enabled),
+        )
+        .await
     }
-    pub async fn reconnect(&self, cwd: &Path, name: &str) -> Result<usize> {
+    pub async fn reconnect(&self, cwd: &Path, name: &str) -> Result<ReloadReport> {
         let state = self
             .list(cwd)
             .await?
@@ -435,64 +528,127 @@ impl McpService {
         if state.status != "connected" {
             bail!("The server is {}.", state.status);
         }
-        // Each live session owns its own Codex process. Refresh its registrations
-        // only when idle and within the explicitly chosen project scope.
-        let mut reloaded = 0;
-        for status in self.sessions.statuses() {
-            if status.state != RunState::Idle
-                || (cwd != self.probes.neutral_cwd() && Path::new(&status.cwd) != cwd)
-            {
+        // A failed or stalled reload cannot prevent peer sessions from trying.
+        let candidates = self
+            .sessions
+            .statuses()
+            .into_iter()
+            .filter_map(|status| self.sessions.get(&status.session_id))
+            .collect();
+        Ok(reload_idle(
+            candidates,
+            (cwd != self.probes.neutral_cwd()).then_some(cwd),
+        )
+        .await)
+    }
+    fn login_revision(&self, cwd: &Path, name: &str) -> Result<String> {
+        let mut settings = Vec::new();
+        for scope in [Scope::User, Scope::Project] {
+            if scope == Scope::Project && cwd == self.probes.neutral_cwd() {
                 continue;
             }
-            if let Some(live) = self.sessions.get(&status.session_id) {
-                live.request("mcp_reconnect", json!({}))
-                    .await
-                    .map_err(|_| {
-                        anyhow!("Codex could not reload the MCP settings for an open session.")
-                    })?;
-                reloaded += 1;
+            let file = self.file(cwd, scope)?;
+            if file.read_only || file.parse_error.is_some() {
+                bail!("Cannot verify the MCP server in the current settings.");
             }
+            settings.push(file.value.and_then(|v| v["mcp_servers"].get(name).cloned()));
         }
-        Ok(reloaded)
+        Ok(hash_content(&serde_json::to_vec(&settings)?))
     }
-    pub async fn login(&self, cwd: &Path, name: &str) -> Result<Value> {
+
+    pub fn recheck_logins(&self) {
+        self.probes.recheck_logins(|cwd, name, version| {
+            self.login_revision(cwd, name)
+                .is_ok_and(|current| current == version)
+        });
+    }
+
+    pub fn confirm_login(&self, device: &str, name: &str, handle: &str) -> bool {
+        // The raw editor or an external tool can replace the registration
+        // between returning the URL and the browser acknowledging receipt.
+        self.recheck_logins();
+        self.probes.confirm_login(device, name, handle)
+    }
+
+    pub async fn login(&self, cwd: &Path, name: &str, mut access: LoginAccess) -> Result<Value> {
         if !valid_name(name) {
             bail!("Invalid server name.")
         }
+        let version = self.login_revision(cwd, name)?;
+        let (service, path, server, expected) = (
+            self.clone(),
+            cwd.to_owned(),
+            name.to_owned(),
+            version.clone(),
+        );
+        let lost_access = access.closed;
+        access.closed = Box::pin(async move {
+            // External config changes have no in-process notification. Only
+            // check while a provider is waiting for a callback.
+            let changed = async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let (service, path, server) = (service.clone(), path.clone(), server.clone());
+                    let current =
+                        tokio::task::spawn_blocking(move || service.login_revision(&path, &server))
+                            .await;
+                    if !matches!(current, Ok(Ok(version)) if version == expected) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = lost_access => {}
+                _ = changed => {}
+            }
+        });
         let response = self
             .probes
-            .rpc(
+            .start_login(
                 cwd,
-                "mcpServer/oauth/login",
+                access,
+                version.clone(),
                 json!({"name":name,"timeoutSecs":600}),
                 None,
             )
             .await?;
-        let url = response["authorizationUrl"]
-            .as_str()
-            .filter(|u| {
-                u.starts_with("https://")
-                    || u.starts_with("http://localhost:")
-                    || u.starts_with("http://127.0.0.1:")
-            })
-            .ok_or_else(|| anyhow!("Invalid sign-in address."))?;
-        Ok(json!({"authUrl":url}))
+        if self.login_revision(cwd, name).ok().as_ref() != Some(&version) {
+            self.recheck_logins();
+            bail!("The server changed. Start sign-in again.");
+        }
+        Ok(json!({"authUrl":response["authorizationUrl"],"loginHandle": response["loginHandle"]}))
     }
     pub async fn logout(&self, cwd: &Path, name: &str) -> Result<()> {
         if !valid_name(name) {
             bail!("Invalid server name.")
         }
+        self.probes.invalidate_login(None, name);
         self.cli
             .run_ok(&["mcp".into(), "logout".into(), name.into()], cwd, None)
             .await?;
         Ok(())
     }
-    pub async fn test(&self, cwd: &Path, name: &str, config: &Value) -> Result<McpServer> {
+    pub async fn test(
+        &self,
+        cwd: &Path,
+        name: &str,
+        config: &Value,
+        editing: Option<(&str, &str)>,
+    ) -> Result<McpServer> {
         if !valid_name(name) {
             bail!("Invalid server name.")
         }
-        let old = self.lookup(cwd, name)?;
-        let native = native_config(config, old.as_ref().map(|v| &v.1))?;
+        let prior = editing
+            .map(|(scope, version)| self.checked_file(cwd, scope_for(scope)?, name, version))
+            .transpose()?;
+        let old = prior
+            .as_ref()
+            .and_then(|f| f.value.as_ref())
+            .and_then(|v| v["mcp_servers"].get(name));
+        let mut native = native_config(config, old)?;
+        // Test the proposed command even when the saved registration is off.
+        // Only the isolated test home gets the override.
+        native["enabled"] = json!(true);
         let scratch = tempfile::tempdir()?;
         let text = toml_edit::ser::to_string(&json!({"mcp_servers":{(name):native}}))?;
         super::settings::write_atomic(&scratch.path().join("config.toml"), text.as_bytes())?;

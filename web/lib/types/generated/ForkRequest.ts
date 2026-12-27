@@ -4,7 +4,7 @@ import type { TeamOptions } from "./TeamOptions";
 
 export type ForkRequest = { team?: TeamOptions, 
 /**
- * Keep messages up to and including this uuid (omit for the whole conversation).
+ * Fork immediately before this turn. Omit for the whole conversation.
  */
 at: string | null, options: LaunchOptions, 
 /**

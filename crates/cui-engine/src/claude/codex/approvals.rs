@@ -1,5 +1,26 @@
 use super::*;
 impl Bridge {
+    async fn save_plan_outcome(
+        &mut self,
+        request: &str,
+        plan: &Value,
+        outcome: &str,
+        out: &mut Vec<Effect>,
+    ) {
+        if let Some(turn) = request.strip_prefix("plan:")
+            && let Some(tool) = plan["toolId"].as_str()
+            && self
+                .db
+                .kv_set(&format!("plan:decision:{}:{turn}:{tool}", self.id), outcome)
+                .await
+                .is_err()
+        {
+            out.push(Error(
+                "The plan decision was applied but could not be saved to history.".into(),
+            ));
+        }
+    }
+
     pub(super) fn request(&mut self, v: Value) -> Vec<Effect> {
         let method = text(&v["method"]);
         let id = format!("rpc:{}", v["id"]);
@@ -25,22 +46,18 @@ impl Bridge {
             "item/tool/requestUserInput" => {
                 ("AskUserQuestion", json!({"questions":p["questions"]}))
             }
-            "mcpServer/elicitation/request" if p["mode"] == "form" => {
-                let fields = &p["requestedSchema"]["properties"];
-                let mut questions = Vec::new();
-                if let Some(map) = fields.as_object() {
-                    for (key, field) in map {
-                        let options = if field["type"] == "boolean" {
-                            vec![json!({"label":"true"}), json!({"label":"false"})]
-                        } else {
-                            array(&field["enum"])
-                                .iter()
-                                .map(|x| json!({"label":x}))
-                                .collect()
-                        };
-                        questions.push(json!({"question":key,"header":field["title"].as_str().unwrap_or(key),"options":options,"multiSelect":false}));
+            "mcpServer/elicitation/request" if p["mode"] == "form" || p.get("mode").is_none() => {
+                let questions = match forms::questions(&p["requestedSchema"]) {
+                    Ok(fields) => fields,
+                    Err(e) => {
+                        return vec![
+                            Wire(
+                                json!({"id":v["id"],"result":{"action":"decline","content":null,"_meta":null}}),
+                            ),
+                            Error(format!("The MCP form could not be displayed. {e}")),
+                        ];
                     }
-                }
+                };
                 if questions.is_empty() {
                     (
                         "MCP",
@@ -78,31 +95,39 @@ impl Bridge {
         let allow = a["behavior"] == "allow";
         if id.starts_with("agy:") {
             let always = !array(&a["updatedPermissions"]).is_empty();
-            let reason = text(&a["message"]).trim();
+            let note = agy::correction(allow, a["message"].as_str());
+            if note.is_some() && self.queue.len() >= 64 {
+                return vec![Effect::AnswerRejected(
+                    "The queue is full. Remove an item or deny without a correction.".into(),
+                )];
+            }
             if let Some(rt) = &mut self.agy
                 && rt.has_pending_permission(id)
             {
-                let res = rt
-                    .answer_permission(id, allow, always, (!reason.is_empty()).then_some(reason))
-                    .await;
-                if !allow
-                    && !matches!(
-                        reason,
-                        "" | "The user declined this action." | "The user chose not to answer."
-                    )
-                    && let Some(t) = &mut self.team
-                {
-                    t.steered = true;
+                if let Err(e) = rt.answer_permission(id, allow, always, note).await {
+                    return vec![Effect::AnswerRejected(e.to_string())];
                 }
-                return match res {
-                    Ok(()) => vec![],
-                    Err(e) => vec![Error(e.to_string())],
-                };
+                if let Some(reason) = note {
+                    let mut msg =
+                        agy::correction_message(reason, self.team.as_ref().map(|t| &t.run.options));
+                    msg["soloOrigin"] = json!(self.team.as_ref().is_some_and(|t| t.solo));
+                    let effect = Effect::QueuedCorrection {
+                        uuid: text(&msg["uuid"]).into(),
+                        preview: reason.chars().take(200).collect(),
+                    };
+                    self.queue.push_front(msg);
+                    return vec![effect];
+                }
+                return vec![];
             }
-            return vec![Error("This input is no longer pending".into())];
+            return vec![Effect::AnswerRejected(
+                "This input is no longer pending".into(),
+            )];
         }
         let Some(v) = self.pending.remove(id) else {
-            return vec![Error("This input is no longer pending".into())];
+            return vec![Effect::AnswerRejected(
+                "This input is no longer pending".into(),
+            )];
         };
         let p = &v["params"];
         let answers = &a["updatedInput"]["answers"];
@@ -113,6 +138,7 @@ impl Bridge {
                     let mut message = json!({"type":"user","uuid":uuid::Uuid::new_v4().to_string(),"message":{"role":"user","content":content}});
                     if v["followup"].is_object() {
                         message["team"] = v["followup"].clone();
+                        message["soloOrigin"] = v["soloOrigin"].clone();
                         let model = text(&v["followup"]["workspace"]["model"]);
                         if !model.starts_with("gpt-")
                             && let Some(plan) = v["planText"].as_str()
@@ -124,29 +150,43 @@ impl Bridge {
                     message
                 };
                 if allow {
-                    self.settings.mode = if a["approvedMode"] == "acceptEdits" {
+                    let mode = if a["approvedMode"] == "acceptEdits" {
                         "acceptEdits"
                     } else {
                         "default"
+                    };
+                    if let Some(rt) = &mut self.agy
+                        && let Err(e) = rt.set_mode(mode).await
+                    {
+                        self.pending.insert(id.into(), v);
+                        return vec![Effect::AnswerRejected(format!(
+                            "Cannot implement the plan. Antigravity rejected the mode change: {e}"
+                        ))];
                     }
-                    .into();
-                    if let Some(rt) = &mut self.agy {
-                        let _ = rt.set_mode(&self.settings.mode).await;
-                    }
+                    self.settings.mode = mode.into();
                     let mut out = vec![
                         self.init(),
                         Ui(
                             json!({"type":"user","uuid":format!("{}-result",v["toolId"].as_str().unwrap_or(id)),"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":v["toolId"],"content":"Plan approved"}]}}),
                         ),
                     ];
+                    self.save_plan_outcome(id, &v, "approved", &mut out).await;
                     out.extend(self.enqueue(followup("Implement the approved plan.")));
                     return out;
                 }
-                let note = text(&a["message"]);
-                if !note.is_empty() && note != "The user declined this action." {
-                    return self.enqueue(followup(note));
+                let note = text(&a["message"]).trim();
+                let feedback = !note.is_empty() && note != "The user declined this action.";
+                let tool = text(&v["toolId"]);
+                let mut out = vec![Ui(
+                    json!({"type":"user","uuid":format!("{tool}-result"),"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":tool,"is_error":true,"content":if feedback { note } else {""}}]}}),
+                )];
+                self.save_plan_outcome(id, &v, "rejected", &mut out).await;
+                if feedback {
+                    out.extend(self.enqueue(followup(note)));
+                } else {
+                    out.extend(self.cancel_queue());
                 }
-                return self.cancel_queue();
+                return out;
             }
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 // Never take an amendment from the browser. Only the exact server proposal
@@ -188,36 +228,19 @@ impl Bridge {
                 json!({"answers":mapped})
             }
             "mcpServer/elicitation/request" => {
-                let mut content = json!({});
-                let mut valid = allow;
-                if let Some(map) = p["requestedSchema"]["properties"].as_object() {
-                    for (name, spec) in map {
-                        let s = text(&answers[name]);
-                        let val = match text(&spec["type"]) {
-                            "boolean" => s.parse::<bool>().ok().map(Value::from),
-                            "integer" => s.parse::<i64>().ok().map(Value::from),
-                            "number" => s
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|n| n.is_finite())
-                                .map(Value::from),
-                            "string" => Some(json!(s)),
-                            _ => None,
-                        };
-                        if let Some(x) = val {
-                            content[name] = x;
-                        } else {
-                            valid = false;
+                if allow {
+                    match forms::content(&p["requestedSchema"], answers) {
+                        Ok(content) => json!({"action":"accept","content":content,"_meta":null}),
+                        Err(e) => {
+                            self.pending.insert(id.to_owned(), v);
+                            return vec![Effect::AnswerRejected(e.to_string())];
                         }
                     }
-                }
-                if valid {
-                    json!({"action":"accept","content":content,"_meta":null})
                 } else {
                     json!({"action":"decline","content":null,"_meta":null})
                 }
             }
-            _ => return vec![Error("Unsupported request".into())],
+            _ => return vec![Effect::AnswerRejected("Unsupported request".into())],
         };
         let mut out = vec![Wire(json!({"id":v["id"],"result":result}))];
         let reason = text(&a["message"]).trim();

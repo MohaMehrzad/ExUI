@@ -45,3 +45,15 @@ const current = () => shapeFrom((q) => matchMedia(q).matches);
 export function useScreenShape(): ScreenShape {
   return useSyncExternalStore(subscribe, current, () => "wide");
 }
+
+// A 262px sidebar beside the 280px dock would leave less than 420px for the conversation.
+const compactSidebar = "(max-width: 991px) and (orientation: landscape)";
+function subscribeSidebar(onChange: () => void) {
+  const query = matchMedia(compactSidebar);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+export function useCompactSidebar() {
+  return useSyncExternalStore(subscribeSidebar, () => matchMedia(compactSidebar).matches, () => false);
+}

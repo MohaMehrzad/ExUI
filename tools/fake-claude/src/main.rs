@@ -32,6 +32,7 @@ struct Fake {
     session_id: String,
     cwd: String,
     model: String,
+    effort: Option<String>,
     mode: String,
     rx: Receiver<Option<Value>>,
     queue: VecDeque<Value>,
@@ -122,6 +123,14 @@ impl Fake {
         v
     }
 
+    // The Codex adapter publishes the confirmed settings before acknowledging
+    // a successful control. The browser reconciles the running model here.
+    fn emit_init(&self) {
+        emit(&self.base(json!({"type":"system","subtype":"init","cwd":self.cwd,"model":self.model,"effort":self.effort,"permissionMode":self.mode,
+            "tools":["Bash","Edit","Read","Write","AskUserQuestion","ExitPlanMode"],"slash_commands":["compact","cost","context","review"],
+            "claude_code_version":"fake","capabilities":["msg_lifecycle_v1"],"mcp_servers":[]})));
+    }
+
     fn respond(&self, request_id: &str, response: Value) {
         emit(
             &json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":response}}),
@@ -167,7 +176,14 @@ impl Fake {
                 emit(&self.base(json!({"type":"system","subtype":"status","status":null,"permissionMode":self.mode})));
             }
             "set_model" => {
+                self.effort = None;
                 self.model = req["model"].as_str().unwrap_or("fake-model").to_owned();
+                self.emit_init();
+                self.respond(&id, Value::Null);
+            }
+            "set_effort" => {
+                self.effort = req["effort"].as_str().map(str::to_owned);
+                self.emit_init();
                 self.respond(&id, Value::Null);
             }
             "rename_session" => {
@@ -414,14 +430,19 @@ impl Fake {
                 .join(" "),
             _ => String::new(),
         };
+        if text == "simulate refusal before echo" {
+            emit(&self.base(
+                json!({"type":"command_lifecycle","command_uuid":user_uuid,"state":"cancelled"}),
+            ));
+            emit(&self.base(json!({"type":"result","subtype":"error","is_error":true})));
+            return;
+        }
         emit(
             &self.base(
                 json!({"type":"command_lifecycle","command_uuid":user_uuid,"state":"started"}),
             ),
         );
-        emit(&self.base(json!({"type":"system","subtype":"init","cwd":self.cwd,"model":self.model,"permissionMode":self.mode,
-            "tools":["Bash","Edit","Read","Write","AskUserQuestion","ExitPlanMode"],"slash_commands":["compact","cost","context","review"],
-            "claude_code_version":"fake","capabilities":["msg_lifecycle_v1"],"mcp_servers":[]})));
+        self.emit_init();
         emit(&self.base(json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":[user_uuid]})));
         let message = json!({"role":"user","content":content});
         emit(
@@ -686,7 +707,7 @@ fn version() -> String {
 mod mock_control;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if mock_control::run(&args) || args == ["login", "status"] {
+    if mock_control::run(&args) {
         return;
     }
     if args.iter().any(|a| a == "--version" || a == "-v") {
@@ -746,6 +767,7 @@ fn main() {
     let mut fake = Fake {
         session_id,
         cwd,
+        effort: arg_value(&args, "--effort"),
         model: arg_value(&args, "--model").unwrap_or_else(|| "fake-sonnet".into()),
         mode: arg_value(&args, "--permission-mode").unwrap_or_else(|| "default".into()),
         rx,

@@ -37,7 +37,7 @@ pub struct Check {
     pub ok: bool,
     pub title: String,
     pub detail: String,
-    /// What the UI offers to fix it: login | install | privacy | reload-env | tailscale
+    /// What the UI offers to fix it: login | agy-login | install | privacy | reload-env | tailscale
     pub fix: Option<String>,
 }
 
@@ -192,19 +192,12 @@ fn can_read(dir: &Path) -> bool {
     !dir.exists() || std::fs::read_dir(dir).is_ok()
 }
 
-pub async fn agy_status(paths: &Paths, env: &EnvSnapshot) -> CliStatus {
+pub async fn agy_status(_paths: &Paths, env: &EnvSnapshot) -> CliStatus {
     let mut st = CliStatus {
         tested_version: "1.6.4".into(),
         ..Default::default()
     };
-    let bin = std::env::var_os("EXUI_AGY_BIN")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| env.which("agy"))
-        .or_else(|| {
-            let native = paths.home.join(".local/bin/agy");
-            native.is_file().then_some(native)
-        });
+    let bin = crate::env::resolve_agy(env);
     let Some(bin) = bin else {
         st.error = Some("The agy command was not found on your PATH.".into());
         return st;
@@ -294,7 +287,7 @@ pub async fn report(
             ok: false,
             title: "Not signed in to Antigravity".into(),
             detail: "Run `agy login` on your Mac to sign in to Antigravity.".into(),
-            fix: Some("login".into()),
+            fix: Some("agy-login".into()),
         });
     }
     if cli.found {

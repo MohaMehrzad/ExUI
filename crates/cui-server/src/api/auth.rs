@@ -7,7 +7,8 @@ use serde_json::json;
 use ts_rs::TS;
 
 use crate::auth::{
-    AuthedDevice, Device, PendingCodeInfo, clear_cookies, is_remote, session_cookies,
+    AuthedDevice, Device, PendingCodeInfo, SESSION_COOKIE, clear_cookies, cookie_value, is_remote,
+    session_cookies,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::policy::{Caller, Capability};
@@ -73,6 +74,14 @@ pub async fn poll_code(
     match s.auth.poll_code(&id)? {
         None => Ok(Json(json!({"status": "pending"})).into_response()),
         Some(token) => {
+            let token = s
+                .auth
+                .finish_code(
+                    token,
+                    cookie_value(&headers, SESSION_COOKIE),
+                    is_remote(&headers),
+                )
+                .await?;
             let mut resp = Json(json!({"status": "approved"})).into_response();
             for c in session_cookies(&token, secure(&headers)) {
                 resp.headers_mut().append(header::SET_COOKIE, c);
@@ -118,7 +127,13 @@ pub async fn exchange(
     let name = device_name(&req.device_name)?;
     let token = s
         .auth
-        .exchange_login_token(&req.token, &name, user_agent(&headers), is_remote(&headers))
+        .exchange_login_token(
+            &req.token,
+            &name,
+            user_agent(&headers),
+            is_remote(&headers),
+            cookie_value(&headers, SESSION_COOKIE),
+        )
         .await?;
     let mut resp = StatusCode::NO_CONTENT.into_response();
     for c in session_cookies(&token, secure(&headers)) {

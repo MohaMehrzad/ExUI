@@ -20,10 +20,10 @@ pub struct ExternalSession {
 }
 
 #[cfg(target_os = "macos")]
-fn owner(path: &Path) -> Option<i32> {
+fn owner(path: &Path) -> std::io::Result<Option<i32>> {
     use std::os::fd::AsRawFd;
 
-    let file = super::codex::open(path).ok()?;
+    let file = super::codex::open(path)?;
     let mut lock = libc::flock {
         l_start: 0,
         l_len: 0,
@@ -33,16 +33,19 @@ fn owner(path: &Path) -> Option<i32> {
     };
     // SAFETY: the fd stays open and lock is an initialized, writable flock.
     let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
-    if result < 0 || lock.l_type == libc::F_UNLCK {
-        return None;
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if lock.l_type == libc::F_UNLCK {
+        return Ok(None);
     }
     if lock.l_pid > 0 {
-        return Some(lock.l_pid);
+        return Ok(Some(lock.l_pid));
     }
     // macOS reports -1 rather than the owner for flock(2) locks. Resolve open
     // descriptors on that inode, excluding our read-only probe.
     drop(file);
-    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
     let mut owners = [0i32; 16];
     #[link(name = "proc")]
     unsafe extern "C" {
@@ -71,46 +74,77 @@ fn owner(path: &Path) -> Option<i32> {
     };
     let pids = owners.iter().take(bytes.max(0) as usize / size_of::<i32>());
     // Unknown owner (e.g. sandbox restrictions): keep the session read-only.
-    Some(
+    Ok(Some(
         pids.copied()
             .find(|&pid| pid > 0 && pid != std::process::id() as i32)
             .unwrap_or(0),
-    )
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn owner(path: &Path) -> Option<i32> {
-    let file = super::codex::open(path).ok()?;
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)).then_some(0)
+fn owner(path: &Path) -> std::io::Result<Option<i32>> {
+    let file = super::codex::open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(None),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(Some(0)),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 pub fn external_sessions(sessions_dir: &Path, own_pids: &HashSet<i32>) -> Vec<ExternalSession> {
-    let Some(home) = sessions_dir.parent() else {
-        return vec![];
+    scan(sessions_dir, own_pids, false).unwrap_or_default()
+}
+
+/// Destructive operations must distinguish an idle directory from an unreadable one.
+pub(crate) fn checked_writers(sessions_dir: &Path) -> std::io::Result<Vec<ExternalSession>> {
+    scan(sessions_dir, &HashSet::new(), true)
+}
+
+fn scan(
+    sessions_dir: &Path,
+    own_pids: &HashSet<i32>,
+    strict: bool,
+) -> std::io::Result<Vec<ExternalSession>> {
+    let home = sessions_dir
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Missing Codex home"))?;
+    let entries = match std::fs::read_dir(home.join("thread-writer-locks")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
     };
-    let Ok(entries) = std::fs::read_dir(home.join("thread-writer-locks")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let id = path.file_name()?.to_str()?.strip_suffix(".lock")?;
-            uuid::Uuid::parse_str(id).ok()?;
-            let pid = owner(&path)?;
-            if own_pids.contains(&pid) {
-                return None;
-            }
-            Some(ExternalSession {
-                pid,
-                session_id: id.to_owned(),
-                cwd: None,
-                status: Some("running".into()),
-                name: None,
-                kind: Some("codex".into()),
-            })
-        })
-        .collect()
+    let mut writers = Vec::new();
+    for entry in entries {
+        let path = match entry {
+            Ok(e) => e.path(),
+            Err(e) if strict => return Err(e),
+            Err(_) => continue,
+        };
+        let Some(id) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".lock"))
+        else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        let pid = match owner(&path) {
+            Ok(Some(pid)) if !own_pids.contains(&pid) => pid,
+            Err(e) if strict && e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => continue,
+        };
+        writers.push(ExternalSession {
+            pid,
+            session_id: id.to_owned(),
+            cwd: crate::procutil::working_directory(pid),
+            status: Some("running".into()),
+            name: None,
+            kind: Some("codex".into()),
+        });
+    }
+    Ok(writers)
 }
 
 #[cfg(test)]

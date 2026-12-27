@@ -4,4 +4,4 @@ import type { PtyInfo } from "./PtyInfo";
 import type { SessionItem } from "./SessionItem";
 import type { SessionSnapshot } from "./SessionSnapshot";
 
-export type SessionDetail = { sessionId: string, summary: SessionItem | null, snapshot: SessionSnapshot | null, external: ExternalSession | null, terminal: PtyInfo | null, };
+export type SessionDetail = { sessionId: string, summary: SessionItem | null, snapshot: SessionSnapshot | null, external: ExternalSession | null, terminal: PtyInfo | null, terminalUnavailable: string | null, };

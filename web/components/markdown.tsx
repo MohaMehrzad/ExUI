@@ -5,7 +5,7 @@
 // it unless rehype-raw is added — never add it), only http(s)/mailto links, and remote images are
 // blocked until the user clicks them.
 
-import { memo, useState } from "react";
+import { memo } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ImageOff } from "lucide-react";
@@ -33,26 +33,27 @@ export function safeUrl(url: string): string {
 }
 
 function BlockedImage({ src, alt }: { src: string; alt: string }) {
-  const [show, setShow] = useState(false);
   if (!src) return null;
-  if (src.startsWith("data:image/") || show) {
-    // eslint-disable-next-line @next/next/no-img-element
-    return <img src={src} alt={alt} className="max-h-96 max-w-full rounded-lg border border-line" />;
-  }
-  let host = "a website";
+  let url: URL;
   try {
-    host = new URL(src).host;
+    url = new URL(src);
   } catch {
-    /* relative */
+    return null;
   }
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return null;
+  // Never fetch model-supplied URLs in the app. The browser opens the
+  // individual image only after an explicit action, with no referring page.
   return (
-    <button
-      type="button"
-      onClick={() => setShow(true)}
+    <a
+      href={url.href}
+      target="_blank"
+      rel="noopener noreferrer nofollow"
+      referrerPolicy="no-referrer"
+      title={alt || undefined}
       className="inline-flex items-center gap-2 rounded-lg border border-dashed border-line-strong px-3 py-2 text-[13px] text-fg-muted hover:bg-subtle"
     >
-      <ImageOff className="size-4" aria-hidden /> Load image from {host}
-    </button>
+      <ImageOff className="size-4" aria-hidden /> Open image from {url.host} in a new tab
+    </a>
   );
 }
 

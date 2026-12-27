@@ -6,7 +6,9 @@
 import { Minus, SquareTerminal, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { isAppKeyInTerminal } from "@/components/shell/shortcuts";
-import { IconButton } from "@/components/ui";
+import { useQueryClient } from "@tanstack/react-query";
+import { Dialog, IconButton } from "@/components/ui";
+import { refreshHealth } from "@/lib/queries";
 import { api } from "@/lib/api";
 import { errorMessage, toast } from "@/lib/toast";
 
@@ -54,7 +56,7 @@ export function TerminalView({ ptyId, onExit }: { ptyId: string; onExit?(code: n
   useEffect(() => {
     exitRef.current = onExit;
   });
-  const [status, setStatus] = useState<"connecting" | "reconnecting" | "open" | "closed">("connecting");
+  const [status, setStatus] = useState<"connecting" | "reconnecting" | "open" | "closed" | "paused" | "exited">("connecting");
   // Bumped by the Reconnect button after automatic retries gave up.
   const [manualRetry, setManualRetry] = useState(0);
   const reconnect = useRef<() => void>(() => {});
@@ -95,6 +97,7 @@ export function TerminalView({ ptyId, onExit }: { ptyId: string; onExit?(code: n
       let sent = { cols: 0, rows: 0 };
       let settle = 0;
       let exited = false;
+      let paused = false;
       let attempts = 0;
       let retryTimer = 0;
       let wasOpen = false;
@@ -115,14 +118,17 @@ export function TerminalView({ ptyId, onExit }: { ptyId: string; onExit?(code: n
       // The PTY keeps running on the Mac when the connection drops (sleep, Wi-Fi change). Attaching
       // again replays its recent output, so the screen is cleared first and redrawn from that.
       const connect = () => {
-        if (disposed) return;
+        if (disposed || exited) return;
         window.clearTimeout(retryTimer);
+        paused = false;
+        ws?.close();
         setStatus(wasOpen ? "reconnecting" : "connecting");
         const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/terminals/${ptyId}/ws`);
         sock.binaryType = "arraybuffer";
         ws = sock;
         let first = true;
         sock.onopen = () => {
+          if (disposed || ws !== sock) return;
           attempts = 0;
           wasOpen = true;
           setStatus("open");
@@ -130,13 +136,21 @@ export function TerminalView({ ptyId, onExit }: { ptyId: string; onExit?(code: n
           sendResize();
         };
         sock.onmessage = (e) => {
+          if (disposed || ws !== sock) return;
           if (typeof e.data === "string") {
             try {
-              const msg = JSON.parse(e.data) as { type: string; code?: number };
+              const msg = JSON.parse(e.data) as { type: string; code?: number; message?: string };
+              if (msg.type === "input_error") {
+                paused = true;
+                setStatus("paused");
+                toast.error("Terminal input paused", msg.message ?? "Check your last command before reconnecting.");
+              }
               if (msg.type === "exit") {
                 exited = true;
-                term.write(`\r\n\x1b[2m[process exited with code ${msg.code ?? 0}]\x1b[0m\r\n`);
-                exitRef.current?.(msg.code ?? 0);
+                setStatus("exited");
+                term.write(`\r\n\x1b[2m[process exited with code ${msg.code ?? 0}]\x1b[0m\r\n`, () => {
+                  if (!disposed && ws === sock) exitRef.current?.(msg.code ?? 0);
+                });
               }
             } catch {
               /* ignore */
@@ -150,9 +164,9 @@ export function TerminalView({ ptyId, onExit }: { ptyId: string; onExit?(code: n
           term.write(new Uint8Array(e.data as ArrayBuffer));
         };
         sock.onclose = () => {
-          if (ws !== sock || disposed) return;
+          if (ws !== sock || disposed || paused || exited) return;
           setStatus("closed");
-          if (exited || attempts >= RECONNECT_ATTEMPTS) return;
+          if (attempts >= RECONNECT_ATTEMPTS) return;
           const wait = Math.min(RECONNECT_MAX_MS, RECONNECT_FIRST_MS * 2 ** attempts);
           attempts += 1;
           retryTimer = window.setTimeout(connect, wait);
@@ -163,12 +177,12 @@ export function TerminalView({ ptyId, onExit }: { ptyId: string; onExit?(code: n
         connect();
       };
       const onWake = () => {
-        if (document.visibilityState === "visible" && ws?.readyState === WebSocket.CLOSED && !exited) reconnect.current();
+        if (document.visibilityState === "visible" && ws?.readyState === WebSocket.CLOSED && !exited && !paused) reconnect.current();
       };
       document.addEventListener("visibilitychange", onWake);
       window.addEventListener("online", onWake);
       connect();
-      const dataSub = term.onData((d) => ws?.readyState === WebSocket.OPEN && ws.send(encoder.encode(d)));
+      const dataSub = term.onData((d) => !exited && !paused && ws?.readyState === WebSocket.OPEN && ws.send(encoder.encode(d)));
       const ro = new ResizeObserver(refit);
       ro.observe(host.current);
       // Theme and code size can change while the terminal is open.
@@ -203,10 +217,10 @@ export function TerminalView({ ptyId, onExit }: { ptyId: string; onExit?(code: n
   return (
     <div className="well relative h-full min-h-0">
       <div ref={host} className="h-full" aria-label="Terminal" />
-      {(status === "reconnecting" || status === "closed") && (
+      {(status === "reconnecting" || status === "paused" || status === "closed") && (
         <div className="absolute right-3 top-2 flex items-center gap-2 rounded bg-hover px-2 py-0.5 text-[11px] text-fg-muted" role="status">
-          {status === "reconnecting" ? "Reconnecting…" : "Disconnected"}
-          {status === "closed" && (
+          {status === "paused" ? "Input paused. Check your last command." : status === "reconnecting" ? "Reconnecting…" : "Disconnected"}
+          {status !== "reconnecting" && (
             <button type="button" className="font-medium text-accent hover:underline" onClick={() => setManualRetry((n) => n + 1)}>
               Reconnect
             </button>
@@ -214,6 +228,50 @@ export function TerminalView({ ptyId, onExit }: { ptyId: string; onExit?(code: n
         </div>
       )}
     </div>
+  );
+}
+
+function useTerminalClose(ptyId: string, onClose: () => void) {
+  const pending = useRef(false);
+  const [closing, setClosing] = useState(false);
+  const [error, setError] = useState<string>();
+  const close = async () => {
+    if (pending.current) return;
+    pending.current = true;
+    setClosing(true);
+    setError(undefined);
+    try {
+      await api.del(`/api/terminals/${ptyId}`);
+    } catch (err) {
+      pending.current = false;
+      setClosing(false);
+      setError(errorMessage(err));
+      toast.error("Couldn’t close terminal", errorMessage(err));
+      return;
+    }
+    onClose();
+  };
+  return { close, closing, error };
+}
+
+export function TerminalDialog({ ptyId, title, onClose }: { ptyId: string; title: string; onClose(): void }) {
+  const qc = useQueryClient();
+  const refresh = () => {
+    void refreshHealth(qc);
+    void qc.invalidateQueries({ queryKey: ["control"] });
+  };
+  const { close, closing, error } = useTerminalClose(ptyId, () => {
+    onClose();
+    refresh();
+  });
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) void close(); }} title={title} size="fill" className="max-w-4xl">
+      {closing && <p role="status" className="pb-2 text-sm text-fg-muted">Closing terminal…</p>}
+      {error && <p role="alert" className="pb-2 text-sm text-danger">Couldn’t close terminal. {error} Try closing it again.</p>}
+      <div className="min-h-0 flex-1 overflow-hidden rounded-well border border-well-edge">
+        <TerminalView ptyId={ptyId} onExit={refresh} />
+      </div>
+    </Dialog>
   );
 }
 
@@ -236,15 +294,7 @@ export function TerminalPanel({
   onHide?(): void;
   onExit?(code: number): void;
 }) {
-  const close = async () => {
-    try {
-      await api.del(`/api/terminals/${ptyId}`);
-    } catch (error) {
-      toast.error("Couldn’t close terminal", errorMessage(error));
-      return;
-    }
-    onClose();
-  };
+  const { close, closing } = useTerminalClose(ptyId, onClose);
   return (
     <div className="well flex h-full min-h-0 flex-col">
       <div className="flex h-9 shrink-0 items-center gap-2 border-b border-well-edge pl-3 pr-1.5 text-[12px] text-fg-muted">
@@ -257,7 +307,7 @@ export function TerminalPanel({
             <Minus className="size-4" />
           </IconButton>
         )}
-        <IconButton label="Close terminal" size="sm" onClick={close}>
+        <IconButton label="Close terminal" size="sm" disabled={closing} onClick={close}>
           <X className="size-4" />
         </IconButton>
       </div>

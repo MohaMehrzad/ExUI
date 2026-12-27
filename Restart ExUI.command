@@ -15,7 +15,9 @@ if state="$("$app" status)"; then
     echo "For an idle chat, choose Session actions → Stop process. You can resume the chat later."
     exit 1
   fi
-  "$app" stop
+  # The worker makes a final decision under exclusive admission. Older
+  # workers that cannot check installations must fail closed here.
+  "$app" stop --if-idle
   for ((i=0; i<100; i++)); do
     if ! "$app" status >/dev/null; then break; fi
     sleep 0.25

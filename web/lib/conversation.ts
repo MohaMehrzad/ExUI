@@ -1,7 +1,7 @@
 // Turns records + the streaming draft into display items: user prompts, assistant turns (text,
 // thinking and tool calls paired with their results), dividers and notices.
 
-import type { ChatRecord, ContentBlock, ImageBlock, ToolResultBlock, ToolUseBlock } from "@/lib/types";
+import type { ChatRecord, ContentBlock, ImageBlock, PendingInput, ToolResultBlock, ToolUseBlock } from "@/lib/types";
 import type { Draft } from "@/lib/session-reducer";
 
 export type ToolStatus = "running" | "done" | "error" | "stopped";
@@ -46,6 +46,17 @@ function tag(text: string, name: string): string | null {
 
 /** Slash command invocations are stored as `<command-name>/x</command-name><command-args>…`. */
 function parseCommand(text: string): string | null {
+  let rest = text.trim();
+  let named = false;
+  while (rest) {
+    const tag = /^<command-(name|message|args)>/.exec(rest);
+    if (!tag) return null;
+    const end = "</command-" + tag[1] + ">";
+    const offset = rest.indexOf(end);
+    if (offset < 0 || (tag[1] === "name" && named)) return null;
+    if (tag[1] === "name") named = true;
+    rest = rest.slice(offset + end.length).trimStart();
+  }
   const name = tag(text, "command-name");
   if (!name) return null;
   const args = tag(text, "command-args") ?? "";
@@ -67,22 +78,22 @@ export interface BaseItems {
  * streamed token only rebuilds the last item: every other item (and part) keeps its identity, and
  * the memoized rows that show them don't re-render.
  */
-export function buildItems(records: Record<string, ChatRecord>, order: string[], draft: Draft | null, running: boolean): Item[] {
-  return withDraft(buildBaseItems(records, order, running), draft);
+export function buildItems(records: Record<string, ChatRecord>, order: string[], draft: Draft | null, running: boolean, pending?: PendingInput[]): Item[] {
+  return withDraft(buildBaseItems(records, order, running, pending), draft);
 }
 
 // The transcript and the session panel build the same items from the same state: share the result.
-let lastBase: { records: Record<string, ChatRecord>; order: string[]; running: boolean; base: BaseItems } | null = null;
+let lastBase: { records: Record<string, ChatRecord>; order: string[]; running: boolean; pending?: PendingInput[]; base: BaseItems } | null = null;
 
 /** Items from the stored records only (no draft). Pure; cached for the most recent input. */
-export function buildBaseItems(records: Record<string, ChatRecord>, order: string[], running: boolean): BaseItems {
-  if (lastBase && lastBase.records === records && lastBase.order === order && lastBase.running === running) return lastBase.base;
-  const base = computeBaseItems(records, order, running);
-  lastBase = { records, order, running, base };
+export function buildBaseItems(records: Record<string, ChatRecord>, order: string[], running: boolean, pending?: PendingInput[]): BaseItems {
+  if (lastBase && lastBase.records === records && lastBase.order === order && lastBase.running === running && lastBase.pending === pending) return lastBase.base;
+  const base = computeBaseItems(records, order, running, pending);
+  lastBase = { records, order, running, pending, base };
   return base;
 }
 
-function computeBaseItems(records: Record<string, ChatRecord>, order: string[], running: boolean): BaseItems {
+function computeBaseItems(records: Record<string, ChatRecord>, order: string[], running: boolean, pending?: PendingInput[]): BaseItems {
   const items: Item[] = [];
   const results = new Map<string, ToolResultBlock>();
   const tools: Extract<Part, { kind: "tool" }>[] = [];
@@ -114,20 +125,23 @@ function computeBaseItems(records: Record<string, ChatRecord>, order: string[], 
         for (const b of content) if (b.type === "tool_result") results.set((b as ToolResultBlock).tool_use_id, b as ToolResultBlock);
         continue;
       }
-      const text = textOf(content);
-      if (text.startsWith(INTERRUPTED)) {
+      const legacy = !r.optimistic && !("turnId" in r) && r.entrypoint !== "antigravity";
+      const context = (text: string) => legacy && /^<(system-reminder|local-command-caveat|local-command-stderr)>[\s\S]*<\/\1>$/.test(text.trim());
+      const visible = Array.isArray(content) ? content.filter((b) => b.type !== "text" || !("text" in b) || !context(String(b.text))) : content;
+      const text = textOf(visible);
+      const images = Array.isArray(content) ? (content.filter((b) => b.type === "image") as ImageBlock[]) : [];
+      if (!images.length && (!text.trim() || context(text))) continue;
+      if (legacy && !images.length && text.startsWith(INTERRUPTED)) {
         current = null;
         items.push({ kind: "notice", key: uuid, tone: "muted", text: "Interrupted" });
         continue;
       }
-      const stdout = tag(text, "local-command-stdout");
+      const stdout = legacy && !images.length && /^<local-command-stdout>(?:(?!<\/local-command-stdout>)[\s\S])*<\/local-command-stdout>$/.test(text.trim()) ? tag(text, "local-command-stdout") : null;
       if (stdout !== null) {
         if (stdout) items.push({ kind: "notice", key: uuid, tone: "muted", text: stdout, pre: true });
         continue;
       }
-      const command = parseCommand(text);
-      if (!command && text.trimStart().startsWith("<")) continue; // injected context, not typed by the user
-      const images = Array.isArray(content) ? (content.filter((b) => b.type === "image") as ImageBlock[]) : [];
+      const command = legacy && !images.length ? parseCommand(text) : null;
       current = null;
       items.push({ kind: "user", key: uuid, uuid, text: command ?? text, images, pending: !!r.optimistic, command });
       continue;
@@ -146,18 +160,23 @@ function computeBaseItems(records: Record<string, ChatRecord>, order: string[], 
         continue;
       }
       const item = assistantItem(uuid, msgId, r.message?.model ?? null);
+      let review = r.team;
       content.forEach((b, i) => {
         const key = msgId ? partKey(msgId, firstBlock + i) : `${uuid}:${i}`;
         if (b.type === "text") {
           const text = (b as { text: string }).text;
           if (text.trim()) {
-            const team = i === 0 ? r.team : undefined;
+            const team = review;
+            review = undefined;
             item.parts.push({ kind: "text", key, text: team?.answer || text, streaming: false, ...(team && { team, original: text }) });
           }
         } else if (b.type === "thinking" || b.type === "redacted_thinking") {
           item.parts.push({ kind: "thinking", key, text: (b as { thinking?: string }).thinking ?? "", streaming: false });
         } else if (b.type === "tool_use") {
           const t = b as ToolUseBlock;
+          if (t.name === "ExitPlanMode" && r.planOutcome && !results.has(t.id)) {
+            results.set(t.id, { type: "tool_result", tool_use_id: t.id, is_error: r.planOutcome === "rejected" });
+          }
           const part = { kind: "tool" as const, key, id: t.id, name: t.name, input: t.input ?? {}, result: null, status: "running" as ToolStatus };
           tools.push(part);
           item.parts.push(part);
@@ -181,7 +200,8 @@ function computeBaseItems(records: Record<string, ChatRecord>, order: string[], 
   for (const t of tools) {
     const res = results.get(t.id);
     t.result = res ?? null;
-    t.status = res ? (res.is_error ? "error" : "done") : running ? "running" : "stopped";
+    const active = t.name === "ExitPlanMode" ? pending?.some((p) => p.kind === "plan" && p.toolUseId === t.id) : running;
+    t.status = res ? (res.is_error ? "error" : "done") : active ? "running" : "stopped";
     if (t.name === "TodoWrite") {
       if (latestTodo) latestTodo.superseded = true;
       latestTodo = t;

@@ -2,10 +2,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, writeFileSync, renameSync, realpathSync, existsSync } from "node:fs";
+import { mkdirSync, rmdirSync, readFileSync, writeFileSync, renameSync, realpathSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { sign } from "node:crypto";
+import { createConnection } from "node:net";
 const fixture = realpathSync(process.argv[2]);
 assert.match(fixture, /^\/private\/tmp\/exui-update-test-[a-zA-Z0-9]{8}$/);
 const home = join(fixture, "home");
@@ -18,7 +19,7 @@ const manifest = readFileSync(latest);
 const key = readFileSync(join(home,".config/exui-publisher/release.pem"));
 const executable = join(fixture, "launcher");
 const env = { HOME:home, TMPDIR:home, SHELL:"/bin/sh", PATH:"/usr/bin:/bin",
-  CODEX_HOME:join(home,"codex"), EXUI_CODEX_BIN:"/usr/bin/false", EXUI_DATA_DIR:data, EXUI_LOG_DIR:join(home,"logs") };
+  CODEX_HOME:join(home,"codex"), EXUI_CODEX_BIN:"/usr/bin/false", EXUI_AGY_BIN:"", EXUI_DATA_DIR:data, EXUI_LOG_DIR:join(home,"logs") };
 const options = {cwd:project, env};
 mkdirSync(project, {recursive:true});
 mkdirSync(join(env.CODEX_HOME,"sessions"), {recursive:true});
@@ -67,6 +68,45 @@ async function stop(){
   const timer=setTimeout(()=>server.kill("SIGKILL"),25000);
   try { assert.equal((await closed)[0],0); }finally{clearTimeout(timer);}
 }
+async function interruptStartup(signal, accepted) {
+  // Own an isolated process group. A terminal Ctrl-C reaches both
+  // launcher and worker, unlike child.kill() on the launcher alone.
+  server = spawn(executable, ["serve","--port","0"], { ...options, detached:true, stdio:["ignore","ignore","inherit"] });
+  closed = once(server, "exit");
+  const control = async (cmd) => {
+    const client = createConnection(join(data, "control.sock"));
+    client.setTimeout(1000, () => client.destroy(new Error("control timeout")));
+    try {
+      await once(client, "connect");
+      client.write(JSON.stringify({ cmd }) + "\n");
+      let buffer = "";
+      for await (const chunk of client) {
+        buffer += chunk;
+        if (buffer.includes("\n")) return JSON.parse(buffer);
+      }
+      throw new Error("no control response");
+    } finally { client.destroy(); }
+  };
+  let worker;
+  await until("accepted worker startup probes", async () => {
+    const status = await control("status");
+    if (status.version !== "0.0.2") return false;
+    worker = status.pid;
+    return true;
+  });
+  assert.equal((await control("login_url")).code,"updating", "expected startup admission gate to still be closed");
+  assert(Number.isSafeInteger(worker) && worker > 1 && server.pid > 1 && server.pid !== worker);
+  // Confirm both processes belong to this disposable launch before signalling.
+  const pgid = (pid) => Number(execFileSync("/bin/ps", ["-o","pgid=","-p",String(pid)], {encoding:"utf8"}));
+  assert.equal(pgid(server.pid),server.pid);
+  assert.equal(pgid(worker),server.pid);
+  process.kill(-server.pid,signal);
+  const timer = setTimeout(()=>server.kill("SIGKILL"),10000);
+  try { assert.equal((await closed)[0],0); } finally { clearTimeout(timer); }
+  assert.throws(()=>process.kill(worker,0), {code:"ESRCH"});
+  assert.deepEqual(JSON.parse(readFileSync(join(store,"install.json"))),accepted);
+  console.log("PASS " + signal + " during cold-start probes reaped the worker and retained the accepted version and prior quarantine");
+}
 async function workspace(){
   const rows=await (await api("/api/workspaces")).json();
   assert(rows.some(row=>row.path===project && row.pinned===true));
@@ -93,7 +133,34 @@ try {
   await until("waiting for terminal",async()=> (await state()).detail?.includes("terminals"));
   await delay(11500);
   assert.equal((await state()).currentVersion,"0.0.1");
+  // Simulate an unavailable snapshot target. Preflight must not quarantine
+  // this release or retry in a tight restart loop.
+  const blocked = join(store,"before.db");
+  mkdirSync(blocked);
   await api("/api/terminals/"+terminal.id,"DELETE",undefined,204);
+  await until("retryable backup failure",async()=> (await state()).status==="failed",65);
+  assert.equal((await state()).currentVersion,"0.0.1");
+  await workspace();
+  const metadata=join(store,"install.json");
+  if(existsSync(metadata))assert.notEqual(JSON.parse(readFileSync(metadata)).failed,"0.0.2");
+  rmdirSync(blocked);
+  await change({action:"check"});
+  console.log("PASS temporary backup failure preserved prior workspace and allowed retry of the same version");
+  // Stop only the disposable supervisor while the trial is write-gated.
+  // The previous database and executable must still be usable, and this
+  // candidate must remain eligible for the next attempt.
+  await until("pending upgrade trial",async()=> JSON.parse(readFileSync(metadata)).trial === "0.0.2",65);
+  assert(server.kill("SIGTERM"));
+  const timer=setTimeout(()=>server.kill("SIGKILL"),20000);
+  try { assert.equal((await closed)[0],0); } finally { clearTimeout(timer); }
+  const abandoned = JSON.parse(readFileSync(metadata));
+  assert.equal(abandoned.trial,null);
+  assert.equal(abandoned.active,null);
+  assert.notEqual(abandoned.failed,"0.0.2");
+  assert(!existsSync(blocked));
+  await start("0.0.1");
+  await workspace();
+  console.log("PASS intentional trial shutdown restored the pin and left the candidate eligible");
   await until("successful upgrade",async()=> (await state()).status==="updated",65);
   assert.equal((await state()).currentVersion,"0.0.2");
   await workspace();
@@ -118,6 +185,11 @@ try {
   assert.equal(install.failed,"0.0.3");
   assert.equal(install.trial,null);
   console.log("PASS managed cold start, local discovery, failed real release rollback, data restored and bad release quarantined");
+  await stop();
+  await interruptStartup("SIGINT", install);
+  await interruptStartup("SIGTERM", install);
+  await start("0.0.2");
+  await workspace();
   await stop();
 } finally {
   if(server && server.exitCode===null){server.kill("SIGTERM");await closed;}

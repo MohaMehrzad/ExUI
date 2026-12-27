@@ -50,16 +50,29 @@ pub async fn start(
     let cwd_str = cwd.display().to_string();
     ensure_trusted(&s, &caller, &cwd_str, req.trust_folder).await?;
     s.engine.workspaces.touch(&cwd_str).await?;
-    let group = s
-        .engine
-        .start_attempts(StartAttempts {
-            cwd,
-            text: req.text,
-            count: req.count,
-            options,
-        })
-        .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    // Finish allocation or rollback even if the browser disconnects. Keep a
+    // write permit until all sessions and the recovery record are settled.
+    let permit = s.update_gate.enter()?;
+    let engine = s.engine.clone();
+    let group = tokio::spawn(async move {
+        let _permit = permit;
+        engine
+            .start_attempts(StartAttempts {
+                cwd,
+                text: req.text,
+                count: req.count,
+                options,
+            })
+            .await
+    })
+    .await
+    .map_err(|_| {
+        ApiError::conflict(
+            "attempts_interrupted",
+            "Attempt setup was interrupted. Inspect recent attempts.",
+        )
+    })?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let _ = s
         .engine
         .app_db
@@ -111,28 +124,35 @@ pub async fn list(
 #[ts(export)]
 pub struct AttemptDiff {
     pub diff: String,
+    pub revision: String,
 }
 
 pub async fn diff(
     State(s): State<AppState>,
     Path((id, n)): Path<(String, u32)>,
 ) -> ApiResult<Json<AttemptDiff>> {
-    let diff = s
+    let (diff, revision) = s
         .engine
         .attempts
         .diff(&id, n)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    Ok(Json(AttemptDiff { diff }))
+    Ok(Json(AttemptDiff { diff, revision }))
+}
+
+#[derive(Deserialize)]
+pub struct KeepRequest {
+    revision: Option<String>,
 }
 
 pub async fn keep(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
     Path((id, n)): Path<(String, u32)>,
+    req: Option<Json<KeepRequest>>,
 ) -> ApiResult<StatusCode> {
     s.engine
-        .keep_attempt(&id, n)
+        .keep_attempt(&id, n, req.as_ref().and_then(|r| r.revision.as_deref()))
         .await
         .map_err(|e| ApiError::conflict("not_applied", e.to_string()))?;
     let _ = s

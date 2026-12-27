@@ -355,7 +355,7 @@ const RULES: &[(&str, &str, Rule)] = &[
     ("GET", "/api/control/audit", Rule::Needs(Read)),
     ("GET", "/api/control/mcp", Rule::Needs(Read)),
     ("POST", "/api/control/mcp", Rule::Needs(Configure)),
-    ("POST", "/api/control/mcp/test", Rule::Needs(Configure)),
+    ("POST", "/api/control/mcp/{name}", Rule::Needs(Configure)),
     ("PUT", "/api/control/mcp/{name}", Rule::Needs(Configure)),
     ("DELETE", "/api/control/mcp/{name}", Rule::Needs(Configure)),
     // Revealing a secret is part of editing a server, not of looking at the list.

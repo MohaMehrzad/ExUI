@@ -138,7 +138,7 @@ function Assignment({ agent, run, visit, register }: {
 }
 
 function Details({ run, original }: { run: TeamRun; original?: string }) {
-  const [copied, copy] = useCopy();
+  const [copied, copy, copyError] = useCopy();
   const rows = useRef(new Map<string, HTMLDetailsElement>());
   const visit = (id: string, reset: () => void) => {
     reset();
@@ -156,6 +156,7 @@ function Details({ run, original }: { run: TeamRun; original?: string }) {
         <div>
           <p dir="auto" className="max-h-36 overflow-auto whitespace-pre-wrap">{run.prompt}</p>
           <Button size="sm" variant="ghost" className="mt-1" onClick={() => copy(run.prompt)}><Copy className="size-3.5" aria-hidden />{copied ? "Copied" : "Copy request"}</Button>
+          {copyError && <p role="alert" className="text-xs text-danger">{copyError}</p>}
         </div>
       )}
       {run.plan && <details className="rounded-control border border-edge px-3 py-2">

@@ -2,6 +2,7 @@
 /web/node_modules
 /web/.next
 /web/out
+/web/vendor/liquid-glass/dist
 /web/test-results
 /web/playwright-report
 /web/.vitest

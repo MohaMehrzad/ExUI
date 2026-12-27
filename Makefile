@@ -2,13 +2,13 @@ SHELL := /bin/bash
 WEB := web
 BIN := target/release/exui
 
-.PHONY: dev web release bundle test check fmt install clean e2e native lifecycle publish-local test-updates
+.PHONY: dev web release bundle test check fmt install clean e2e native lifecycle publish-local test-updates test-recovery
 
 web:
 	cd $(WEB) && pnpm install --frozen-lockfile && NEXT_TELEMETRY_DISABLED=1 pnpm build
 
 release: web
-	cargo build --locked --release -p cui-app
+	cargo build --target-dir target --locked --release -p cui-app
 	@echo "Built $(BIN)"
 
 publish-local: web
@@ -26,6 +26,7 @@ dev:
 	  EXUI_DEV_PROXY=http://127.0.0.1:3000 cargo run --locked -p cui-app -- serve
 
 test:
+	node --test scripts/fixture.test.mjs
 	cargo test --locked --workspace
 	cd $(WEB) && pnpm typecheck && pnpm lint && pnpm test
 
@@ -37,11 +38,11 @@ fmt:
 	cargo fmt --all
 
 e2e: release
-	cargo build --locked --release -p fake-claude
+	cargo build --target-dir target --locked --release -p fake-claude
 	cd $(WEB) && pnpm e2e
 
 native: release
-	cargo build --locked -p cui-engine --example native
+	cargo build --target-dir target --locked -p cui-engine --example native
 	EXUI_CODEX_BIN="$$(command -v codex)" EXUI_TEST_PYTHON="$$(command -v python3)" cargo test --locked -p cui-engine --test native_control -- --ignored
 	EXUI_CODEX_BIN="$$(command -v codex)" cargo test --locked -p cui-engine --lib history:: -- --include-ignored
 	EXUI_E2E_DIR="$$(mktemp -d "$${TMPDIR%/}/exui-native-XXXXXX")" EXUI_CODEX_BIN="$$(command -v codex)" node scripts/native-harness.mjs --driver
@@ -50,6 +51,10 @@ native: release
 
 test-updates: web
 	bash scripts/update-fixture.sh
+
+test-recovery: release
+	cargo build --target-dir target --locked --release -p fake-claude
+	python3 -B scripts/test-recovery.py
 
 lifecycle: release
 	node scripts/lifecycle.mjs

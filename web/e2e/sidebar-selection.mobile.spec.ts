@@ -37,6 +37,9 @@ test("phone drawer deletes only the selected session without opening it", async 
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Move to Trash" })).toBeInViewport({ ratio: 1 });
   expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  // The dialog can open before its canvas gets sized. Check the painted frame too.
+  await expect(dialog.locator(".popup-plane")).toHaveAttribute("data-glass-ready", "");
+  expect(await dialog.evaluate(el => [el, ...el.children].every(node => node.scrollWidth <= node.clientWidth))).toBe(true);
   if (process.env.EXUI_SHOTS_DIR) await page.screenshot({ path: process.env.EXUI_SHOTS_DIR + "/sidebar-mobile-confirm.png", scale: "css", animations: "disabled" });
   await dialog.getByRole("button", { name: "Move to Trash" }).tap();
   await expect(select).toBeVisible();

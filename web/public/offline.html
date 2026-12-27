@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Reconnecting · ExUI</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; margin: 0; padding: 20px; font: 15px/1.55 system-ui, sans-serif; color: #14171a; background: #f9f9f8; }
+    main { width: min(100%, 450px); }
+    header { display: flex; justify-content: center; align-items: center; gap: 9px; margin-bottom: 22px; font-size: 21px; letter-spacing: -.04em; font-weight: 700; }
+    header b { border-radius: 8px; padding: 7px; font: bold 15px/1 monospace; }
+    section { padding: clamp(22px, 6vw, 36px); border-radius: 28px; background: white; border: 1px solid #a3abb547; box-shadow: 0 8px 28px #1725370b, 0 2px 5px #1725370a; }
+    h1 { font-size: 1.5rem; line-height: 1.24; letter-spacing: -.04em; margin: 0; }
+    p { margin: 10px 0 20px; color: #465160; }
+    header b, button { background: #14171a; color: white; }
+    button { font: inherit; font-weight: 600; padding: 9px 18px; border: 1px solid transparent; border-radius: 28px; min-height: 44px; cursor: pointer; }
+    button:focus-visible { outline: 3px solid #3979ff; outline-offset: 3px; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #101215; color: #f6f7fa; }
+      section { background: #191c20; }
+      p { color: #c4cad3; }
+      header b, button { color: #101215; background: #f6f7fa; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header><b aria-hidden="true">&gt;_</b> ExUI</header>
+    <section>
+      <h1>Can't reach ExUI on your Mac</h1>
+      <p>Make sure your Mac is awake, open the ExUI app and check your connection. This page will reconnect automatically.</p>
+      <button type="button">Try now</button>
+    </section>
+  </main>
+  <script>
+    const retry = () => {
+      if (location.pathname === "/offline.html" || location.pathname === "/offline") location.replace("/");
+      else location.reload();
+    };
+    let checking = false;
+    async function reconnect() {
+      if (checking || !navigator.onLine || document.hidden) return;
+      checking = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        const response = await fetch("/api/health", { cache: "no-store", credentials: "omit", signal: controller.signal });
+        if (response.ok && (await response.json()).ok === true) retry();
+      } catch {
+        // Keep this page visible while the Mac is offline.
+      } finally {
+        clearTimeout(timeout);
+        checking = false;
+      }
+    }
+    document.querySelector("button").addEventListener("click", retry);
+    window.addEventListener("online", reconnect);
+    document.addEventListener("visibilitychange", reconnect);
+    setInterval(reconnect, 8000);
+  </script>
+</body>
+</html>

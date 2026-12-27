@@ -17,9 +17,9 @@
 
 </div>
 
-![ExUI Multi-Model Agent Team Report](docs/previews/team-report.png)
+![ExUI Home with Choose folder and three editable example tasks](docs/previews/glass/home.png)
 
-<p align="center"><sub>Previews use simulated responses. ExUI runs locally on your Mac with a single self-contained binary and embedded web UI.</sub></p>
+<p align="center"><sub>These previews show the local 0.5.6 build with simulated responses. ExUI runs locally on your Mac with a single self-contained binary and embedded web UI.</sub></p>
 
 ---
 
@@ -38,19 +38,19 @@
 
 ## How Agent Teams Work
 
-ExUI runs a structured handoff pipeline where read-only specialists advise and **one workspace executor** performs real edits and shell commands under Codex permissions and approvals:
+Read-only specialists advise **one workspace executor**. The selected executor runs edits and commands under its native permission and approval settings.
 
 ```mermaid
 flowchart LR
     U["User Request"] --> P["Lead Planner<br/>(Neon XHigh / Astra 6.3)"]
     P --> S["Parallel Specialists<br/>(Gemini · GPT · Claude · read-only)"]
     S --> R["Cross-Family Reviewer<br/>(Changes requested / Accepted)"]
-    R --> W["Workspace Executor<br/>(Codex Sandbox & Approvals)"]
+    R --> W["Workspace Executor<br/>(Codex or Antigravity)"]
     W --> L["Lead Synthesis<br/>(Final Report & Timeline)"]
 ```
 
 - **Orchestrator (Lead)**: Defaults to **Neon XHigh** for new teams. Switch between **Neon XHigh** and **Astra 6.3 XHigh** at any time for future turns.
-- **Specialists**: Choose **Automatic** task-based routing (excludes Astra 6.3) or **Choose models** for an exact roster of up to 6 specialists across GPT, Gemini, and Claude. Specialists receive supplied text only (plus opt-in `@mentioned` files or approved Project Memory notes) and never run tools directly.
+- **Specialists**: Choose **Automatic** task-based routing (excludes Astra 6.3) or **Choose models** for an exact roster of up to 6 specialists across GPT, Gemini, and Claude. Specialists can receive the task, attached images, relevant team reports and opt-in context such as mentioned files or approved project notes. They have no workspace tools.
 - **Workspace Executor**: Defaults to **Neon XHigh** and runs natively on `agy acp --stdio` (real token streaming, native file/command/MCP tools, interactive approvals, and unified diff capture for Changes & Rewind) or natively on Codex when a GPT executor is selected. Switch **Executor** to any direct Gemini, Claude, or GPT model per chat; for hard tasks, select **GPT-6.3-Astra** at **Extra high** or above.
 - **Review & Accountability**: Cross-family reviewers verify producer deliverables and surface `Changes requested` findings alongside accepted reports without blocking the workspace when at least one producer succeeds. Every contribution appears in the **Team report** with call timeline metrics and optional usefulness ratings.
 
@@ -60,40 +60,25 @@ See [docs/AGENT-TEAMS.md](docs/AGENT-TEAMS.md) for quotas, data sharing boundari
 
 ## Screenshots
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/previews/agent-team-claude.png" alt="Multi-Model Agent Team Picker" /><br />
-      <sub><b>Multi-Model Agent Team Picker</b> — Pick GPT, Gemini, and Claude variants with live quota windows</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/previews/team-roles.png" alt="1,000-Role Specialty Directory" /><br />
-      <sub><b>Role Directory</b> — 100 or 1,000 specialties across 10 departments</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/previews/usage-details.png" alt="Live Quota and Reset Forecast" /><br />
-      <sub><b>Usage & Reset Forecast</b> — Burn-rate exhaustion estimates for active quota windows</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/previews/team-timeline.png" alt="Agent Team Call Timeline" /><br />
-      <sub><b>Call Timeline</b> — Per-call queue time, elapsed time, tokens, and output size</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/previews/wide-light-home.png" alt="Desktop Workspace" /><br />
-      <sub><b>Desktop Workspace</b> — Clean composer, Board, search (⌘K), and session sidebar</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/previews/mobile-dark-permission.png" alt="Mobile Dark Mode Approvals" /><br />
-      <sub><b>Mobile Dark Mode</b> — Review and approve file writes and commands from your phone</sub>
-    </td>
-  </tr>
-</table>
+| [Getting started](docs/previews/glass/guide.png) | [Board](docs/previews/glass/board.png) |
+| --- | --- |
+| ![Guide to folders, questions and file access](docs/previews/glass/guide.png) | ![Sessions grouped by status](docs/previews/glass/board.png) |
+| [Agent team](docs/previews/glass/team.png) | [Appearance](docs/previews/glass/appearance.png) |
+| ![Select the lead, specialists and sharing options](docs/previews/glass/team.png) | ![Theme, glass, spacing and code settings](docs/previews/glass/appearance.png) |
 
-More previews: [Codex session](docs/previews/native-session.png) · [Command approval](docs/previews/native-approval.png) · [Astra effort menu](docs/previews/astra-efforts.png) · [Control Center](docs/previews/tall-light-control.png) · [Bulk sidebar delete](docs/previews/sidebar-selected.png) · [Six-specialist report](docs/previews/agent-team-six.png) · [ExUI updates](docs/previews/exui-updates.png) · [Usage on phone](docs/previews/usage-phone.png)
+<p align="center">
+  <img src="docs/previews/glass/mobile.png" width="30%" alt="Starting on a phone in light mode" />
+  <img src="docs/previews/glass/mobile-dark.png" width="30%" alt="Returning to a recent project in dark mode" />
+</p>
+
+<details>
+<summary>Earlier builds and test captures</summary>
+
+[Team report](docs/previews/team-report.png) · [Multi-Model Agent Team Picker](docs/previews/agent-team-claude.png) · [1,000-Role Specialty Directory](docs/previews/team-roles.png) · [Live Quota and Reset Forecast](docs/previews/usage-details.png) · [Agent Team Call Timeline](docs/previews/team-timeline.png) · [Desktop Workspace](docs/previews/wide-light-home.png) · [Mobile Dark Mode Approvals](docs/previews/mobile-dark-permission.png)
+
+[Codex session](docs/previews/native-session.png) · [Command approval](docs/previews/native-approval.png) · [Astra effort menu](docs/previews/astra-efforts.png) · [Control Center](docs/previews/tall-light-control.png) · [Bulk sidebar delete](docs/previews/sidebar-selected.png) · [Six-specialist report](docs/previews/agent-team-six.png) · [ExUI updates](docs/previews/exui-updates.png) · [Usage on phone](docs/previews/usage-phone.png)
+
+</details>
 
 ---
 
@@ -131,10 +116,16 @@ open ExUI.app
 
 ### First Session
 
-1. Choose a project folder you trust. Review the displayed path before enabling trust — local hooks, tools, and MCP servers can execute programs on your Mac.
-2. Open **Model** beside the permission mode to choose Gemini, Claude, or GPT.
-3. Toggle **Agent team** to collaborate across models, or click **Board** to monitor ongoing turns and pending approvals.
-4. Use **⌘K** to search messages and titles, **@** to mention files, **/** for commands and skills, and **?** for keyboard shortcuts.
+1. Click **Choose folder** and select a project on your Mac. Check the full path. Only trust folders you know because local hooks, tools and MCP servers can run programs.
+2. Select **Explain the project** for a draft you can edit, or type your own question. For a first look without edits, choose **Read-only** in the permission menu. Open **Options** if you don’t see the menu.
+3. Click the up arrow to send. If ExUI asks you to trust the folder, check the path again before clicking **Trust and start**. Read any requested action before allowing it.
+4. Reopen the conversation from **Sessions**. The **Board** shows which sessions need attention.
+
+**Getting started** explains the controls for your level of access. To change the model or work with a team, use the model picker or **Team** in the message box. Use **⌘K** to search, **@** to mention files, **/** for commands and skills, and **?** for keyboard shortcuts.
+
+In **Control Center → Appearance**, choose a theme, code size, spacing and how [Liquid Glass UI](https://liquidglass.onemorethink.dev/) looks on this device. **Auto** uses a soft center with a clear rim and follows your device’s transparency setting. Choose **Liquid** for clearer glass, **Frosted** for more blur or **Solid** to turn glass off. You can click an option, drag the lens along a row or use the arrow keys.
+
+The sidebar, usage meter, tools and message box float over one background. As you scroll, messages fade at the controls. The browser handles the blur. The [glass renderer](web/vendor/liquid-glass/README.md) samples only decorative artwork for refraction. It never receives your drafts, messages or files. The controls also work without WebGL2.
 
 ---
 
@@ -146,12 +137,13 @@ Run these using `./ExUI.app/Contents/MacOS/ExUI` (or `./target/release/exui` whe
 |---|---|
 | `exui open` | Start the server if needed and open a signed-in browser |
 | `exui doctor` | Check CLI availability, sign-in, shell environment, folder access, and port |
-| `exui status` | Inspect the running server, live chats, and open terminals |
+| `exui status` | Inspect the server, live chats, running terminals and background jobs |
 | `exui stop` | Shut down gracefully, allowing active turns up to 18 seconds |
+| `exui stop --if-idle` | Stop only when the server can verify that all work has finished and chats and terminals are closed |
 | `exui serve --port 7700` | Run the server in the foreground |
 | `exui codes` | List pending device pairing requests |
 | `exui approve CODE` | Approve a pairing code displayed on another device |
-| `exui install-agent` | Optional: copy the binary to Application Support and enable launch at login |
+| `exui install-agent` | Enable launch at login for the default profile after verifying the worker is idle |
 | `exui uninstall-agent` | Remove the login item |
 
 If opening fails, run `exui doctor` and inspect `~/Library/Logs/ExUI/background.log`. When replacing a local bundle manually, close live chats and terminals and run [Restart ExUI.command](Restart%20ExUI.command).
@@ -183,6 +175,7 @@ ExUI stores its databases in `~/Library/Application Support/ExUI` and logs in `~
 | `make native` | Isolated Codex CLI integration tests with loopback Responses and simulated Antigravity turns |
 | `make lifecycle` | Verify login and workspace persistence across executable replacement |
 | `make test-updates` | Exercise signed upgrades and automatic rollback with disposable keys |
+| `make test-recovery` | Verify interrupted update recovery and history polling in disposable profiles |
 | `make publish-local` | Build and sign a local release into the private update feed |
 
 ### Documentation

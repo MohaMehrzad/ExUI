@@ -2,6 +2,56 @@
 
 All notable changes to ExUI are documented in this file.
 
+## [0.5.6] — Unreleased
+
+### Interface
+
+- The sidebar, usage meter, tools, session panel and message box float over one shared background. The title and controls share a row on wide screens.
+- Messages fade under the controls while scrolling. Alerts, approval requests and queued messages keep their own space. Solid mode and high contrast keep the reading area separate.
+- Clearer glass is available in **Control Center → Appearance → Liquid Glass**. The renderer samples only decorative artwork.
+
+### Fixed
+
+- Keep the latest reply in view when the screen rotates, the session panel resizes or a response changes height. Scrolling up still pauses following.
+- Keep menus and sheets legible when a browser reports support for background blur but skips the effect.
+- Start offline setup in the signed-in workspace so the one-time sign-in redirect cannot interrupt installation.
+
+## [0.5.5] — Unreleased
+
+### Interface
+
+- Use [Liquid Glass UI 4.0.5](https://liquidglass.onemorethink.dev/) for the message box, buttons, menus, dialogs, settings and session controls. The renderer ships with ExUI and works offline.
+- Choose Auto, Liquid, Frosted or Solid in **Control Center → Appearance**. Existing Glass selections open as Liquid. Auto follows the device’s transparency preference.
+- Drag the lens across a single row of appearance choices, or select an option directly. Wrapped rows, keyboard navigation and touch scrolling stay available. Reduced motion, high contrast and devices without WebGL2 retain usable controls.
+- Limit the glass backdrop to decorative artwork. Drafts, files and conversation text stay outside the renderer.
+
+### Fixed
+
+- Keep the focused appearance choice and the saved selection together on quick arrow-key presses.
+- Cancel a dragged switch when its setting becomes unavailable. A rejected change returns to the saved position.
+- Avoid a WebKit startup stall when notification permission is pending. ExUI still checks for stale subscriptions on the Mac.
+
+## [0.5.4] — Unreleased
+
+### Interface
+
+- Start with a folder and an editable example. Getting started explains sessions, file access, and the actions available on a view-only device.
+- Search settings by task. Use Options for model, team and permission choices on narrow screens. Review a requested change alongside its decision buttons and your draft.
+- Choose automatic, glass or solid surfaces in Appearance. The interface respects high contrast, reduced motion, and larger text.
+- Keep the composer accessible above a phone keyboard. When ExUI loses contact with the Mac, the offline page checks for reconnection and reopens the original address.
+
+### Fixed
+
+- Keep chat history, plan decisions, pending input, team results and model choices consistent across reconnects, forks, provider changes and restarts.
+- Protect local edits during rewind, permission changes, project switches and concurrent Control Center saves. Preserve ordered MCP arguments and reject edits based on an older registration.
+- Handle failed, delayed and cancelled commands, team work and plugin jobs. Separate pending sign-ins from account, settings and model checks.
+- Close revoked device connections, drain terminal output and refresh notification and account state.
+- Protect active installations during restart and login-item changes. Preserve saved work during trial recovery, keep failed versions blocked across launcher replacements and retry sign-in during shutdown.
+
+### Verification
+
+- Isolate test profiles and command-line fixtures. Exercise recovery, permissions, history, native provider adapters, desktop and phone interactions using disposable workspaces.
+
 ## [0.5.0] — 2026-12-24
 
 ### Added

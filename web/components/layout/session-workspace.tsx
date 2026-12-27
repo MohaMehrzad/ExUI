@@ -70,7 +70,11 @@ export function SessionWorkspace({
       className={clsx("relative flex min-h-0 flex-1", shape === "tall" ? "flex-col" : "flex-row")}
       style={{ "--dock-size": `${layout.dock}px` } as React.CSSProperties}
     >
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col [contain:layout_paint]">{chat}</div>
+      {/* Stretch the chat across the size container. In WebKit a percentage height
+          here can collapse to the intrinsic rows after a resize or a new reply. */}
+      <div className="conversation-pane relative flex min-h-0 min-w-0 flex-1 [container:chat_/_size] [contain:layout_paint]">
+        <div className="session-chat flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">{chat}</div>
+      </div>
       {shown && limits && (
         <Splitter
           orientation={beside ? "vertical" : "horizontal"}
@@ -94,10 +98,10 @@ export function SessionWorkspace({
           className={clsx(
             "flex min-h-0 min-w-0 flex-col overflow-hidden [contain:layout_paint]",
             !shown && "hidden",
-            shape === "wide" && "w-[clamp(280px,var(--dock-size),calc(100%_-_420px))] shrink-0 border-l border-edge",
-            shape === "short" && "w-[clamp(240px,var(--dock-size),calc(100%_-_300px))] shrink-0 border-l border-edge",
-            shape === "tall" && "h-[clamp(200px,var(--dock-size),calc(100%_-_320px))] w-full shrink-0 border-t border-edge",
-            shape === "phone" && "glass-float fixed inset-x-0 bottom-0 z-40 h-[92dvh] rounded-t-sheet border-t border-edge pb-[env(safe-area-inset-bottom)] animate-in",
+            shape === "wide" && "floating-dock w-[clamp(280px,var(--dock-size),calc(100%_-_420px))] shrink-0",
+            shape === "short" && "floating-dock w-[clamp(240px,var(--dock-size),calc(100%_-_300px))] shrink-0",
+            shape === "tall" && "floating-dock h-[clamp(200px,var(--dock-size),calc(100%_-_320px))] w-full shrink-0",
+            shape === "phone" && "glass-float glass-sheet fixed inset-x-0 bottom-0 z-40 h-[92dvh] rounded-t-sheet border-t border-edge pb-[env(safe-area-inset-bottom)] animate-in",
           )}
         >
           <DockStack shape={shape} panel={panel} terminal={terminal} terminalHidden={terminalHidden} />

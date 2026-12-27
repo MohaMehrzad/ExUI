@@ -41,6 +41,28 @@ fn changed(s: &AppState, topic: &str) {
 
 // ---------- MCP ----------
 
+fn mcp_error(error: anyhow::Error) -> ApiError {
+    if matches!(
+        error.downcast_ref::<cui_engine::control::settings::SettingsError>(),
+        Some(cui_engine::control::settings::SettingsError::Conflict(_))
+    ) {
+        return ApiError::conflict(
+            "changed_elsewhere",
+            "This MCP registration changed. Reopen it to review the latest settings.",
+        );
+    }
+    ApiError::bad_request(error.to_string())
+}
+
+fn require_revision(revision: Option<&str>) -> ApiResult<&str> {
+    revision.filter(|v| !v.is_empty()).ok_or_else(|| {
+        ApiError::conflict(
+            "stale_registration",
+            "Reopen this server before editing it.",
+        )
+    })
+}
+
 pub async fn mcp_list(
     State(s): State<AppState>,
     Query(q): Query<ProjectQuery>,
@@ -56,6 +78,7 @@ pub async fn mcp_list(
 #[ts(export)]
 pub struct McpSave {
     pub project: Option<String>,
+    pub revision: Option<String>,
     pub name: String,
     /// user | project
     pub scope: String,
@@ -98,12 +121,23 @@ pub async fn mcp_update(
     Json(req): Json<McpSave>,
 ) -> ApiResult<StatusCode> {
     let cwd = mcp_cwd(&s, req.project.as_deref()).await?;
+    if name != req.name {
+        return Err(ApiError::bad_request(
+            "The server name does not match this registration.",
+        ));
+    }
     s.engine
         .control
         .mcp
-        .update(&cwd, &name, &req.scope, &req.config)
+        .update(
+            &cwd,
+            &name,
+            &req.scope,
+            require_revision(req.revision.as_deref())?,
+            &req.config,
+        )
         .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(mcp_error)?;
     audit(&s, &device, "mcp.update", format!("{name} ({})", req.scope)).await;
     changed(&s, "mcp");
     Ok(StatusCode::NO_CONTENT)
@@ -112,6 +146,7 @@ pub async fn mcp_update(
 #[derive(Deserialize)]
 pub struct McpRemoveQuery {
     pub project: Option<String>,
+    pub revision: Option<String>,
     pub scope: String,
 }
 
@@ -125,9 +160,14 @@ pub async fn mcp_remove(
     s.engine
         .control
         .mcp
-        .remove(&cwd, &name, &q.scope)
+        .remove(
+            &cwd,
+            &name,
+            &q.scope,
+            require_revision(q.revision.as_deref())?,
+        )
         .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(mcp_error)?;
     audit(&s, &device, "mcp.remove", format!("{name} ({})", q.scope)).await;
     changed(&s, "mcp");
     Ok(StatusCode::NO_CONTENT)
@@ -138,15 +178,36 @@ pub async fn mcp_remove(
 #[ts(export)]
 pub struct McpAction {
     pub project: Option<String>,
+    pub login_handle: Option<String>,
+    pub require_receipt: Option<bool>,
+    pub scope: Option<String>,
+    pub revision: Option<String>,
     pub enabled: Option<bool>,
 }
 
 pub async fn mcp_action(
     State(s): State<AppState>,
+    Extension(caller): Extension<crate::policy::Caller>,
     Extension(device): Extension<AuthedDevice>,
     Path((name, action)): Path<(String, String)>,
     Json(req): Json<McpAction>,
 ) -> ApiResult<Json<Value>> {
+    // Releasing an existing callback never starts the project again. Allow it
+    // even after the folder is removed or its trust has been revoked.
+    if matches!(action.as_str(), "close-login" | "confirm-login") {
+        let handle = req
+            .login_handle
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("Missing sign-in handle."))?;
+        let probes = &s.engine.control.probes;
+        if action == "confirm-login" {
+            return Ok(Json(
+                json!({"active": s.engine.control.mcp.confirm_login(&device.0.id, &name, handle)}),
+            ));
+        }
+        probes.close_login(&device.0.id, &name, handle)?;
+        return Ok(Json(Value::Null));
+    }
     let cwd = mcp_cwd(&s, req.project.as_deref()).await?;
     let mcp = &s.engine.control.mcp;
     let reply = match action.as_str() {
@@ -154,9 +215,16 @@ pub async fn mcp_action(
             let enabled = req
                 .enabled
                 .ok_or_else(|| ApiError::bad_request("enabled is required"))?;
-            mcp.toggle(&cwd, &name, enabled)
-                .await
-                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            let revision = require_revision(req.revision.as_deref())?;
+            mcp.toggle(
+                &cwd,
+                &name,
+                req.scope.as_deref().unwrap_or_default(),
+                revision,
+                enabled,
+            )
+            .await
+            .map_err(mcp_error)?;
             audit(&s, &device, "mcp.toggle", format!("{name} → {enabled}")).await;
             Value::Null
         }
@@ -166,12 +234,21 @@ pub async fn mcp_action(
                 .await
                 .map_err(|e| ApiError::bad_request(e.to_string()))?;
             audit(&s, &device, "mcp.reconnect", name.clone()).await;
-            json!({"reloaded": reloaded})
+            json!(reloaded)
         }
-        "login" => mcp
-            .login(&cwd, &name)
-            .await
-            .map_err(|e| ApiError::bad_request(e.to_string()))?,
+        "login" => {
+            // Subscribe before starting the callback to close the race with
+            // logout and a switch to view-only access on a remote device.
+            let access = s.auth.socket_access(&device.0.id, caller.remote).await?;
+            let owner = cui_engine::control::probe::LoginAccess {
+                device: device.0.id.clone(),
+                remote: caller.remote,
+                closed: Box::pin(access.closed()),
+                require_receipt: req.require_receipt.unwrap_or(false),
+            };
+            let link = mcp.login(&cwd, &name, owner).await.map_err(mcp_error)?;
+            return Ok(Json(link));
+        }
         "logout" => {
             mcp.logout(&cwd, &name)
                 .await
@@ -190,6 +267,8 @@ pub async fn mcp_action(
 #[ts(export)]
 pub struct McpTest {
     pub project: Option<String>,
+    pub scope: Option<String>,
+    pub revision: Option<String>,
     pub name: String,
     #[ts(type = "Record<string, unknown>")]
     pub config: Value,
@@ -198,8 +277,12 @@ pub struct McpTest {
 pub async fn mcp_test(
     Extension(device): Extension<AuthedDevice>,
     State(s): State<AppState>,
+    Path(action): Path<String>,
     Json(req): Json<McpTest>,
 ) -> ApiResult<Json<Value>> {
+    if action != "test" {
+        return Err(ApiError::not_found("Unknown MCP action."));
+    }
     // Testing runs the server's command on the Mac.
     let cwd = mcp_cwd(&s, req.project.as_deref()).await?;
     audit(&s, &device, "mcp.test", req.name.clone()).await;
@@ -207,15 +290,24 @@ pub async fn mcp_test(
         .engine
         .control
         .mcp
-        .test(&cwd, &req.name, &req.config)
+        .test(
+            &cwd,
+            &req.name,
+            &req.config,
+            req.revision
+                .as_deref()
+                .map(|rev| (req.scope.as_deref().unwrap_or_default(), rev)),
+        )
         .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(mcp_error)?;
     Ok(Json(json!({"server": result})))
 }
 
 #[derive(Deserialize)]
 pub struct SecretQuery {
     pub project: Option<String>,
+    pub scope: String,
+    pub revision: Option<String>,
     pub field: String,
     pub key: String,
 }
@@ -232,9 +324,15 @@ pub async fn mcp_secret(
         .engine
         .control
         .mcp
-        .secret(&cwd, &name, &q.field, &q.key)
-        .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .secret(
+            &cwd,
+            &name,
+            &q.scope,
+            require_revision(q.revision.as_deref())?,
+            &q.field,
+            &q.key,
+        )
+        .map_err(mcp_error)?;
     audit(
         &s,
         &device,
@@ -299,6 +397,7 @@ pub async fn plugin_set_config(
 #[ts(export)]
 pub struct PluginInstall {
     pub id: String,
+    pub request_id: Option<String>,
     pub scope: Option<String>,
     #[serde(default)]
     pub accept_command: bool,
@@ -317,6 +416,7 @@ pub async fn plugin_install(
             &req.id,
             req.scope.as_deref().unwrap_or("user"),
             req.accept_command,
+            req.request_id.as_deref(),
         )
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     audit(&s, &device, "plugin.install", req.id).await;
@@ -455,6 +555,7 @@ pub async fn resource_get(
 #[ts(export)]
 pub struct ResourceSave {
     pub path: String,
+    pub project: Option<String>,
     /// "" when creating a file that doesn't exist yet.
     pub base_hash: String,
     pub content: String,
@@ -465,14 +566,15 @@ pub async fn resource_put(
     Extension(device): Extension<AuthedDevice>,
     Json(req): Json<ResourceSave>,
 ) -> ApiResult<Json<Value>> {
-    let projects = known_projects(&s).await?;
+    let project = resolve_project(&s, req.project.as_deref()).await?;
+    let projects = project.as_slice();
     s.engine
         .control
         .resources
         .validate_candidate(
             std::path::Path::new(&req.path),
             &req.content,
-            &projects,
+            projects,
             &s.engine.control.probes,
         )
         .await?;
@@ -480,7 +582,7 @@ pub async fn resource_put(
         std::path::Path::new(&req.path),
         &req.base_hash,
         &req.content,
-        &projects,
+        projects,
     )?;
     audit(&s, &device, "file.write", req.path).await;
     s.engine.control.probes.invalidate(None).await;
@@ -511,40 +613,59 @@ pub async fn resource_create(
             .control
             .resources
             .new_path(req.kind, req.source, project.as_deref(), &req.name)?;
-    if path.exists() {
+    let projects = project.as_slice();
+    let Some(base_hash) = s
+        .engine
+        .control
+        .resources
+        .creation_base(&path, req.kind, projects)?
+    else {
         return Err(ApiError::conflict(
             "exists",
             "Something with that name already exists.",
         ));
-    }
-    let projects = known_projects(&s).await?;
+    };
     s.engine
         .control
         .resources
-        .validate_candidate(&path, &req.content, &projects, &s.engine.control.probes)
+        .validate_candidate(&path, &req.content, projects, &s.engine.control.probes)
         .await?;
     let saved = s
         .engine
         .control
         .resources
-        .write(&path, "", &req.content, &projects)?;
+        .write(&path, &base_hash, &req.content, projects)?;
     audit(&s, &device, "file.create", path.display().to_string()).await;
     s.engine.control.probes.invalidate(None).await;
     changed(&s, "resources");
     Ok(Json(json!(saved)))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceDelete {
+    path: String,
+    project: Option<String>,
+    base_hash: String,
+}
+
 pub async fn resource_delete(
     State(s): State<AppState>,
     Extension(device): Extension<AuthedDevice>,
-    Query(q): Query<PathQuery>,
+    Query(q): Query<ResourceDelete>,
 ) -> ApiResult<StatusCode> {
-    let projects = known_projects(&s).await?;
+    let project = resolve_project(&s, q.project.as_deref()).await?;
     let rf = s.engine.control.resources.clone();
     let path = q.path.clone();
-    tokio::task::spawn_blocking(move || rf.delete(std::path::Path::new(&path), &projects))
-        .await
-        .map_err(|e| ApiError::from(anyhow::anyhow!(e)))??;
+    tokio::task::spawn_blocking(move || {
+        rf.delete(
+            std::path::Path::new(&path),
+            &q.base_hash,
+            project.as_slice(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow::anyhow!(e)))??;
     audit(&s, &device, "file.delete", q.path).await;
     s.engine.control.probes.invalidate(None).await;
     changed(&s, "resources");

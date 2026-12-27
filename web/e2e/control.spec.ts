@@ -16,6 +16,24 @@ async function addProject(page: Page) {
 const at = (section: string, withProject = false) => `/control?section=${section}${withProject ? `&project=${encodeURIComponent(project())}` : ""}`;
 
 test.describe("control center", () => {
+  test("view-only Background uses the allowed Stop action", async ({ page }) => {
+    await signIn(page);
+    await page.route("**/api/auth/me", async (route) => {
+      const response = await route.fetch();
+      const me = await response.json();
+      await route.fulfill({ response, json: { ...me, viewOnly: true, remote: true, can: ["read", "stop"] } });
+    });
+    await page.route("**/api/control/background", (route) => route.fulfill({ json: [
+      { id: "test", sessionId: "test", name: "Background test", kind: "live", state: "running" },
+    ] }));
+    await page.goto(at("background"));
+    await page.getByRole("button", { name: "More for Background test" }).click();
+    await expect(page.getByRole("menuitem", { name: /Remove/ })).toHaveCount(0);
+    const stopped = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/api/sessions/test/stop"));
+    await page.getByRole("menuitem", { name: "Stop" }).click();
+    expect((await stopped).status()).toBe(204);
+  });
+
   test("permissions: add a rule, then undo it", async ({ page }) => {
     const check = watchConsole(page);
     await signIn(page);
@@ -33,6 +51,12 @@ test.describe("control center", () => {
     await page.getByRole("status").getByRole("button", { name: "Undo" }).click();
     await expect(page.getByText("Rule removed")).toBeVisible();
     expect(rule()).not.toContain("prefix_rule(");
+    await page.getByRole("button", { name: "Add rule" }).first().click();
+    await dialog.getByLabel("Command", { exact: true }).fill("git status");
+    await dialog.getByRole("radio", { name: "Deny" }).click();
+    await dialog.getByRole("button", { name: "Add rule" }).click();
+    await expect(dialog).toBeHidden();
+    expect(rule().trim()).toBe(preview.replace("prompt", "forbidden"));
     check();
   });
 

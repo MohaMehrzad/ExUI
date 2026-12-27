@@ -22,7 +22,7 @@ export function EffortPicker({ model, effort, disabled, allowed, onChange }: Eff
       <Menu.Trigger asChild disabled={disabled}>
         <button
           type="button"
-          className="flex h-7 items-center gap-1 rounded-lg px-2 text-[12.5px] text-fg-muted enabled:hover:bg-subtle disabled:opacity-60"
+          className="compose-chip effort-chip" title="How much reasoning the model uses"
           aria-label={`Reasoning effort: ${selected?.value || "default"}`}
         >
           {selected?.label ?? "Effort"}
@@ -31,6 +31,7 @@ export function EffortPicker({ model, effort, disabled, allowed, onChange }: Eff
       </Menu.Trigger>
       <Menu.Content align="start">
         <Menu.Label>Reasoning effort</Menu.Label>
+        <p className="max-w-60 px-2.5 pb-2 text-xs leading-relaxed text-fg-muted">More effort can help with complex tasks. It can also take longer and use more of your allowance.</p>
         {efforts.map(({ value, label }) => (
           <Menu.Item key={value} disabled={disabled} onSelect={() => onChange(value || null)} hint={value === (selected?.value ?? "") ? "✓" : undefined}>
             {label}

@@ -4,8 +4,9 @@ import clsx from "clsx";
 import { Tabs } from "radix-ui";
 import { X } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
+import { GlassPanel } from "@/components/glass";
 import { IconButton } from "@/components/ui";
-import { ChangesTab } from "@/features/session/panel/changes-tab";
+import { ChangesTab, type ShipProps } from "@/features/session/panel/changes-tab";
 import { ContextTab } from "@/features/session/panel/context-tab";
 import { PlanTab, TasksTab, TodosTab } from "@/features/session/panel/other-tabs";
 import { useStoredValue, writeStorage } from "@/lib/client-values";
@@ -22,10 +23,10 @@ function Count({ children, tone }: { children: ReactNode; tone?: "warn" }) {
 }
 
 /** What happened in the session at a glance: changes, context, plans, subagents (and todos). */
-export function SessionPanel({ s, cwd, onClose }: { s: SessionState; cwd: string | null; onClose(): void }) {
+export function SessionPanel({ s, cwd, onClose, ...ship }: { s: SessionState; cwd: string | null; onClose(): void } & ShipProps) {
   const running = s.runState === "running" || s.runState === "awaiting_input" || s.runState === "starting";
   // Without the streaming draft: the panel updates per finished message, not per streamed token.
-  const items = useMemo(() => buildBaseItems(s.records, s.order, running).items, [s.records, s.order, running]);
+  const items = useMemo(() => buildBaseItems(s.records, s.order, running, s.pending).items, [s.records, s.order, running, s.pending]);
   const calls = useMemo(() => toolCalls(items), [items]);
   const turns = useMemo(() => userTurns(items), [items]);
   const changes = useMemo(() => deriveChanges(calls), [calls]);
@@ -57,15 +58,16 @@ export function SessionPanel({ s, cwd, onClose }: { s: SessionState; cwd: string
         setPicked(true);
         writeStorage(TAB_KEY, v);
       }}
-      className="glass-pane flex h-full min-h-0 flex-col"
+      className="@container/details flex h-full min-h-0 flex-col"
     >
-      <div className="flex h-10 shrink-0 items-center gap-1 border-b border-edge pl-1.5 pr-1">
-        <Tabs.List aria-label="Session details" className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
+      <div className="flex min-h-0 max-h-[55%] shrink-0 items-start gap-1 overflow-y-auto px-2 py-2 short:py-1">
+        <Tabs.List aria-label="Session details" className="liquid flex min-w-0 flex-1 flex-wrap items-center gap-0.5 rounded-[1.25rem] p-1">
+          <GlassPanel />
           {tabs.map((t) => (
             <Tabs.Trigger
               key={t.id}
               value={t.id}
-              className="flex h-7 shrink-0 items-center rounded-control px-2.5 text-[13px] text-fg-muted outline-none transition-colors hover:text-fg focus-visible:ring-2 focus-visible:ring-accent data-[state=active]:bg-press data-[state=active]:text-fg pointer-coarse:h-9"
+              className="flex min-h-8 min-w-0 grow items-center justify-center rounded-full px-2 text-[.79rem] @max-[20rem]/details:basis-[45%] @max-[20rem]/details:px-1 font-medium text-fg-muted outline-none transition-colors hover:text-fg focus-visible:ring-2 focus-visible:ring-accent data-[state=active]:bg-press data-[state=active]:font-semibold data-[state=active]:text-fg pointer-coarse:min-h-11"
             >
               {t.label}
               {t.badge}
@@ -77,7 +79,7 @@ export function SessionPanel({ s, cwd, onClose }: { s: SessionState; cwd: string
         </IconButton>
       </div>
       <Tabs.Content value="changes" className={content}>
-        <ChangesTab sessionId={s.id} changes={changes} turns={turns} cwd={cwd} live={s.live} idle={!running} hasMore={s.hasMore} />
+        <ChangesTab {...ship} sessionId={s.id} changes={changes} turns={turns} cwd={cwd} live={s.live} idle={!running} hasMore={s.hasMore} />
       </Tabs.Content>
       <Tabs.Content value="context" className={content}>
         <ContextTab sessionId={s.id} live={s.live} refreshKey={`${turns.length}:${running}`} />

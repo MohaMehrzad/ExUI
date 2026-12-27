@@ -9,6 +9,7 @@ import { Badge, ConfirmDialog, ErrorBox, ListRow, PageHeader, Section, SkeletonR
 import { Dialog, EmptyState, IconButton, Menu } from "@/components/ui";
 import { api } from "@/lib/api";
 import { runAction, useBackground } from "@/lib/control/queries";
+import { useCan } from "@/lib/store";
 import { basename, timeAgo } from "@/lib/format";
 
 interface BgSession {
@@ -36,6 +37,8 @@ function statusOf(s: BgSession): { tone: "ok" | "accent" | "neutral" | "danger";
 export default function Background() {
   const qc = useQueryClient();
   const router = useRouter();
+  const canConfigure = useCan("configure");
+  const canStop = useCan("stop");
   const { data, isLoading, error, refetch } = useBackground();
   const [logs, setLogs] = useState<{ s: BgSession; text: string | null } | null>(null);
   const [removing, setRemoving] = useState<BgSession | null>(null);
@@ -44,7 +47,10 @@ export default function Background() {
   const terminals = sessions.filter((s) => s.kind === "interactive");
 
   const act = async (s: BgSession, action: "stop" | "remove", done: string) => {
-    await runAction(`Couldn't ${action} ${s.name ?? s.id}`, () => api.post(`/api/control/background/${encodeURIComponent(s.id)}/${action}`), done);
+    const url = action === "stop" && s.kind === "live"
+      ? `/api/sessions/${encodeURIComponent(s.sessionId ?? s.id)}/stop`
+      : `/api/control/background/${encodeURIComponent(s.id)}/${action}`;
+    await runAction(`Couldn't ${action} ${s.name ?? s.id}`, () => api.post(url), done);
     await qc.invalidateQueries({ queryKey: ["control", "background"] });
   };
 
@@ -84,13 +90,17 @@ export default function Background() {
                   >
                     Show output
                   </Menu.Item>
-                  {statusOf(s).text !== "Finished" && (
+                  {canStop && (s.kind === "live" || canConfigure) && statusOf(s).text !== "Finished" && (
                     <Menu.Item onSelect={() => act(s, "stop", `${s.name ?? s.id} stopped`)}>Stop</Menu.Item>
                   )}
-                  <Menu.Separator />
-                  <Menu.Item danger onSelect={() => setRemoving(s)}>
-                    Remove…
-                  </Menu.Item>
+                  {canConfigure && (
+                    <>
+                      <Menu.Separator />
+                      <Menu.Item danger onSelect={() => setRemoving(s)}>
+                        Remove…
+                      </Menu.Item>
+                    </>
+                  )}
                 </>
               )}
             </Menu.Content>

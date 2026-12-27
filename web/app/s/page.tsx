@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { GlassPanel } from "@/components/glass";
 import { SessionWorkspace } from "@/components/layout/session-workspace";
 import { AppShell } from "@/components/shell/app-shell";
 import { useShortcut } from "@/components/shell/shortcuts";
@@ -28,31 +29,32 @@ import { ErrorBoundary } from "@/components/error-boundary";
 import { HeaderSlot, usePageHeader } from "@/components/shell/header-slot";
 import { Button, Dialog, IconButton, Menu, StatusDot, Tooltip } from "@/components/ui";
 import { Transcript } from "@/features/chat/transcript";
-import { TranscriptActionsContext } from "@/features/chat/transcript-actions";
+import { createBranchEdits, TranscriptActionsContext } from "@/features/chat/transcript-actions";
 import { Composer, SubmitCancelled } from "@/features/composer/composer";
 import { TrustDialog } from "@/features/folders/folder-picker";
 import { BypassDialog } from "@/features/session/bypass-dialog";
 import { EffortPicker } from "@/features/session/effort-picker";
 import { TeamPicker } from "@/features/session/agent-team";
 import { TeamProgress } from "@/features/session/team-report";
-import { useComposerModel } from "@/lib/composer-model";
+import { changesModel, useComposerModel } from "@/lib/composer-model";
 import { InputCards } from "@/features/session/input-cards";
 import { SessionPanel } from "@/features/session/panel/session-panel";
 import { ReadingMenu } from "@/features/session/reading-menu";
 import { TerminalPanel } from "@/features/terminal/terminal-panel";
-import { ApiError, api, qs } from "@/lib/api";
+import { ApiError, api, qs, uncertainWrite } from "@/lib/api";
 import { modelFor } from "@/lib/codex";
 import { useModels } from "@/lib/control/queries";
 import { basename, formatCost } from "@/lib/format";
 import { useWorkspaces } from "@/lib/queries";
-import { cancelQueued, dismiss, interrupt, isUntrustedFolder, sendMessage, setEffort, setMode, setModel, useSessionController } from "@/lib/session-controller";
+import { cancelQueued, dismiss, forgetDelivery, interrupt, isUntrustedFolder, sendMessage, setEffort, setMode, setModel, useSessionController } from "@/lib/session-controller";
 import { useShapeLayout } from "@/lib/layout";
 import { useScreenShape } from "@/lib/screen";
 import { addOptimistic, emptySession, withNotice } from "@/lib/session-reducer";
+import { useCopyValue } from "@/components/copy-value";
 import { errorMessage } from "@/lib/toast";
 import { signalFor } from "@/lib/signal";
 import { markViewed, useApp, useCan, useSessionSettled, useSessions } from "@/lib/store";
-import type { ExportedSession, GitStatus, PtyInfo, SessionDetail, StartedSession } from "@/lib/types";
+import type { ExportedSession, GitStatus, ImageInput, PtyInfo, SessionDetail, StartedSession } from "@/lib/types";
 
 function useDetail(id: string) {
   return useQuery({
@@ -67,7 +69,7 @@ function StateLabel({ state }: { state: string }) {
     state === "running" ? "Working" : state === "awaiting_input" ? "Needs you" : state === "starting" ? "Starting" : state === "idle" ? "Live" : state === "stopping" ? "Stopping" : "";
   if (!label) return null;
   return (
-    <span className="flex shrink-0 items-center gap-1.5 text-[12px] text-fg-muted">
+    <span className="flex shrink-0 items-center gap-1.5 px-1.5 py-1 text-xs text-fg-muted max-sm:px-0">
       <StatusDot state={state as never} />
       <span className="max-sm:hidden">{label}</span>
     </span>
@@ -105,12 +107,12 @@ function Title({ id, title, editing, setEditing }: { id: string; title: string; 
           }
         }}
         aria-label="Session title"
-        className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-surface px-2 text-[14px] font-medium outline-none"
+        className="h-9 min-w-0 flex-1 rounded-control border border-accent bg-surface px-3 text-sm font-medium outline-none pointer-coarse:text-base"
       />
     );
   }
   return (
-    <button type="button" onClick={() => setEditing(true)} className="min-w-0 truncate rounded-md px-1 text-left text-[14px] font-medium hover:bg-hover" title="Rename">
+    <button type="button" onClick={() => setEditing(true)} className="min-h-9 min-w-0 truncate rounded-control px-1.5 text-left text-[.925rem] font-semibold tracking-[-.025em] hover:bg-hover pointer-coarse:min-h-11" title="Rename">
       {title}
     </button>
   );
@@ -170,17 +172,32 @@ function SessionView({ id }: { id: string }) {
     }
   });
   const [termError, setTermError] = useState<string | null>(null);
+  const sessionCode = useCopyValue("Session ID", id);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmBypass, setConfirmBypass] = useState(false);
   const [renaming, setRenaming] = useState(false);
   // What the trust prompt does once the user trusts the folder (resume or fork).
   // `settle` answers a message waiting on this prompt (the composer keeps its text until then).
-  const [trustRetry, setTrustRetry] = useState<{ run(): Promise<void>; settle?(error?: unknown): void } | null>(null);
+  type TrustAction = { run(): Promise<void>; settle?(error?: unknown): void };
+  const trustOwner = useRef<TrustAction | null>(null);
+  const [trustRetry, showTrust] = useState<TrustAction | null>(null);
+  const setTrustRetry = (action: TrustAction | null) => {
+    if (action && trustOwner.current) {
+      const busy = new Error("A folder confirmation is already open. Finish it before trying another action.");
+      if (action.settle) action.settle(busy);
+      else reportError(busy);
+      return;
+    }
+    trustOwner.current = action;
+    showTrust(action);
+  };
+  const [edits] = useState(createBranchEdits);
   const [trusting, setTrusting] = useState(false);
   const canChat = useCan("chat");
   const canStop = useCan("stop");
   const canMode = useCan("session_mode");
   const canTerminal = useCan("terminal");
+  const canOpenTerminal = canTerminal && !!detail && !detail.terminalUnavailable;
   const canDiscard = useCan("discard");
   const { data: git } = useQuery({
     queryKey: ["git", cwd],
@@ -207,11 +224,11 @@ function SessionView({ id }: { id: string }) {
   const { data: workspaces } = useWorkspaces();
   const project = workspaces?.some((w) => w.trusted && w.exists && w.path === cwd) ? cwd : null;
   const offline = s.loaded && !s.live && !external && !terminal;
-  const { data: catalog } = useModels(project, offline && canChat && canMode);
-  const models = offline && catalog?.models?.length ? catalog.models : s.capabilities?.models;
+  const hasCodex = !!detail && !detail.terminalUnavailable;
+  const { data: catalog, refetch } = useModels(project, hasCodex && (offline || s.live) && canChat && canMode);
+  const models = hasCodex && catalog?.models?.length ? catalog.models : s.capabilities?.models;
   const model = s.model ?? (offline ? detail?.summary?.model ?? catalog?.configuredModel : null);
-  const selectedModel = modelFor(models ?? [], model);
-  const pickerModel = useComposerModel(id, canMode && canChat, models, true, s.live ? model : undefined);
+  const pickerModel = useComposerModel(id, canMode && canChat, models, true, s.live ? model : undefined, hasCodex ? refetch : undefined);
   const { team, executor, selectTeam } = pickerModel;
   const teamControl = canChat && canMode && !external && !terminal ? (
     <TeamPicker scope="session" project={project} running={running} team={team} executor={executor.id}
@@ -219,9 +236,10 @@ function SessionView({ id }: { id: string }) {
       selectTeam={selectTeam} />
   ) : null;
   const nativeChoice = pickerModel.nativeSolo;
+  const selectedModel = modelFor(models ?? [], nativeChoice ?? model);
   const tuning = {
     model: nativeChoice ?? s.model ?? (s.effort ? selectedModel?.value ?? null : null),
-    effort: nativeChoice && model !== nativeChoice ? null : s.effort,
+    effort: offline && pickerModel.nativeEffort !== undefined ? pickerModel.nativeEffort : nativeChoice && model !== nativeChoice ? null : s.effort,
   };
   const launchOptions = { ...tuning, permissionMode: s.permissionMode, addDirs: [], name: null };
   const cost = s.lastResult?.totalCostUsd ?? detail?.summary?.costUsd ?? null;
@@ -244,7 +262,7 @@ function SessionView({ id }: { id: string }) {
 
   useShortcut("terminal", () => {
     if (!terminal) {
-      if (canTerminal && !external && !running) void openTerminal();
+      if (canOpenTerminal && !external && !running) void openTerminal();
     } else if (termHidden) {
       setTermHidden(false);
       focusSoon(TERMINAL_INPUT);
@@ -255,14 +273,43 @@ function SessionView({ id }: { id: string }) {
     }
   });
 
+  const submitMessage = async (text: string, images: ImageInput[], now: boolean, changes = false) => {
+    const route = pickerModel.forTurn(text, images.length > 0);
+    const chosen = changes ? changesModel(route) : route;
+    const send = (trustFolder: boolean) => sendMessage(id, { text, images }, { now, options: launchOptions, trustFolder, team: chosen });
+    try {
+      await send(false);
+    } catch (e) {
+      if (!isUntrustedFolder(e)) throw e;
+      await new Promise<void>((resolve, reject) => setTrustRetry({
+        run: () => send(true),
+        settle: (error) => error === undefined ? resolve() : reject(error),
+      }));
+    }
+  };
+
+  const createBranch = async (body: object) => {
+    try {
+      const branch = await api.post<StartedSession>(`/api/sessions/${id}/fork`, body);
+      if (!branch?.sessionId) throw new Error("Missing branch ID");
+      return branch;
+    } catch (error) {
+      if (!uncertainWrite(error)) throw error;
+      void qc.invalidateQueries({ queryKey: ["sessions"] });
+      const failure = new Error("ExUI couldn’t confirm the branch. It may already be running. Check your sessions before retrying.", { cause: error });
+      if ("at" in body) reportError(failure);
+      throw failure;
+    }
+  };
+
   const fork = async (trustFolder = false) => {
     try {
-      const r = await api.post<StartedSession>(`/api/sessions/${id}/fork`, { trustFolder, options: tuning });
+      const r = await createBranch({ trustFolder, options: launchOptions });
       pickerModel.inherit(r.sessionId);
       qc.invalidateQueries({ queryKey: ["sessions"] });
       router.push(`/s?id=${r.sessionId}`);
     } catch (e) {
-      if (isUntrustedFolder(e)) {
+      if (!trustFolder && isUntrustedFolder(e)) {
         setTrustRetry({ run: () => fork(true) });
         return;
       }
@@ -290,7 +337,7 @@ function SessionView({ id }: { id: string }) {
     const chosen = pickerModel.forTurn(text);
     const run = async (trustFolder: boolean) => {
       // Codex forks immediately before the selected turn, including the first turn.
-      const r = await api.post<StartedSession>(`/api/sessions/${id}/fork`, { at: uuid, text, options: launchOptions, trustFolder, team: chosen });
+      const r = await createBranch({ at: uuid, text, options: launchOptions, trustFolder, team: chosen });
       pickerModel.inherit(r.sessionId);
       if (r.messageUuid) useSessions.getState().update(r.sessionId, (st) => addOptimistic(st, r.messageUuid!, text, []));
       qc.invalidateQueries({ queryKey: ["sessions"] });
@@ -313,8 +360,8 @@ function SessionView({ id }: { id: string }) {
   const canEditMessages = canChat && !external && !!cwd;
   const teamSessionId = canChat && canMode ? id : undefined;
   const transcriptActions = useMemo(
-    () => ({ teamSessionId, editMessage: canEditMessages ? (uuid: string, text: string) => editLatest.current(uuid, text) : undefined }),
-    [canEditMessages, teamSessionId],
+    () => ({ teamSessionId, edits, editMessage: canEditMessages ? (uuid: string, text: string) => editLatest.current(uuid, text) : undefined }),
+    [canEditMessages, teamSessionId, edits],
   );
 
   const changeMode = (mode: string) => {
@@ -322,24 +369,27 @@ function SessionView({ id }: { id: string }) {
       setConfirmBypass(true);
       return;
     }
-    setMode(id, mode).catch(reportError);
+    pickerModel.applySetting(() => setMode(id, mode)).catch(reportError);
   };
 
   const header = (
-    <div className="flex min-w-0 flex-1 items-center gap-2">
-      <Title id={id} title={title} editing={renaming} setEditing={canChat ? setRenaming : () => {}} />
-      <StateLabel state={s.runState} />
-      <div className="flex-1" />
+    <div className="session-heading flex min-w-0 flex-1 items-center gap-1 @xl/workspace:gap-2">
+      <div className="session-identity flex min-w-0 flex-1 items-center gap-1">
+        {canChat
+          ? <Title id={id} title={title} editing={renaming} setEditing={setRenaming} />
+          : <span className="min-w-0 truncate px-1.5 text-[.925rem] font-semibold tracking-[-.025em]">{title}</span>}
+        <StateLabel state={s.runState} />
+      </div>
       {cwd && (
         <Tooltip content={cwd}>
-          <span className="hidden max-w-[240px] items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-[12px] text-fg-muted @3xl/workspace:flex">
-            {basename(cwd)}
+          <span className="session-project hidden min-w-0 max-w-[220px] items-center gap-1 truncate px-1 py-1 text-xs text-fg-muted @3xl/workspace:flex">
+            <span className="truncate">{basename(cwd)}</span>
             {git?.branch && (
               <>
                 <GitBranch className="ml-1 size-3 shrink-0 text-fg-faint" aria-hidden />
                 <span className="truncate">{git.branch}</span>
                 {git.changed > 0 && (
-                  <span className="ml-0.5 rounded bg-hover px-1 tabular-nums text-fg-faint" title={`${git.changed} changed files`}>
+                  <span className="ml-0.5 shrink-0 px-1 tabular-nums text-fg-faint" title={`${git.changed} changed files`}>
                     {git.changed}
                   </span>
                 )}
@@ -348,89 +398,101 @@ function SessionView({ id }: { id: string }) {
           </span>
         </Tooltip>
       )}
-      {cost !== null && cost > 0 && <span className="hidden text-[12px] tabular-nums text-fg-faint @xl/workspace:inline">{formatCost(cost)}</span>}
-      <ReadingMenu className="hidden @xl/workspace:inline-flex" />
-      <IconButton label={panelOpen ? "Hide session panel" : "Show session panel"} active={panelOpen} onClick={() => setLayout({ dockOpen: !panelOpen })}>
-        {shape === "tall" || shape === "phone" ? <PanelBottom className="size-4" /> : <PanelRight className="size-4" />}
-      </IconButton>
-      {canTerminal &&
-        (terminal ? (
-          <IconButton label={termHidden ? "Show terminal" : "Hide terminal"} active={!termHidden} onClick={() => setTermHidden((h) => !h)}>
-            <SquareTerminal className="size-4" />
-          </IconButton>
-        ) : (
-          <IconButton label="Open in terminal" onClick={openTerminal} disabled={!!external || running}>
-            <SquareTerminal className="size-4" />
-          </IconButton>
-        ))}
-      <Menu.Root>
-        <Menu.Trigger asChild>
-          <IconButton label="Session actions">
-            <MoreHorizontal className="size-4" />
-          </IconButton>
-        </Menu.Trigger>
-        <Menu.Content>
-          <Menu.Item icon={<Pencil />} onSelect={() => setTimeout(() => setRenaming(true), 0)} disabled={!canChat}>
-            Rename
-          </Menu.Item>
-          <Menu.Item icon={<GitFork />} onSelect={() => void fork()} disabled={!detail?.summary || !canChat}>
-            Fork conversation
-          </Menu.Item>
-          {canTerminal && !terminal && (
-            <Menu.Item icon={<TerminalSquare />} onSelect={openTerminal} disabled={!!external || running}>
-              Open in terminal
-            </Menu.Item>
-          )}
-          <Menu.Item icon={<FileDown />} onSelect={() => void exportMarkdown()} disabled={!detail?.summary}>
-            Export as Markdown
-          </Menu.Item>
-          <Menu.Item icon={<Copy />} onSelect={() => navigator.clipboard?.writeText(id)}>
-            Copy session ID
-          </Menu.Item>
-          {s.live && canStop && (
-            <Menu.Item icon={<Square />} onSelect={() => api.post(`/api/sessions/${id}/stop`).catch(reportError)}>
-              Stop process
-            </Menu.Item>
-          )}
-          <Menu.Separator />
-          {detail?.summary?.archived ? (
-            <Menu.Item
-              icon={<ArchiveRestore />}
-              disabled={!canChat}
-              onSelect={async () => {
-                try {
-                  await api.patch(`/api/sessions/${id}`, { archived: false });
-                  qc.invalidateQueries({ queryKey: ["sessions"] });
-                  qc.invalidateQueries({ queryKey: ["session", id] });
-                } catch (e) {
-                  reportError(e);
-                }
-              }}
-            >
-              Unarchive
-            </Menu.Item>
+      {cost !== null && cost > 0 && <span className="hidden shrink-0 text-[12px] tabular-nums text-fg-faint @xl/workspace:inline">{formatCost(cost)}</span>}
+      <div role="group" aria-label="Session tools" className="liquid flex shrink-0 items-center rounded-full p-0.5">
+        <GlassPanel />
+        <div className="hidden @sm/workspace:flex"><ReadingMenu /></div>
+        <IconButton label={panelOpen ? "Hide session panel" : "Show session panel"} active={panelOpen} onClick={() => setLayout({ dockOpen: !panelOpen })}>
+          {shape === "tall" || shape === "phone" ? <PanelBottom className="size-4" /> : <PanelRight className="size-4" />}
+        </IconButton>
+        {canTerminal && (terminal || canOpenTerminal) &&
+          (terminal ? (
+            <IconButton label={termHidden ? "Show terminal" : "Hide terminal"} active={!termHidden} onClick={() => setTermHidden((h) => !h)}>
+              <SquareTerminal className="size-4" />
+            </IconButton>
           ) : (
-            <Menu.Item
-              icon={<Archive />}
-              disabled={!canChat}
-              onSelect={async () => {
-                try {
-                  await api.patch(`/api/sessions/${id}`, { archived: true });
-                  qc.invalidateQueries({ queryKey: ["sessions"] });
-                  router.push("/");
-                } catch (e) {
-                  reportError(e);
-                }
-              }}
-            >
-              Archive
+            <div className="hidden @xl/workspace:flex">
+              <IconButton label="Open in terminal" onClick={openTerminal} disabled={!!external || running}>
+                <SquareTerminal className="size-4" />
+              </IconButton>
+            </div>
+          ))}
+        <Menu.Root>
+          <Menu.Trigger asChild>
+            <IconButton label="Session actions">
+              <MoreHorizontal className="size-4" />
+            </IconButton>
+          </Menu.Trigger>
+          <Menu.Content>
+            {canChat && (
+              <>
+                <Menu.Item icon={<Pencil />} onSelect={() => setTimeout(() => setRenaming(true), 0)}>
+                  Rename
+                </Menu.Item>
+                <Menu.Item icon={<GitFork />} onSelect={() => void fork()} disabled={!detail?.summary}>
+                  Fork conversation
+                </Menu.Item>
+              </>
+            )}
+            {canTerminal && !terminal && detail?.terminalUnavailable && (
+              <Menu.Item disabled icon={<TerminalSquare />}>{detail.terminalUnavailable}</Menu.Item>
+            )}
+            {canOpenTerminal && !terminal && (
+              <Menu.Item icon={<TerminalSquare />} onSelect={openTerminal} disabled={!!external || running}>
+                Open in terminal
+              </Menu.Item>
+            )}
+            <Menu.Item icon={<FileDown />} onSelect={() => void exportMarkdown()} disabled={!detail?.summary}>
+              Export as Markdown
             </Menu.Item>
-          )}
-          <Menu.Item icon={<Trash2 />} danger onSelect={() => setConfirmDelete(true)} disabled={s.live || !!external || !canDiscard}>
-            Move to Trash…
-          </Menu.Item>
-        </Menu.Content>
-      </Menu.Root>
+            <Menu.Item icon={<Copy />} onSelect={sessionCode.copy}>
+              Copy session ID
+            </Menu.Item>
+            {s.live && canStop && (
+              <Menu.Item icon={<Square />} onSelect={() => api.post(`/api/sessions/${id}/stop`).catch(reportError)}>
+                Stop process
+              </Menu.Item>
+            )}
+            {(canChat || canDiscard) && <Menu.Separator />}
+            {canChat && (detail?.summary?.archived ? (
+              <Menu.Item
+                icon={<ArchiveRestore />}
+                onSelect={async () => {
+                  try {
+                    await api.patch(`/api/sessions/${id}`, { archived: false });
+                    qc.invalidateQueries({ queryKey: ["sessions"] });
+                    qc.invalidateQueries({ queryKey: ["session", id] });
+                  } catch (e) {
+                    reportError(e);
+                  }
+                }}
+              >
+                Unarchive
+              </Menu.Item>
+            ) : (
+              <Menu.Item
+                icon={<Archive />}
+                onSelect={async () => {
+                  try {
+                    await api.patch(`/api/sessions/${id}`, { archived: true });
+                    qc.invalidateQueries({ queryKey: ["sessions"] });
+                    router.push("/");
+                  } catch (e) {
+                    reportError(e);
+                  }
+                }}
+              >
+                Archive
+              </Menu.Item>
+            ))}
+            {canDiscard && (
+              <Menu.Item icon={<Trash2 />} danger onSelect={() => setConfirmDelete(true)} disabled={s.live || !!external}>
+                Move to Trash…
+              </Menu.Item>
+            )}
+          </Menu.Content>
+        </Menu.Root>
+      </div>
     </div>
   );
 
@@ -445,13 +507,16 @@ function SessionView({ id }: { id: string }) {
         panel={
           panelOpen ? (
             <ErrorBoundary what="The session panel">
-              <SessionPanel s={s} cwd={cwd} onClose={() => setLayout({ dockOpen: false })} />
+              <SessionPanel s={s} cwd={cwd}
+                onShip={canChat && !external && !terminal && s.loaded ? (text) => submitMessage(text, [], false, true) : undefined}
+                executor={!pickerModel.native} onClose={() => setLayout({ dockOpen: false })} />
             </ErrorBoundary>
           ) : null
         }
         terminal={
-          terminal ? (
+          terminal && canTerminal ? (
             <TerminalPanel
+              key={terminal.id}
               ptyId={terminal.id}
               title="Codex"
               subtitle={basename(cwd)}
@@ -462,7 +527,7 @@ function SessionView({ id }: { id: string }) {
                 qc.setQueryData<SessionDetail>(["session", id], (old) =>
                   old?.terminal?.id === terminal.id ? { ...old, terminal: null } : old,
                 );
-                setTerminal(null);
+                setTerminal((current) => current?.id === terminal.id ? null : current);
                 setTermHidden(false);
                 qc.invalidateQueries({ queryKey: ["session", id] });
               }}
@@ -479,7 +544,7 @@ function SessionView({ id }: { id: string }) {
               <div className="mx-auto mb-2 mt-2 w-full max-w-(--prose-col) px-4">
                 <div className="glass-pane flex items-center gap-3 rounded-well border border-edge px-4 py-2.5 text-[13px]">
                   <TerminalSquare className="size-4 shrink-0 text-fg-muted" aria-hidden />
-                  <span className="flex-1">This session is running in another window (your terminal). You can read it here; fork it to continue in ExUI.</span>
+                  <span className="flex-1">This session is running in a terminal.{canChat && " Fork it to continue in ExUI."}</span>
                   {canChat && (
                     <Button size="sm" onClick={() => void fork()}>
                       Fork
@@ -498,7 +563,7 @@ function SessionView({ id }: { id: string }) {
                 <div className="rounded-well border border-danger/30 bg-danger-soft px-4 py-3 text-[13px]">
                   <p className="font-medium text-danger">Codex stopped unexpectedly{s.exit.code !== null ? ` (exit code ${s.exit.code})` : ""}.</p>
                   {s.exit.stderrTail && <pre className="code-text mt-2 max-h-32 overflow-auto whitespace-pre-wrap text-fg-muted">{s.exit.stderrTail.slice(-2000)}</pre>}
-                  <p className="mt-2 text-fg-muted">Send a message to resume where it left off.</p>
+                  {canChat && <p className="mt-2 text-fg-muted">Send a message to resume where it left off.</p>}
                 </div>
               </div>
             )}
@@ -508,58 +573,41 @@ function SessionView({ id }: { id: string }) {
             <Composer
               cwd={cwd}
               running={running}
-              disabled={!!external || !!terminal || !canChat}
+              disabled={!!external || !!terminal}
               disabledReason={
-                !canChat
-                  ? "View only: this device can't send messages."
-                  : terminal
-                    ? termHidden
-                      ? "This session is open in the terminal (hidden). Show or close the terminal to chat here."
-                      : "This session is open in the terminal. Close the terminal to chat here."
-                    : "Running in another window — fork to continue here."
+                terminal
+                  ? termHidden
+                    ? "This session is open in the terminal (hidden). Show or close the terminal to chat here."
+                    : "This session is open in the terminal. Close the terminal to chat here."
+                  : "Running in another window — fork to continue here."
               }
               commands={commands}
               teamBar={team ? teamControl : null}
               activeTeamPhase={s.team?.finishedAt === null ? s.team.phase : null}
-              leading={
-                <>
-                  {!team && teamControl}
-                  <EffortPicker
-                    model={pickerModel.native ? selectedModel : executor.model}
-                    effort={pickerModel.native ? s.effort : executor.effort}
-                    allowed={pickerModel.menu?.levels}
-                    disabled={!s.loaded || !canMode || !canChat || !!external || !!terminal || (!team && running) || s.runState === "stopping"}
-                    onChange={pickerModel.native ? (effort) => setEffort(id, effort).catch(reportError) : executor.tune}
-                  />
-                </>
+              tools={!team && teamControl}
+              effortPicker={
+                <EffortPicker
+                  model={pickerModel.native ? selectedModel : executor.model}
+                  effort={pickerModel.native ? tuning.effort : executor.effort}
+                  allowed={pickerModel.menu?.levels}
+                  disabled={!s.loaded || !canMode || !canChat || !!external || !!terminal || (!team && running) || s.runState === "stopping"}
+                  onChange={pickerModel.native ? (effort) => pickerModel.tuneNative(selectedModel?.value, effort, () => setEffort(id, effort, selectedModel?.value)).catch(reportError) : executor.tune}
+                />
               }
               models={pickerModel.models}
-              model={pickerModel.combined ? executor.id : s.model ?? selectedModel?.value}
+              model={pickerModel.combined ? executor.id : nativeChoice ?? s.model ?? selectedModel?.value}
               executorMenu={pickerModel.menu}
+              changingSettings={pickerModel.changingSettings}
               permissionMode={s.permissionMode}
               queue={s.queue}
+              recovery={s.deliveries.filter((d) => d.state === "cancelled" || d.state === "unknown")}
+              forgetRecovery={(uuid) => forgetDelivery(id, uuid)}
               suggestion={s.suggestion}
               autoFocus
               draftKey={`s:${id}`}
-              onSubmit={async (text, images, { now }) => {
-                const options = s.live ? undefined : launchOptions;
-                const chosen = pickerModel.forTurn(text, images.length > 0);
-                try {
-                  await sendMessage(id, { text, images }, { now, options, team: chosen });
-                } catch (e) {
-                  if (!isUntrustedFolder(e)) throw e;
-                  // Resuming starts Codex in the folder again: ask first. The message stays in the
-                  // box until it is sent, and stays there if the prompt is closed.
-                  await new Promise<void>((resolve, reject) =>
-                    setTrustRetry({
-                      run: () => sendMessage(id, { text, images }, { now, options, trustFolder: true, team: chosen }),
-                      settle: (error) => (error === undefined ? resolve() : reject(error)),
-                    }),
-                  );
-                }
-              }}
+              onSubmit={(text, images, { now }) => submitMessage(text, images, now)}
               onInterrupt={canStop ? () => interrupt(id) : undefined}
-              onModeChange={canStop || canMode ? changeMode : undefined}
+              onModeChange={canMode || (canStop && s.live && !external && !terminal) ? changeMode : undefined}
               onModelChange={canMode && canChat && !external && !terminal ? (m) => pickerModel.choose(m, (value) => setModel(id, value)).catch(reportError) : undefined}
               onCancelQueued={canStop ? (uuid) => cancelQueued(id, uuid).catch(reportError) : undefined}
             />
@@ -571,6 +619,7 @@ function SessionView({ id }: { id: string }) {
           </>
         }
       />
+      {sessionCode.dialog}
       <Dialog
         open={confirmDelete}
         onOpenChange={setConfirmDelete}
@@ -601,12 +650,12 @@ function SessionView({ id }: { id: string }) {
         open={!!trustRetry}
         busy={trusting}
         onOpenChange={(o) => {
-          if (o) return;
+          if (o || trusting) return;
           trustRetry?.settle?.(new SubmitCancelled());
           setTrustRetry(null);
         }}
         onTrust={async () => {
-          if (!trustRetry) return;
+          if (!trustRetry || trusting) return;
           setTrusting(true);
           try {
             await trustRetry.run();
@@ -624,7 +673,7 @@ function SessionView({ id }: { id: string }) {
       <BypassDialog
         open={confirmBypass}
         onOpenChange={setConfirmBypass}
-        onConfirm={() => setMode(id, "bypassPermissions").catch(reportError)}
+        onConfirm={() => pickerModel.applySetting(() => setMode(id, "bypassPermissions")).catch(reportError)}
       />
     </AppShellFrame>
   );

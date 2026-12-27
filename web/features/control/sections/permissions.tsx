@@ -3,7 +3,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus, ShieldCheck } from "lucide-react";
 import { useState } from "react";
-import { ErrorBox, Field, Notice, PageHeader, Row, Section, Segmented, SkeletonRows, TagInput, TextInput, Toggle } from "@/components/control/kit";
+import { ErrorBox, Field, Notice, PageHeader, Row, Section, Segmented, SkeletonRows, TagInput, TextInput } from "@/components/control/kit";
 import { Button, Dialog } from "@/components/ui";
 import { api } from "@/lib/api";
 import { prefixRule, type Decision } from "@/lib/codex-resources";
@@ -41,7 +41,7 @@ function RuleBuilder({ project, target }: { project: string | null; target: Scop
           label: "Undo",
           run: async () => {
             try {
-              await saveResource(qc, saved.path, saved.hash, "# No active rules.\n");
+              await saveResource(qc, saved.path, saved.hash, "# No active rules.\n", project);
               toast.info("Rule removed");
             } catch (e) {
               toast.error("Couldn't undo", errorMessage(e));
@@ -90,15 +90,24 @@ function RuleBuilder({ project, target }: { project: string | null; target: Scop
 function Access({ ed }: { ed: SettingsEditor }) {
   const roots = ["sandbox_workspace_write", "writable_roots"];
   const network = ["sandbox_workspace_write", "network_access"];
+  const configured = ed.own<boolean>(network);
+  const active = ed.get<boolean>(network);
+  const networkNote = typeof active === "boolean" && configured !== active
+    ? ` Network access is ${active ? "on" : "off"} ${ed.project ? "for this project" : "in Codex"}.` : "";
   return (
     <>
       <Section title="Codex defaults" description="The terminal uses these settings. ExUI chat uses the mode you select in the message box for each session.">
         <SettingSelect ed={ed} name="sandbox_mode" label="Sandbox" choices={{ "read-only": "Read-only", "workspace-write": "Workspace write", "danger-full-access": "Full access" }} description="Full access removes sandbox restrictions for files and commands." />
-        <SettingSelect ed={ed} name="approval_policy" label="Ask for approval" choices={{ untrusted: "Untrusted commands", "on-request": "When requested", never: "Never" }} description="Never denies escalation. Combined with full access it allows commands to run without sandbox limits or prompts." />
+        <SettingSelect ed={ed} name="approval_policy" label="Ask for approval" choices={{ untrusted: "Untrusted commands", "on-request": "When requested", never: "Never" }} description="With Never, Codex can’t ask for extra access. Combining Never and Full access lets commands run without sandbox restrictions or approval prompts." />
       </Section>
       <Section title="Workspace write">
-        <Row title="Network access" description="Let sandboxed commands connect to the network." source={ed.chip(network)}>
-          <Toggle label="Network access" checked={ed.get<boolean>(network) === true} disabled={ed.locked(network) || ed.saving} onChange={(v) => ed.set(network, v, "Network access saved")} />
+        <Row title="Network access" description={"Let sandboxed commands connect to the network." + networkNote} source={ed.chip(network)}>
+          <Segmented label="Network access"
+            value={configured === true ? "on" : configured === false ? "off" : "inherit"}
+            options={[{ value: "inherit", label: ed.target === "project" ? "Inherit" : "Default" }, { value: "off", label: "Off" }, { value: "on", label: "On" }]}
+            disabled={ed.locked(network) || ed.saving}
+            onChange={(v) => v === "inherit" ? ed.remove(network, "Network access reset") : ed.set(network, v === "on", "Network access saved")}
+          />
         </Row>
         <Row title="Additional writable folders" stack description="Use absolute paths. These folders are writable in addition to the project." source={ed.chip(roots)}>
           <TagInput label="Additional writable folders" values={ed.own<string[]>(roots) ?? []} placeholder="/path/to/shared" onChange={(paths) => {

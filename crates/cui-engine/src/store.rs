@@ -96,7 +96,7 @@ CREATE TABLE attempts (
 ];
 
 /// Bump `INDEX_VERSION` whenever the parser or schema changes: the cache is then rebuilt.
-pub const INDEX_VERSION: i64 = 3;
+pub const INDEX_VERSION: i64 = 5;
 pub const INDEX_SCHEMA: &str = r#"
 CREATE TABLE files (
     path TEXT PRIMARY KEY,
@@ -126,6 +126,20 @@ CREATE TABLE sessions (
     forked_from TEXT,
     size INTEGER NOT NULL DEFAULT 0
 );
+-- Retain event-time dimensions. The latest session settings can change
+-- without incurring another token of usage.
+CREATE TABLE token_usage (
+    path TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    stamp TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    project TEXT NOT NULL,
+    model TEXT NOT NULL,
+    tokens INTEGER NOT NULL,
+    PRIMARY KEY(path,origin,stamp,total)
+) WITHOUT ROWID;
+CREATE INDEX token_usage_day ON token_usage(day);
 CREATE INDEX sessions_cwd ON sessions(cwd);
 CREATE INDEX sessions_updated ON sessions(updated_at DESC);
 -- What you and Codex wrote (prompts and replies, not tool output), for full-text search.

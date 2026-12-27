@@ -62,8 +62,92 @@ pub enum Subscription {
 struct EventLog {
     next_seq: u64,
     ring: VecDeque<EventFrame>,
+    /// References into the bounded event log, without duplicating message data.
+    records: VecDeque<EventFrame>,
+    signals: VecDeque<EventFrame>,
+    subagent_steps: VecDeque<(String, u32)>,
     bytes: usize,
     tx: broadcast::Sender<EventFrame>,
+}
+
+impl EventLog {
+    fn remember(&mut self, seq: u64, event: &SessionEvent, payload: &Arc<str>) {
+        match event {
+            SessionEvent::Cli { message }
+                if message["parent_tool_use_id"].is_null()
+                    && matches!(message["type"].as_str(), Some("user" | "assistant")) =>
+            {
+                self.records.push_back((seq, payload.clone()));
+            }
+            SessionEvent::Cli { message }
+                if matches!(message["type"].as_str(), Some("user" | "assistant")) =>
+            {
+                if let Some(id) = message["parent_tool_use_id"].as_str()
+                    && (1..=256).contains(&id.len())
+                {
+                    // Keep just the count. A quick worker can finish before the
+                    // browser's first snapshot, or well before it reconnects.
+                    let prior = self
+                        .subagent_steps
+                        .iter()
+                        .position(|(key, _)| key == id)
+                        .and_then(|i| self.subagent_steps.remove(i))
+                        .map_or(0, |(_, count)| count);
+                    self.subagent_steps
+                        .push_back((id.to_owned(), prior.saturating_add(1)));
+                    if self.subagent_steps.len() > 256 {
+                        self.subagent_steps.pop_front();
+                    }
+                }
+            }
+            SessionEvent::TurnResult { .. } | SessionEvent::Exited { .. } => self.records.clear(),
+            SessionEvent::Cli { message }
+                if message["type"] == "command_lifecycle"
+                    && matches!(message["state"].as_str(), Some("cancelled" | "started")) =>
+            {
+                self.signals.push_back((seq, payload.clone()));
+            }
+            SessionEvent::Notice { level, .. } if level != "debug" => {
+                self.signals.push_back((seq, payload.clone()));
+            }
+            _ => {}
+        }
+        let oldest = self.ring.front().map_or(self.next_seq, |f| f.0);
+        for queue in [&mut self.records, &mut self.signals] {
+            while queue.front().is_some_and(|f| f.0 < oldest) {
+                queue.pop_front();
+            }
+        }
+        while self.signals.len() > 64 {
+            self.signals.pop_front();
+        }
+    }
+
+    fn view(&self, mut snapshot: SessionSnapshot) -> (SessionSnapshot, Vec<EventFrame>) {
+        if !self.subagent_steps.is_empty() {
+            snapshot.subagent_steps = Some(self.subagent_steps.iter().cloned().collect());
+        }
+        (
+            snapshot,
+            self.records.iter().chain(&self.signals).cloned().collect(),
+        )
+    }
+}
+
+fn with_recent(mut snap: SessionSnapshot, frames: Vec<EventFrame>) -> SessionSnapshot {
+    // Parse outside the log lock so rendering a large completed tool cannot
+    // interrupt the actor's event publication.
+    snap.recent = Some(
+        frames
+            .iter()
+            .filter_map(|(seq, payload)| {
+                let mut event: Value = serde_json::from_str(payload).ok()?;
+                event["seq"] = json!(seq);
+                Some(event)
+            })
+            .collect(),
+    );
+    snap
 }
 
 pub(crate) struct Shared {
@@ -71,12 +155,41 @@ pub(crate) struct Shared {
     snapshot: Mutex<SessionSnapshot>,
     /// Accepted by the server but not yet visible in snapshot.queue.
     mailbox_sends: AtomicUsize,
+    pending_mode: AtomicBool,
+    /// Serializes acceptance, including reserved sends, with conditional shutdown.
+    activity: Mutex<u64>,
     bridge_busy: AtomicBool,
     subscribers: AtomicUsize,
     last_activity: AtomicI64,
 }
 
 impl Shared {
+    fn idle(&self, cutoff: Option<i64>) -> bool {
+        cutoff.is_none_or(|limit| {
+            self.subscribers.load(Ordering::Acquire) == 0
+                && self.last_activity.load(Ordering::Acquire) < limit
+        }) && self.snapshot.lock().is_ok_and(|s| {
+            self.mailbox_sends.load(Ordering::Acquire) == 0
+                && !self.bridge_busy.load(Ordering::Acquire)
+                && s.state == RunState::Idle
+                && s.turn_started_at.is_none()
+                && s.queue.is_empty()
+                && s.pending.is_empty()
+                && s.inflight.is_empty()
+        })
+    }
+
+    fn close_commands(&self, inbox: &mut mpsc::Receiver<Cmd>, check: Option<IdleCheck>) -> bool {
+        let activity = self.activity.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(check) = check
+            && (check.activity != *activity || !inbox.is_empty() || !self.idle(check.cutoff))
+        {
+            return false;
+        }
+        inbox.close();
+        true
+    }
+
     /// Mutates the snapshot and appends the event atomically (log lock → snapshot lock), so a
     /// resync snapshot always matches the log position it is paired with.
     fn emit(&self, event: SessionEvent, mutate: impl FnOnce(&mut SessionSnapshot)) {
@@ -103,6 +216,7 @@ impl Shared {
                 None => break,
             }
         }
+        log.remember(seq, &event, &payload);
         let _ = log.tx.send((seq, payload));
         self.last_activity.store(now_ms(), Ordering::Relaxed);
     }
@@ -125,6 +239,13 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct IdleCheck {
+    activity: u64,
+    // The idle reaper also needs an unwatched session older than its cutoff.
+    cutoff: Option<i64>,
+}
+
 enum Cmd {
     Send {
         uuid: String,
@@ -145,7 +266,8 @@ enum Cmd {
         reply: oneshot::Sender<Result<(), String>>,
     },
     Stop {
-        reply: oneshot::Sender<()>,
+        idle: Option<IdleCheck>,
+        reply: oneshot::Sender<bool>,
     },
 }
 
@@ -182,14 +304,14 @@ pub enum SessionError {
 
 impl LiveSession {
     pub(super) fn idle_for_update(&self) -> bool {
-        self.shared.snapshot.lock().is_ok_and(|s| {
-            self.shared.mailbox_sends.load(Ordering::Acquire) == 0
-                && !self.shared.bridge_busy.load(Ordering::Acquire)
-                && s.state == RunState::Idle
-                && s.turn_started_at.is_none()
-                && s.queue.is_empty()
-                && s.pending.is_empty()
-                && s.inflight.is_empty()
+        self.shared.idle(None)
+    }
+
+    pub(crate) fn idle_check(&self, cutoff: Option<i64>) -> Option<IdleCheck> {
+        let activity = self.shared.activity.lock().ok()?;
+        (!self.cmd.is_closed() && self.shared.idle(cutoff)).then_some(IdleCheck {
+            activity: *activity,
+            cutoff,
         })
     }
 
@@ -231,8 +353,46 @@ impl LiveSession {
         true
     }
 
+    pub(crate) fn standalone_agy(&self) -> bool {
+        self.native && !self.has_codex
+    }
+
+    /// Only hand off if no new work arrived while checking background activity.
+    pub async fn hand_off_to_terminal(&self) -> bool {
+        if self.standalone_agy() {
+            return false;
+        }
+        self.release_if_idle().await
+    }
+
+    pub async fn release_if_idle(&self) -> bool {
+        let Some(check) = self.idle_check(None) else {
+            return false;
+        };
+        self.stop_if_idle(check).await
+    }
+
     pub fn snapshot(&self) -> SessionSnapshot {
         self.shared.snapshot()
+    }
+
+    pub(super) fn cwd(&self) -> String {
+        self.shared
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cwd
+            .clone()
+    }
+
+    /// The ordinary snapshot is also used by status, idle and update checks.
+    /// Only a chat view needs the active turn's records.
+    pub fn view_snapshot(&self) -> SessionSnapshot {
+        let (snap, frames) = {
+            let log = self.shared.log.lock().unwrap_or_else(|p| p.into_inner());
+            log.view(self.shared.snapshot())
+        };
+        with_recent(snap, frames)
     }
 
     pub fn subscribers(&self) -> usize {
@@ -251,7 +411,35 @@ impl LiveSession {
         since: Option<u64>,
         epoch: Option<i64>,
     ) -> (Subscription, SubscriberGuard) {
-        self.shared.subscribers.fetch_add(1, Ordering::Relaxed);
+        self.subscribe_inner(since, epoch, false)
+    }
+
+    /// Transcript pages and event streams are separate reads. If events
+    /// arrived during the read, a view needs a new cut at the live tail.
+    /// Replaying the old prefix could append rows older than the page.
+    pub fn subscribe_view(
+        &self,
+        since: Option<u64>,
+        epoch: Option<i64>,
+    ) -> (Subscription, SubscriberGuard) {
+        self.subscribe_inner(since, epoch, true)
+    }
+
+    fn subscribe_inner(
+        &self,
+        since: Option<u64>,
+        epoch: Option<i64>,
+        view: bool,
+    ) -> (Subscription, SubscriberGuard) {
+        {
+            let mut generation = self
+                .shared
+                .activity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *generation = generation.wrapping_add(1);
+            self.shared.subscribers.fetch_add(1, Ordering::Release);
+        }
         let guard = SubscriberGuard(self.shared.clone());
         let log = self.shared.log.lock().unwrap_or_else(|p| p.into_inner());
         let rx = log.tx.subscribe();
@@ -259,7 +447,12 @@ impl LiveSession {
         let same_process = since == Some(0) || epoch == Some(self.epoch);
         let sub = match since {
             // Everything after `since` is still in the ring.
-            Some(s) if same_process && s + 1 >= oldest && s < log.next_seq => {
+            Some(s)
+                if same_process
+                    && s.saturating_add(1) >= oldest
+                    && s < log.next_seq
+                    && (!view || (epoch == Some(self.epoch) && s + 1 == log.next_seq)) =>
+            {
                 let backlog = log
                     .ring
                     .iter()
@@ -268,10 +461,17 @@ impl LiveSession {
                     .collect();
                 Subscription::Replay { backlog, rx }
             }
-            _ => Subscription::Resync {
-                snapshot: Box::new(self.shared.snapshot()),
-                rx,
-            },
+            _ => {
+                let (snapshot, frames) = log.view(self.shared.snapshot());
+                drop(log);
+                return (
+                    Subscription::Resync {
+                        snapshot: Box::new(with_recent(snapshot, frames)),
+                        rx,
+                    },
+                    guard,
+                );
+            }
         };
         drop(log);
         (sub, guard)
@@ -307,31 +507,64 @@ impl LiveSession {
                 .validate()
                 .map_err(|e| SessionError::Cli(e.to_string()))?;
         }
-        // Reserve before counting so cancelling a blocked send cannot leave
-        // behind a phantom message. The actor clears this after publishing it.
-        let permit = self.cmd.reserve().await.map_err(|_| SessionError::Exited)?;
-        self.shared.mailbox_sends.fetch_add(1, Ordering::Release);
-        permit.send(Cmd::Send {
+        self.submit(Cmd::Send {
             uuid,
             team,
             content,
             priority,
             preview,
-        });
+        })
+        .await
+    }
+
+    async fn submit(&self, cmd: Cmd) -> Result<(), SessionError> {
+        let permit = self.cmd.reserve().await.map_err(|_| SessionError::Exited)?;
+        let mut generation = self
+            .shared
+            .activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Closing an mpsc receiver does not invalidate outstanding permits.
+        if self.cmd.is_closed() {
+            return Err(SessionError::Exited);
+        }
+        if !matches!(&cmd, Cmd::Request {subtype,..}
+            if matches!(subtype.as_str(), "update_loaded_threads"|"update_thread_state"|"update_terminals"))
+        {
+            *generation = generation.wrapping_add(1);
+        }
+        // Standalone mode changes wait inside the actor. A prompt must
+        // not sit in that mailbox and silently inherit the previous mode.
+        if self.native
+            && !self.has_codex
+            && matches!(&cmd,Cmd::Request{subtype,..} if subtype=="set_permission_mode")
+            && self.shared.pending_mode.swap(true, Ordering::AcqRel)
+        {
+            return Err(SessionError::Cli(
+                "Wait for the current permission change.".into(),
+            ));
+        }
+        if matches!(cmd, Cmd::Send { .. }) {
+            if self.shared.pending_mode.load(Ordering::Acquire) {
+                return Err(SessionError::Cli(
+                    "Wait for the permission change before sending.".into(),
+                ));
+            }
+            self.shared.mailbox_sends.fetch_add(1, Ordering::Release);
+        }
+        permit.send(cmd);
         Ok(())
     }
 
     /// Sends a host control request (`interrupt`, `set_permission_mode`, …) and awaits the reply.
     pub async fn request(&self, subtype: &str, body: Value) -> Result<Value, SessionError> {
         let (tx, rx) = oneshot::channel();
-        self.cmd
-            .send(Cmd::Request {
-                subtype: subtype.to_owned(),
-                body,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| SessionError::Exited)?;
+        self.submit(Cmd::Request {
+            subtype: subtype.to_owned(),
+            body,
+            reply: tx,
+        })
+        .await?;
         match rx.await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) if e == "timeout" => Err(SessionError::Timeout),
@@ -348,15 +581,13 @@ impl LiveSession {
         by: Option<String>,
     ) -> Result<(), SessionError> {
         let (tx, rx) = oneshot::channel();
-        self.cmd
-            .send(Cmd::Answer {
-                id: id.to_owned(),
-                response,
-                by,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| SessionError::Exited)?;
+        self.submit(Cmd::Answer {
+            id: id.to_owned(),
+            response,
+            by,
+            reply: tx,
+        })
+        .await?;
         rx.await
             .map_err(|_| SessionError::Exited)?
             .map_err(SessionError::Cli)
@@ -365,9 +596,36 @@ impl LiveSession {
     /// Graceful stop: interrupt, close stdin, then terminate the process tree.
     pub async fn stop(&self) {
         let (tx, rx) = oneshot::channel();
-        if self.cmd.send(Cmd::Stop { reply: tx }).await.is_ok() {
+        if self
+            .cmd
+            .send(Cmd::Stop {
+                idle: None,
+                reply: tx,
+            })
+            .await
+            .is_ok()
+        {
             let _ = rx.await;
         }
+    }
+
+    /// Stop only the same actor, in the same idle interval observed by the caller.
+    pub(crate) async fn stop_if_idle(&self, check: IdleCheck) -> bool {
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(4), self.background_idle_for_update()).await,
+            Ok(true)
+        ) {
+            return false;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(Cmd::Stop {
+                idle: Some(check),
+                reply: tx,
+            })
+            .await
+            .is_ok()
+            && rx.await.unwrap_or(false)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -482,6 +740,9 @@ fn initial_shared(session_id: &str, cwd: &str, now: i64) -> Arc<Shared> {
         log: Mutex::new(EventLog {
             next_seq: 1,
             ring: VecDeque::new(),
+            records: VecDeque::new(),
+            signals: VecDeque::new(),
+            subagent_steps: VecDeque::new(),
             bytes: 0,
             tx,
         }),
@@ -496,6 +757,8 @@ fn initial_shared(session_id: &str, cwd: &str, now: i64) -> Arc<Shared> {
             pending: Vec::new(),
             queue: Vec::new(),
             inflight: Vec::new(),
+            recent: None,
+            subagent_steps: None,
             init: None,
             capabilities: None,
             cli_version: None,
@@ -506,6 +769,8 @@ fn initial_shared(session_id: &str, cwd: &str, now: i64) -> Arc<Shared> {
             exit: None,
         }),
         mailbox_sends: AtomicUsize::new(0),
+        pending_mode: AtomicBool::new(false),
+        activity: Mutex::new(0),
         bridge_busy: AtomicBool::new(false),
         subscribers: AtomicUsize::new(0),
         last_activity: AtomicI64::new(now),
@@ -558,6 +823,7 @@ pub(crate) fn start_actor(
         bridge,
         child,
         host_requests: HashMap::new(),
+        request_tokens: HashMap::new(),
         next_request: 0,
         turn_active: false,
         initialized: false,
@@ -591,11 +857,14 @@ struct Actor {
     bridge: Option<EngineBridge>,
     child: Option<Child>,
     host_requests: HashMap<String, (oneshot::Sender<Result<Value, String>>, tokio::time::Instant)>,
+    /// Raw provider IDs can repeat on later turns and after reconnection.
+    /// Only the fresh per-card token is accepted from a browser.
+    request_tokens: HashMap<String, String>,
     next_request: u64,
     turn_active: bool,
     initialized: bool,
     stopping: bool,
-    stop_waiters: Vec<oneshot::Sender<()>>,
+    stop_waiters: Vec<oneshot::Sender<bool>>,
     stderr_tail: VecDeque<String>,
     stderr_bytes: usize,
     /// A resumed session already has its original title in the history index.
@@ -657,12 +926,18 @@ impl Actor {
                     None => stderr_done = true,
                 },
                 cmd = cmd_rx.recv(), if cmds_open => match cmd {
-                    Some(Cmd::Stop { reply }) => {
+                    Some(Cmd::Stop { reply, idle }) => {
+                        if (idle.is_some() && (self.turn_active || !self.host_requests.is_empty()
+                            || self.bridge.as_ref().is_some_and(EngineBridge::busy_for_update)))
+                            || !self.shared.close_commands(&mut cmd_rx, idle)
+                        {
+                            let _ = reply.send(false);
+                            continue;
+                        }
                         self.stop_waiters.push(reply);
-                        cmd_rx.close();
                         cmds_open=false;
                         if stop_deadline.is_none() {
-                            stop_deadline = Some(self.begin_stop().await);
+                            stop_deadline = Some(self.begin_stop(stdout.as_mut()).await);
                             if !has_child {
                                 if let Some(b) = &mut self.bridge {
                                     b.shutdown().await;
@@ -676,7 +951,7 @@ impl Actor {
                         // Every handle was dropped: shut down.
                         cmds_open = false;
                         if stop_deadline.is_none() {
-                            stop_deadline = Some(self.begin_stop().await);
+                            stop_deadline = Some(self.begin_stop(stdout.as_mut()).await);
                             if !has_child {
                                 if let Some(b) = &mut self.bridge {
                                     b.shutdown().await;
@@ -687,7 +962,7 @@ impl Actor {
                     }
                 },
                 status = async { self.child.as_mut().unwrap().wait().await }, if has_child && exit_status.is_none() => {
-                    cmd_rx.close();
+                    self.shared.close_commands(&mut cmd_rx, None);
                     cmds_open=false;
                     if let Some(bridge) = &mut self.bridge {
                         bridge.cancel_team_job();
@@ -706,6 +981,19 @@ impl Actor {
                 }
                 _ = tick.tick() => {
                     self.expire_host_requests();
+                    if let Some(EngineBridge::Codex(bridge)) = &mut self.bridge {
+                        let mut effects=bridge.expire_workspace_save(false).await;
+                        effects.extend(bridge.settle_steering(false).await);
+                        if !effects.is_empty() {
+                            self.dispatch(effects).await;
+                        }
+                    }
+                    if let Some(EngineBridge::Agy(bridge)) = &mut self.bridge
+                        && bridge.retry_history()
+                    {
+                        self.shared.bridge_busy.store(bridge.busy_for_update(), Ordering::Release);
+                        self.notice("info", "Conversation history saved.");
+                    }
                     if has_child
                         && let Some((deadline, descendants)) = &stop_deadline
                         && tokio::time::Instant::now() >= *deadline
@@ -724,7 +1012,7 @@ impl Actor {
         // Codex is gone: refuse new commands now (their senders get `Exited`, so the server can
         // resume the session instead of queueing into a dead actor), and answer the ones already
         // queued rather than dropping them silently.
-        cmd_rx.close();
+        self.shared.close_commands(&mut cmd_rx, None);
         if let Some(bridge) = &mut self.bridge {
             let effects = bridge.team_exit(self.stopping).await;
             self.dispatch(effects).await;
@@ -745,7 +1033,7 @@ impl Actor {
                 Cmd::Answer { reply, .. } => {
                     let _ = reply.send(Err("the session process has exited".into()));
                 }
-                Cmd::Stop { reply } => self.stop_waiters.push(reply),
+                Cmd::Stop { reply, .. } => self.stop_waiters.push(reply),
             }
         }
         if !undelivered.is_empty() {
@@ -806,7 +1094,7 @@ impl Actor {
         self.publish_status();
         self.observer.exited(&self.session_id, self.pid);
         for w in self.stop_waiters.drain(..) {
-            let _ = w.send(());
+            let _ = w.send(true);
         }
     }
 
@@ -823,6 +1111,19 @@ impl Actor {
         use super::codex::Effect;
         for effect in effects {
             match effect {
+                Effect::QueuedCorrection { uuid, preview } => {
+                    self.shared.update_snapshot(|s| {
+                        s.queue.insert(
+                            0,
+                            QueuedMessage {
+                                uuid,
+                                preview,
+                                state: "queued".into(),
+                            },
+                        )
+                    });
+                    self.emit_queue();
+                }
                 Effect::Wire(message) => {
                     if !self.write_wire(&message.to_string()).await {
                         if let Some(c) = &mut self.child {
@@ -837,7 +1138,9 @@ impl Actor {
                     self.shared
                         .emit(SessionEvent::Team { run }, |s| s.team = Some(snapshot));
                 }
-                Effect::Error(message) => self.notice("error", &message),
+                Effect::Error(message) | Effect::AnswerRejected(message) => {
+                    self.notice("error", &message)
+                }
             }
         }
         self.shared.bridge_busy.store(
@@ -977,7 +1280,12 @@ impl Actor {
                 subtype,
                 body,
                 reply,
-            } => self.host_request(&subtype, body, Some(reply)).await,
+            } => {
+                self.host_request(&subtype, body, Some(reply)).await;
+                if subtype == "set_permission_mode" {
+                    self.shared.pending_mode.store(false, Ordering::Release);
+                }
+            }
             Cmd::Answer {
                 id,
                 response,
@@ -995,13 +1303,30 @@ impl Actor {
                     .and_then(Value::as_str)
                     .unwrap_or("answered")
                     .to_owned();
-                let ok = self
-                    .write_line(outbound::control_success(&id, response))
-                    .await;
+                let provider_id = self
+                    .request_tokens
+                    .iter()
+                    .find_map(|(raw, token)| (token == &id).then(|| raw.clone()))
+                    .unwrap_or_else(|| id.clone());
+                let line = outbound::control_success(&provider_id, response);
+                let ok = if let Some(bridge) = &mut self.bridge {
+                    let effects = bridge.client(&line).await;
+                    if let Some(reason) = effects.iter().find_map(|e| match e {
+                        super::codex::Effect::AnswerRejected(reason) => Some(reason.clone()),
+                        _ => None,
+                    }) {
+                        let _ = reply.send(Err(reason));
+                        return;
+                    }
+                    self.dispatch(effects).await
+                } else {
+                    self.write_wire(&line).await
+                };
                 if !ok {
                     let _ = reply.send(Err("the session process has exited".into()));
                     return;
                 }
+                self.request_tokens.remove(&provider_id);
                 self.shared.emit(
                     SessionEvent::InputResolved {
                         id: id.clone(),
@@ -1018,7 +1343,11 @@ impl Actor {
     }
 
     /// Starts the stop sequence; returns the escalation deadline and the descendants to kill.
-    async fn begin_stop(&mut self) -> (tokio::time::Instant, Vec<i32>) {
+    async fn begin_stop(
+        &mut self,
+        stdout: Option<&mut super::codex::Output>,
+    ) -> (tokio::time::Instant, Vec<i32>) {
+        let deadline = tokio::time::Instant::now() + INTERRUPT_GRACE;
         self.stopping = true;
         if let Some(bridge) = &mut self.bridge {
             bridge.cancel_team_job();
@@ -1026,10 +1355,39 @@ impl Actor {
         self.shared
             .update_snapshot(|s| s.state = RunState::Stopping);
         self.emit_state();
-        if self.turn_active {
+        let pending = |actor: &Self| matches!(&actor.bridge, Some(EngineBridge::Codex(b)) if b.workspace_save_pending());
+        if self.turn_active && !pending(self) {
             self.host_request("interrupt", json!({"cancel_queued": true}), None)
                 .await;
+        }
+        // Flush a mixed workspace while the native thread can still accept
+        // its final history RPC. Standalone shutdown writes its own JSONL.
+        if let Some(EngineBridge::Codex(bridge)) = &mut self.bridge
+            && let Some(effects) = bridge.finish_agy_for_stop().await
+        {
+            self.dispatch(effects).await;
+        } else if self.turn_active
+            && !pending(self)
+            && !matches!(self.bridge, Some(EngineBridge::Agy(_)))
+        {
             tokio::time::sleep(INTERRUPT_GRACE.min(Duration::from_millis(500))).await;
+        }
+        // Codex can abandon a queued thread/inject_items on EOF. A successful
+        // write to its pipe does not imply a committed rollout. Keep reading
+        // acknowledgements within the existing interrupt grace period.
+        if let Some(out) = stdout {
+            while pending(self) && tokio::time::Instant::now() < deadline {
+                let Ok(Some(Ok(line))) = tokio::time::timeout_at(deadline, out.next()).await else {
+                    break;
+                };
+                self.on_stdout(&line).await;
+            }
+        }
+        if let Some(EngineBridge::Codex(b)) = &mut self.bridge
+            && b.workspace_save_pending()
+        {
+            let effects = b.expire_workspace_save(true).await;
+            self.dispatch(effects).await;
         }
         let descendants = if self.pid > 0 {
             procutil::descendants(self.pid)
@@ -1116,6 +1474,10 @@ impl Actor {
                 }
             }
             CliKind::ControlCancel { request_id } => {
+                let request_id = self
+                    .request_tokens
+                    .remove(&request_id)
+                    .unwrap_or(request_id);
                 let was_pending = self
                     .shared
                     .snapshot()
@@ -1279,6 +1641,25 @@ impl Actor {
     async fn on_cli_request(&mut self, request_id: String, subtype: &str, request: Value) {
         match subtype {
             "can_use_tool" => {
+                let request_id = if self.bridge.is_some()
+                    && let Some((prefix, _)) = request_id.split_once(':')
+                    && matches!(prefix, "agy" | "rpc" | "plan")
+                {
+                    let token = format!("{prefix}:{}", uuid::Uuid::new_v4());
+                    if let Some(old) = self.request_tokens.insert(request_id, token.clone()) {
+                        self.shared.emit(
+                            SessionEvent::InputResolved {
+                                id: old.clone(),
+                                outcome: "withdrawn".into(),
+                                by: None,
+                            },
+                            |s| s.pending.retain(|p| p.id != old),
+                        );
+                    }
+                    token
+                } else {
+                    request_id
+                };
                 let tool_name = request
                     .get("tool_name")
                     .and_then(Value::as_str)
@@ -1303,6 +1684,7 @@ impl Actor {
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default(),
+                    allow_once: request.get("allow_once").and_then(Value::as_bool),
                     blocked_path: s("blocked_path"),
                     decision_reason: s("decision_reason").or_else(|| {
                         request
@@ -1394,6 +1776,9 @@ impl Actor {
             state: s.state,
             title: s.title.or_else(|| self.first_prompt.clone()),
             pending: s.pending.len(),
+            epoch: s.started_at,
+            transition: s.last_seq,
+            first_request: s.pending.first().map(|p| (p.id.clone(), p.created_at)),
             kind: "chat".into(),
         });
     }
@@ -1430,6 +1815,188 @@ mod tests {
             shared: initial_shared("chat", "/tmp", 1),
         };
         (live, inbox)
+    }
+
+    #[test]
+    fn view_cuts_over_before_replaying_rows_older_than_the_transcript_page() {
+        let (live, _) = session();
+        let initial = live.view_snapshot();
+        for i in 1..=151 {
+            live.shared.emit(
+                SessionEvent::Cli {
+                    message: json!({"type":"user","uuid":format!("u{i}")}),
+                },
+                |_| {},
+            );
+        }
+        let (Subscription::Resync { snapshot, mut rx }, _guard) =
+            live.subscribe_view(Some(initial.last_seq), Some(initial.started_at))
+        else {
+            panic!()
+        };
+        assert_eq!(snapshot.last_seq, 151);
+        let rows = snapshot.recent.unwrap();
+        assert_eq!(rows[0]["seq"], 1);
+        assert_eq!(rows[150]["message"]["uuid"], "u151");
+        assert!(rx.try_recv().is_err());
+        live.shared.emit(
+            SessionEvent::Notice {
+                level: "error".into(),
+                message: "denied".into(),
+            },
+            |_| {},
+        );
+        assert_eq!(rx.try_recv().unwrap().0, 152);
+        let snap = live.view_snapshot();
+        assert_eq!(snap.recent.unwrap().last().unwrap()["seq"], 152);
+        let (Subscription::Replay { backlog, .. }, _) =
+            live.subscribe_view(Some(152), Some(live.epoch))
+        else {
+            panic!()
+        };
+        assert!(backlog.is_empty());
+    }
+
+    #[test]
+    fn completed_worker_counts_survive_a_snapshot_without_exposing_nested_messages() {
+        let (live, _) = session();
+        let step = |id: &str, kind: &str| SessionEvent::Cli {
+            message: json!({"type":kind, "parent_tool_use_id":id, "message":"private step"}),
+        };
+        for kind in [
+            "assistant",
+            "user",
+            "stream_event",
+            "assistant",
+            "assistant",
+        ] {
+            live.shared.emit(step("parent", kind), |_| {});
+        }
+        live.shared.emit(
+            SessionEvent::TurnResult {
+                result: TurnResult {
+                    subtype: "success".into(),
+                    ..Default::default()
+                },
+            },
+            |_| {},
+        );
+        let snap = live.view_snapshot();
+        assert!(snap.recent.unwrap().is_empty());
+        assert_eq!(snap.last_seq, 6);
+        assert_eq!(snap.subagent_steps.as_ref().unwrap()["parent"], 4);
+        let (Subscription::Resync { snapshot, .. }, _) = live.subscribe_view(None, None) else {
+            panic!()
+        };
+        assert_eq!(snapshot.subagent_steps, snap.subagent_steps);
+        assert!(live.snapshot().subagent_steps.is_none());
+        for i in 0..256 {
+            live.shared.emit(step(&i.to_string(), "assistant"), |_| {});
+        }
+        let recent = live.view_snapshot().subagent_steps.unwrap();
+        assert_eq!(recent.len(), 256);
+        assert!(!recent.contains_key("parent"));
+    }
+
+    #[test]
+    fn resync_pairs_a_single_cursor_with_active_turn_rows_and_draft() {
+        let (live, _) = session();
+        let row = |id: &str| SessionEvent::Cli {
+            message: json!({"type":"user","uuid":id}),
+        };
+        live.shared.emit(row("old"), |_| {});
+        live.shared.emit(
+            SessionEvent::TurnResult {
+                result: TurnResult {
+                    subtype: "success".into(),
+                    ..Default::default()
+                },
+            },
+            |_| {},
+        );
+        live.shared.emit(row("active"), |_| {});
+        live.shared.emit(
+            SessionEvent::Cli {
+                message: json!({"type":"stream_event"}),
+            },
+            |s| s.inflight.push(json!({"event":"B"})),
+        );
+        let snap = live.view_snapshot();
+        assert_eq!(snap.last_seq, 4);
+        assert_eq!(snap.inflight.len(), 1);
+        assert_eq!(snap.recent.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            snap.recent.as_ref().unwrap()[0]["message"]["uuid"],
+            "active"
+        );
+        let (Subscription::Resync { snapshot, .. }, _) = live.subscribe(None, None) else {
+            panic!()
+        };
+        assert_eq!(snapshot.recent, snap.recent);
+        live.shared.emit(row("later"), |_| {});
+        let (Subscription::Replay { backlog, .. }, _) =
+            live.subscribe(Some(snap.last_seq), Some(snap.started_at))
+        else {
+            panic!()
+        };
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].0, 5);
+    }
+
+    #[tokio::test]
+    async fn mcp_reload_skips_standalone_busy_and_other_projects_and_reports_each_failure() {
+        let (mut standalone, mut standalone_rx) = session();
+        standalone.has_codex = false;
+        let (busy, mut busy_rx) = session();
+        let (outside, mut outside_rx) = session();
+        let (mut broken, mut broken_rx) = session();
+        let (ok, mut ok_rx) = session();
+        broken.id = "first".into();
+        for live in [&standalone, &broken, &outside, &ok] {
+            live.shared.update_snapshot(|s| s.state = RunState::Idle);
+        }
+        outside
+            .shared
+            .update_snapshot(|s| s.cwd = "/elsewhere".into());
+        busy.shared.update_snapshot(|s| s.state = RunState::Running);
+        let reply = tokio::spawn(async move {
+            let Some(Cmd::Request {
+                subtype,
+                reply: fail,
+                ..
+            }) = broken_rx.recv().await
+            else {
+                panic!()
+            };
+            assert_eq!(subtype, "mcp_reconnect");
+            // Hold the first response until the second has actually started.
+            let Some(Cmd::Request {
+                subtype,
+                reply: success,
+                ..
+            }) = ok_rx.recv().await
+            else {
+                panic!()
+            };
+            assert_eq!(subtype, "mcp_reconnect");
+            success.send(Ok(json!({}))).unwrap();
+            fail.send(Err("refused".into())).unwrap();
+        });
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::control::mcp::reload_idle(
+                vec![standalone, busy, outside, broken, ok],
+                Some(std::path::Path::new("/tmp")),
+            ),
+        )
+        .await
+        .unwrap();
+        reply.await.unwrap();
+        assert_eq!(report.reloaded, 1);
+        assert_eq!(report.failed, vec!["first"]);
+        assert!(standalone_rx.try_recv().is_err());
+        assert!(busy_rx.try_recv().is_err());
+        assert!(outside_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1472,6 +2039,41 @@ mod tests {
             drop(live);
             actor.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_rechecks_subscribers_and_mailbox_before_closing() {
+        let (live, mut inbox) = session();
+        live.shared.update_snapshot(|s| s.state = RunState::Idle);
+        let idle = live.idle_check(Some(2)).unwrap();
+        let keep = live.idle_check(None).unwrap();
+        let guard = live.subscribe(None, None);
+        assert!(!live.shared.close_commands(&mut inbox, Some(idle)));
+        assert!(!live.shared.close_commands(&mut inbox, Some(keep)));
+        drop(guard);
+        assert!(!live.shared.close_commands(&mut inbox, Some(idle)));
+        let check = live.idle_check(None).unwrap();
+        live.send("id".into(), json!("hello"), None, "hello".into())
+            .await
+            .unwrap();
+        assert!(!live.shared.close_commands(&mut inbox, Some(check)));
+        let Some(Cmd::Send { .. }) = inbox.recv().await else {
+            panic!("lost accepted turn")
+        };
+        assert!(live.idle_check(None).is_none());
+        live.shared.mailbox_sends.store(0, Ordering::Release);
+        let idle = live.idle_check(Some(2)).unwrap();
+        live.shared.last_activity.store(3, Ordering::Relaxed);
+        assert!(!live.shared.close_commands(&mut inbox, Some(idle)));
+        assert!(
+            live.shared
+                .close_commands(&mut inbox, live.idle_check(Some(4)))
+        );
+        assert!(
+            live.send("late".into(), json!("late"), None, "late".into())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

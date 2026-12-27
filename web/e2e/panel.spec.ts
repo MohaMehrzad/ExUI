@@ -56,6 +56,9 @@ test.describe("session panel", () => {
     await expect(row).toContainText("4 steps");
     await row.click();
     await expect(panel(page).getByText("README.md has 12 lines.")).toBeVisible();
+    await page.reload();
+    await tab(page, "Tasks").click();
+    await expect(row).toContainText("4 steps");
     check();
   });
 

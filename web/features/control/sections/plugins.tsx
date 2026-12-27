@@ -2,11 +2,11 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { MoreHorizontal, Puzzle, RefreshCw, Search, Store, TriangleAlert } from "lucide-react";
-import { useDeferredValue, useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { Badge, ConfirmDialog, ErrorBox, Field, ListRow, Notice, PageHeader, Section, Segmented, SkeletonRows, TextInput, Toggle } from "@/components/control/kit";
 import { Button, Dialog, EmptyState, IconButton, Menu } from "@/components/ui";
-import { api } from "@/lib/api";
-import { runAction, useMarketplaces, usePlugins, type CatalogPlugin, type Plugin } from "@/lib/control/queries";
+import { api, uncertainWrite } from "@/lib/api";
+import { runAction, useJobs, useMarketplaces, usePlugins, type CatalogPlugin, type Plugin } from "@/lib/control/queries";
 import { errorMessage } from "@/lib/toast";
 import type { JobInfo } from "@/lib/types";
 import { JobProgress, useJobRunner } from "@/features/control/jobs";
@@ -139,7 +139,9 @@ function Browse() {
   const [query, setQuery] = useState("");
   const deferred = useDeferredValue(query);
   const [limit, setLimit] = useState(PAGE);
-  const [installing, setInstalling] = useState<CatalogPlugin | null>(null);
+  const { data: jobData } = useJobs();
+  const running = new Map(jobData?.jobs.filter((j) => j.pluginId && j.status === "running").map((job) => [job.pluginId, job.id]));
+  const [installing, setInstalling] = useState<{ plugin: CatalogPlugin; existingId?: string } | null>(null);
   const installed = useMemo(() => new Set((data?.installed ?? []).map((p) => p.id)), [data]);
   const results = useMemo(() => {
     const q = deferred.trim().toLowerCase();
@@ -191,8 +193,8 @@ function Browse() {
                 installed.has(p.pluginId) ? (
                   <Badge tone="ok">Installed</Badge>
                 ) : (
-                  <Button size="sm" onClick={() => setInstalling(p)}>
-                    Install
+                  <Button size="sm" onClick={() => setInstalling({ plugin: p, existingId: running.get(p.pluginId) })}>
+                    {running.has(p.pluginId) ? "Show progress" : "Install"}
                   </Button>
                 )
               }
@@ -207,50 +209,75 @@ function Browse() {
           )}
         </Section>
       )}
-      {installing && <InstallDialog plugin={installing} onClose={() => setInstalling(null)} />}
+      {installing && <InstallDialog {...installing} onClose={() => setInstalling(null)} />}
     </>
   );
 }
 
-function InstallDialog({ plugin, onClose }: { plugin: CatalogPlugin; onClose(): void }) {
+function InstallDialog({ plugin, existingId, onClose }: { plugin: CatalogPlugin; existingId?: string; onClose(): void }) {
   const runner = useJobRunner();
+  const { data, refetch } = useJobs();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [requestId, setRequestId] = useState<string | null>(null);
+  // A retry in another tab must never take over an open dialog's Cancel.
+  // Preserve the result if the bounded job journal later evicts this entry.
+  const [completed, setCompleted] = useState<JobInfo | null>(null);
+  const job = completed ?? runner.job ?? data?.jobs.find((j) => existingId
+    ? j.id === existingId
+    : requestId && j.pluginId === plugin.pluginId && j.requestId === requestId);
+  const pending = !job && !!requestId;
+
+  useEffect(() => {
+    // An accepted install can become visible before the HTTP response, or
+    // even when that response is lost. Only observe it, never repeat the POST.
+    if (!pending) return;
+    const timer = setInterval(() => { void refetch({ cancelRefetch: false }); }, 2_000);
+    return () => clearInterval(timer);
+  }, [pending, refetch]);
+
   const install = async () => {
+    if (busy || job || requestId || existingId) return;
     setBusy(true);
     setError(null);
     try {
-      await runner.start(() => api.post<{ job: JobInfo }>("/api/control/plugins/install", { id: plugin.pluginId, scope: "user" }));
+      const id = crypto.randomUUID();
+      setRequestId(id);
+      await runner.start(() => api.post<{ job: JobInfo }>("/api/control/plugins/install",
+        { id: plugin.pluginId, scope: "user", requestId: id }, AbortSignal.timeout(15_000)));
     } catch (e) {
-      setError(errorMessage(e));
+      if (uncertainWrite(e)) {
+        setError("The reply was lost. Checking for the installation. Check Installed before trying again.");
+        void refetch({ cancelRefetch: false });
+      } else {
+        setRequestId(null);
+        setError(errorMessage(e));
+      }
     } finally {
       setBusy(false);
     }
   };
-  const done = runner.job && runner.job.status !== "running";
+  const running = job?.status === "running";
+  const active = pending || running;
+  const dismiss = running ? "Run in background" : pending || (existingId && !job) ? "Close" : job ? "Done" : "Cancel";
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()} title={`Install ${plugin.name}`} description={plugin.description}>
+    <Dialog open hideClose={active} onOpenChange={(o) => !o && !active && onClose()} title={`Install ${plugin.name}`} description={plugin.description}>
       <Notice>
         Plugins can add commands, agents, hooks and MCP servers that run on your Mac. Install only plugins you trust. It&apos;s installed for all your projects; new sessions pick it up.
       </Notice>
-      {runner.job && (
+      {job && (
         <div className="mb-3">
-          <JobProgress job={runner.job} />
+          <JobProgress job={job} onDone={setCompleted} />
         </div>
       )}
-      {error && (
-        <p role="alert" className="mb-3 text-[13px] text-danger">
-          {error}
-        </p>
+      {existingId && !job && <p role="alert" className="mb-3 text-[13px] text-danger">Progress is no longer available. Check Installed before trying again.</p>}
+      {!job && error && (
+        <p role="alert" className="mb-3 text-[13px] text-danger">{error}</p>
       )}
       <div className="flex justify-end gap-2">
-        <Button variant="ghost" onClick={onClose}>
-          {done ? "Done" : "Cancel"}
-        </Button>
-        {!runner.job && (
-          <Button variant="primary" onClick={install} loading={busy}>
-            Install
-          </Button>
+        {!(pending && busy) && <Button variant="ghost" onClick={onClose}>{dismiss}</Button>}
+        {!existingId && !job && (!pending || busy) && (
+          <Button variant="primary" onClick={install} loading={busy}>Install</Button>
         )}
       </div>
     </Dialog>

@@ -50,6 +50,7 @@ pub struct Engine {
     pub config_changed: broadcast::Sender<String>,
     pub control: control::Control,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    fixed_environment: bool,
 }
 
 /// Startup options (tests and development inject a fixed environment).
@@ -73,6 +74,7 @@ impl Engine {
         app_db
             .call(|c| c.execute("DELETE FROM kv WHERE key = 'env.snapshot'", []))
             .await?;
+        let fixed_environment = options.env_override.is_some();
         let env = match options.env_override {
             Some(env) => env,
             None => capture_env(&paths).await,
@@ -83,7 +85,10 @@ impl Engine {
 
         let locks = SessionLocks::default();
         let workspaces = Workspaces::new(app_db.clone(), paths.clone());
+        let indexer =
+            Indexer::new(index_db, paths.projects_dir()).with_extra_dir(paths.agy_sessions_dir());
         let sessions = SessionManager::new(app_db.clone(), env, claude_bin, locks.clone())
+            .with_indexer(indexer.clone())
             .with_workspaces(workspaces.clone())
             .with_agy_sessions_dir(paths.agy_sessions_dir());
         match sessions.sweep_orphans().await {
@@ -95,8 +100,6 @@ impl Engine {
         }
         sessions.spawn_idle_reaper(claude::manager::DEFAULT_IDLE_TIMEOUT);
 
-        let indexer =
-            Indexer::new(index_db, paths.projects_dir()).with_extra_dir(paths.agy_sessions_dir());
         let (sessions_changed, _) = broadcast::channel(256);
         let control = build_control(&paths, &sessions, &app_db);
         let (config_changed, _) = broadcast::channel(256);
@@ -106,6 +109,7 @@ impl Engine {
             sessions.clone(),
             workspaces.clone(),
         );
+        attempts.recover().await?;
         let engine = Arc::new(Self {
             workspaces,
             attempts,
@@ -119,6 +123,7 @@ impl Engine {
             locks,
             sessions_changed,
             watcher: Mutex::new(None),
+            fixed_environment,
         });
 
         // Initial index (can take a few seconds on a large history), then live watching.
@@ -141,12 +146,33 @@ impl Engine {
                 }
             }
         });
-        let e = engine.clone();
+        // Directory registration may fail, or the event channel may stop.
+        // Periodic reconciliation must outlive either failure.
+        let weak = Arc::downgrade(&engine);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(history::watcher::RECONCILE_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let Some(e) = weak.upgrade() else {
+                    break;
+                };
+                match e.indexer.scan().await {
+                    Ok(stats) if stats.parsed > 0 || stats.removed > 0 => {
+                        let _ = e.sessions_changed.send(Vec::new());
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(error=%err,"index reconcile failed"),
+                }
+            }
+        });
+        let ptys = engine.ptys.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(300));
             loop {
                 tick.tick().await;
-                e.ptys.prune();
+                ptys.prune();
             }
         });
         Ok(engine)
@@ -154,6 +180,9 @@ impl Engine {
 
     /// Re-reads the login shell environment (Settings → "Reload environment").
     pub async fn reload_env(&self) -> EnvSnapshot {
+        if self.fixed_environment {
+            return self.sessions.environment();
+        }
         let fresh = with_config_dir(capture_env(&self.paths).await, &self.paths);
         let bin = env::resolve_claude(&fresh, &self.paths.home);
         self.sessions.set_environment(fresh.clone(), bin);
@@ -189,7 +218,7 @@ impl Engine {
     pub async fn shutdown(&self, grace: Duration) {
         self.sessions.shutdown(grace).await;
         self.control.probes.shutdown().await;
-        self.ptys.close_all();
+        self.ptys.close_all().await;
     }
 
     /// Tells every client that some Control Center data changed.

@@ -57,6 +57,10 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expectFullyOnScreen(page, page.getByRole("button", { name: /^Allow/ }).first(), "the Allow button");
       await expectFullyOnScreen(page, page.getByRole("textbox", { name: "Message Codex" }), "the composer");
       await expectNoSidewaysScroll(page);
+      const chat = page.locator(".session-chat");
+      await expect.poll(() => chat.evaluate((el) =>
+        Math.abs(el.clientHeight - el.parentElement!.clientHeight),
+      ), { message: "the chat should use the entire height of its pane" }).toBeLessThanOrEqual(1);
       await shot(page, "permission");
       check();
     });

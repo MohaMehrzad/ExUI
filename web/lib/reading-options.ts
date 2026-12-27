@@ -22,7 +22,8 @@ export const DENSITIES: { value: DisplayPrefValue<"density">; label: string }[] 
 ];
 
 export const GLASS: { value: DisplayPrefValue<"glass">; label: string; title: string }[] = [
-  { value: "auto", label: "Auto", title: "Glass, unless your system asks for less transparency or more contrast" },
-  { value: "glass", label: "Glass", title: "Always see-through" },
-  { value: "solid", label: "Solid", title: "Never see-through" },
+  { value: "auto", label: "Auto", title: "Soft glass with clear edges, following your device’s transparency preference" },
+  { value: "glass", label: "Liquid", title: "Clear glass that bends the background" },
+  { value: "frosted", label: "Frosted", title: "Soften details behind the controls" },
+  { value: "solid", label: "Solid", title: "Opaque surfaces with no glass effects" },
 ];

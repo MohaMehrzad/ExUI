@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Notice, Section } from "@/components/control/kit";
 import { Button, Dialog } from "@/components/ui";
 import { api } from "@/lib/api";
-import { plural, shortPath } from "@/lib/format";
+import { plural } from "@/lib/format";
 import { useCan } from "@/lib/store";
 import { errorMessage, toast } from "@/lib/toast";
 
@@ -59,7 +59,7 @@ export function ProjectArchive({ project }: { project: string }) {
       <div className="py-3">
         <Button size="sm" loading={busy && !preview} onClick={load}>Preview sessions</Button>
       </div>
-      <Dialog open={!!preview} onOpenChange={(o) => { if (!o && !busy) setPreview(null); }} title="Review inactive sessions" description={shortPath(project)}>
+      <Dialog open={!!preview} onOpenChange={(o) => { if (!o && !busy) setPreview(null); }} title="Review inactive sessions" description={project}>
         {preview && <>
           <p className="mb-3 text-[13px] text-fg-muted">{preview.sessions.length ? "These conversations will move to the Codex archive." : "No inactive conversations to archive."} {preview.skipped > 0 ? `${preview.skipped} skipped.` : ""}</p>
           <ul className="max-h-[40dvh] divide-y divide-line overflow-y-auto">

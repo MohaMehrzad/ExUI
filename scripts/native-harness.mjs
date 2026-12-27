@@ -16,7 +16,26 @@ const project = join(scratch, "project");
 for (const directory of [home, join(home,"sessions"),project]) mkdirSync(directory,{recursive:true,mode:0o700});
 let count=0;
 let teamEdited=false, teamRequested=false;
-const server=createServer(async (req,res)=>{
+let failure;
+let child;
+function stop(signal = "SIGTERM") {
+  if (child && child.exitCode == null && !child.signalCode) child.kill(signal);
+}
+function fail(error) {
+  if (!failure) {
+    failure = error;
+    console.error("Native fixture failed", error);
+  }
+  stop();
+}
+const server = createServer((req, res) => {
+  handle(req, res).catch((error) => {
+    fail(error);
+    if (!res.headersSent) res.writeHead(500);
+    res.end();
+  });
+});
+async function handle(req, res) {
   // Keep only model routing metadata from these disposable, local test requests.
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -25,7 +44,7 @@ const server=createServer(async (req,res)=>{
   {
     const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     model = input.model;
-    team = codexFixture(scratch, input);
+    team = await codexFixture(scratch, input);
     const route = { model, effort: input.reasoning?.effort ?? null };
     appendFileSync(join(scratch, "reasoning.jsonl"), JSON.stringify(route) + "\n", { mode: 0o600 });
   }
@@ -64,7 +83,7 @@ const server=createServer(async (req,res)=>{
   event("response.output_item.done",{output_index:0,item});
   event("response.completed",{response:{...response,status:"completed",output:[item],usage:{input_tokens:42,output_tokens:5,total_tokens:47,input_tokens_details:{cached_tokens:0},output_tokens_details:{reasoning_tokens:0}}}});
   res.end();
-});
+}
 server.listen(0,"127.0.0.1");await once(server,"listening");
 writeFileSync(join(home,"config.toml"),`model_provider = "exui_test"
 model = "gpt-6.2-sol"
@@ -89,7 +108,17 @@ writeFileSync(env.EXUI_AGY_BIN, `#!${process.execPath}\nimport { antigravityFixt
 if(!env.EXUI_CODEX_BIN || resolve(env.EXUI_CODEX_BIN)!==env.EXUI_CODEX_BIN)throw Error("Set EXUI_CODEX_BIN to the absolute Codex path");
 const test=process.argv.includes("--driver");
 const program=test?join(root,"target/debug/examples/native"):join(root,"target/release/exui");
-const child=spawn(program,test?[]:["serve","--port",process.argv.includes("--team") ? "0" : "7720"],{env,stdio:"inherit",cwd:project});
-for(const signal of ["SIGTERM","SIGINT"])process.on(signal,()=>child.kill(signal));
-const [code]=await once(child,"exit");
-server.close();server.closeAllConnections();process.exitCode=code??1;
+server.on("error", fail);
+for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => stop(signal));
+try {
+  child = spawn(program, test ? [] : ["serve", "--port", process.argv.includes("--team") ? "0" : "7720"], {
+    env, stdio: "inherit", cwd: project,
+  });
+  // All exit paths wait for the supervisor to stop the worker before the caller
+  // can reclaim the sandbox. A fixture assertion is a failure even on clean exit.
+  const [code] = await once(child, "close");
+  process.exitCode = failure ? 1 : (code ?? 1);
+} finally {
+  server.close();
+  server.closeAllConnections();
+}

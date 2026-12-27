@@ -93,7 +93,21 @@ pub fn normalize_tool(update: &Value, cwd: &Path) -> (String, Value) {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| c["type"] == "diff");
+        .find(|c| c["type"] == "diff" && c["oldText"] != c["newText"] && c["path"].is_string());
+    if let Some(diff) = diff_block
+        && (update["kind"] == "edit" || raw_name == "Tool")
+    {
+        let path = &diff["path"];
+        let new = diff["newText"].as_str().unwrap_or_default();
+        return if let Some(before) = diff["oldText"].as_str() {
+            (
+                "Edit".into(),
+                json!({"file_path":path,"old_string":before,"new_string":new}),
+            )
+        } else {
+            ("Write".into(), json!({"file_path":path,"content":new}))
+        };
+    }
 
     match raw_name {
         "run_command" | "execute_command" | "bash" | "shell" => {
@@ -130,7 +144,7 @@ pub fn normalize_tool(update: &Value, cwd: &Path) -> (String, Value) {
                 .or_else(|| args["CodeContent"].as_str())
                 .or_else(|| args["content"].as_str())
                 .unwrap_or_default();
-            if let Some(old_text) = old.filter(|s| !s.is_empty()) {
+            if let Some(old_text) = old {
                 (
                     "Edit".into(),
                     json!({"file_path": path, "old_string": old_text, "new_string": new}),
@@ -258,6 +272,9 @@ fn extract_path(args: &Value, update: &Value) -> String {
 /// Extracts all structured file edits (`content: [{type: "diff", ...}]`) from a completed ACP tool call.
 pub fn extract_edits(update: &Value, cwd: &Path) -> Vec<ExtractedEdit> {
     let mut out = Vec::new();
+    if conflicting_diffs(update) {
+        return out;
+    }
     let Some(items) = update["content"].as_array() else {
         return out;
     };
@@ -270,9 +287,11 @@ pub fn extract_edits(update: &Value, cwd: &Path) -> Vec<ExtractedEdit> {
         };
         let old_text = block["oldText"].as_str().map(str::to_owned);
         let new_text = block["newText"].as_str().map(str::to_owned);
+        if old_text == new_text {
+            continue;
+        }
         let kind = match (&old_text, &new_text) {
             (None, Some(_)) => "add",
-            (Some(old), Some(_)) if old.is_empty() && update["name"] == "write_file" => "add",
             (Some(_), None) => "delete",
             _ => "update",
         };
@@ -321,8 +340,10 @@ pub fn extract_tool_output(update: &Value) -> (String, bool) {
         .pointer("/rawOutput/exit_code")
         .or_else(|| update.pointer("/rawOutput/exitCode"))
         .and_then(Value::as_i64);
-    let is_error = matches!(status, "failed" | "cancelled" | "canceled" | "denied")
-        || exit_code.is_some_and(|c| c != 0);
+    let is_error = matches!(
+        status,
+        "failed" | "cancelled" | "canceled" | "denied" | "declined"
+    ) || exit_code.is_some_and(|c| c != 0);
 
     let mut parts = Vec::new();
     if let Some(items) = update["content"].as_array() {
@@ -383,6 +404,9 @@ pub fn extract_command_summary(update: &Value) -> Option<CommandSummary> {
         .pointer("/rawOutput/exit_code")
         .or_else(|| update.pointer("/rawOutput/exitCode"))
         .and_then(Value::as_i64);
+    if !crate::history::codex::command_ran(&update["status"], exit_code) {
+        return None;
+    }
     let (output, _) = extract_tool_output(update);
     let output_tail = (!output.trim().is_empty()).then(|| tail_chars(&output, 400));
     Some(CommandSummary {
@@ -390,6 +414,107 @@ pub fn extract_command_summary(update: &Value) -> Option<CommandSummary> {
         exit_code,
         output_tail,
     })
+}
+
+/// ACP call IDs are scoped to a prompt. Lengths keep IDs containing separators
+/// or "-result" distinct from each other and the generated result records.
+pub(crate) fn tool_id(turn_id: &str, call_id: &str) -> String {
+    format!(
+        "agy-tool:{}:{turn_id}:{}:{call_id}",
+        turn_id.len(),
+        call_id.len()
+    )
+}
+
+/// Preserve the original file through both cumulative and chained snapshots.
+/// An omitted oldText can be refined by a later before-image. Explicit null
+/// denotes a creation and conflicts with an unrelated original file.
+fn merge_diff(old: &mut Value, patch: &Value) -> bool {
+    let same_output = old.get("newText") == patch.get("newText");
+    if let Some(before) = patch.get("oldText") {
+        let chained = old.get("newText") == Some(before);
+        if old.get("oldText").is_none() && !chained {
+            old["oldText"] = before.clone();
+        } else if !chained
+            && old.get("oldText") != Some(before)
+            && !(same_output && old.get("exuiLastBefore") == Some(before))
+        {
+            return false;
+        }
+        if !same_output || !chained {
+            old["exuiLastBefore"] = before.clone();
+        }
+    }
+    if let Some(after) = patch.get("newText") {
+        old["newText"] = after.clone();
+    }
+    true
+}
+
+pub(super) fn conflicting_diffs(update: &Value) -> bool {
+    update["exuiConflict"] == true
+        || update["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block["type"] == "diff"
+                    && (block["path"].as_str().is_none_or(str::is_empty)
+                        || !matches!(block.get("newText"), Some(Value::Null | Value::String(_)))
+                        || !matches!(
+                            block.get("oldText"),
+                            None | Some(Value::Null | Value::String(_))
+                        ))
+            })
+        })
+}
+
+/// ACP notifications are sparse patches. A terminal status or a separate
+/// output chunk must not discard an earlier input or structured diff.
+pub(super) fn apply_tool_update(current: &mut Value, patch: &Value) {
+    let Some(fields) = patch.as_object() else {
+        return;
+    };
+    for (key, value) in fields {
+        if value.is_null() || key == "exuiConflict" {
+            continue;
+        }
+        if key == "content"
+            && let Some(blocks) = value.as_array()
+        {
+            let mut merged = current[key]
+                .take()
+                .as_array_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            for block in blocks {
+                if block["type"] == "diff" {
+                    if let Some(old) = merged
+                        .iter_mut()
+                        .find(|old| old["type"] == "diff" && old["path"] == block["path"])
+                    {
+                        if !merge_diff(old, block) {
+                            current["exuiConflict"] = json!(true);
+                        }
+                        continue;
+                    }
+                    let mut first = block.clone();
+                    if let Some(fields) = first.as_object_mut() {
+                        fields.remove("exuiLastBefore");
+                    }
+                    merged.push(first);
+                    continue;
+                } else if merged.last() == Some(block) {
+                    continue;
+                }
+                merged.push(block.clone());
+            }
+            current[key] = Value::Array(merged);
+        } else if let (Some(original), Some(next)) =
+            (current[key].as_object_mut(), value.as_object())
+        {
+            original.extend(next.clone());
+        } else {
+            current[key] = value.clone();
+        }
+    }
 }
 
 /// Builds an ExUI `assistant` (`tool_use`) message frame for an ACP tool call.
@@ -400,8 +525,11 @@ pub fn tool_use_frame(
     name: &str,
     input: Value,
 ) -> Value {
+    let raw_id = call_id;
+    let call_id = tool_id(turn_id, call_id);
     json!({
         "type": "assistant",
+        "agyCallId": raw_id,
         "uuid": call_id,
         "turnId": turn_id,
         "message": {
@@ -420,9 +548,12 @@ pub fn tool_use_frame(
 
 /// Builds an ExUI `user` (`tool_result`) message frame for a completed ACP tool call.
 pub fn tool_result_frame(call_id: &str, turn_id: &str, output: &str, is_error: bool) -> Value {
+    let raw_id = call_id;
+    let call_id = tool_id(turn_id, call_id);
     let uuid = format!("{call_id}-result");
     json!({
         "type": "user",
+        "agyCallId": raw_id,
         "uuid": uuid,
         "turnId": turn_id,
         "message": {
@@ -455,8 +586,17 @@ pub fn translate_permission(
 ) -> (String, PendingPermission, Value) {
     let key = format!("agy:{rpc_id}");
     let tool_call = &params["toolCall"];
-    let (tool_name, input) = normalize_tool(tool_call, cwd);
     let call_id = tool_call["toolCallId"].as_str().unwrap_or_default();
+    let edits = extract_edits(tool_call, cwd);
+    let (tool_name, input) = if edits.len() > 1 {
+        let changes: Vec<_> = edits
+            .iter()
+            .map(|e| e.as_file_change_item(call_id)["changes"][0].take())
+            .collect();
+        ("Edit".into(), json!({"changes":changes}))
+    } else {
+        normalize_tool(tool_call, cwd)
+    };
     let description = tool_call["rawInput"]["toolSummary"]
         .as_str()
         .or_else(|| tool_call["title"].as_str())
@@ -477,26 +617,12 @@ pub fn translate_permission(
                 "allow_once" => allow_once = Some(opt_id.to_owned()),
                 "allow_always" => {
                     allow_always = Some(opt_id.to_owned());
-                    let rule = input["command"]
-                        .as_str()
-                        .or_else(|| input["file_path"].as_str())
-                        .unwrap_or_default();
-                    suggestions.push(json!({
-                        "type": "addRules",
-                        "destination": "session",
-                        "rules": [{"toolName": tool_name, "ruleContent": rule}]
-                    }));
-                }
-                "reject_once" | "reject_always" => {
-                    reject_once.get_or_insert_with(|| opt_id.to_owned());
-                }
-                _ => {
-                    if opt_id.contains("allow") && allow_once.is_none() {
-                        allow_once = Some(opt_id.to_owned());
-                    } else if opt_id.contains("deny") || opt_id.contains("reject") {
-                        reject_once.get_or_insert_with(|| opt_id.to_owned());
+                    if suggestions.is_empty() {
+                        suggestions.push(json!({"type": "agyAlways"}));
                     }
                 }
+                "reject_once" => reject_once = Some(opt_id.to_owned()),
+                _ => {}
             }
         }
     }
@@ -516,6 +642,7 @@ pub fn translate_permission(
             "input": input,
             "tool_use_id": call_id,
             "description": description,
+            "allow_once": pending.allow_once.is_some(),
             "permission_suggestions": suggestions
         }
     });
@@ -545,6 +672,12 @@ mod tests {
         let cmd = extract_command_summary(&run_update).unwrap();
         assert_eq!(cmd.exit_code, Some(0));
         assert_eq!(cmd.output_tail.as_deref(), Some("ok"));
+        for status in ["cancelled", "denied", "declined", "failed"] {
+            let mut skipped = run_update.clone();
+            skipped["status"] = json!(status);
+            skipped["rawOutput"] = Value::Null;
+            assert!(extract_command_summary(&skipped).is_none());
+        }
 
         let file = dir.path().join("hello.txt");
         let edit_update = json!({
@@ -564,6 +697,114 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].rel_path.as_deref(), Some("hello.txt"));
         assert!(edits[0].patch.contains("-hi\n+hello\n"));
+    }
+
+    #[tokio::test]
+    async fn a_late_before_image_rewinds_an_existing_file_instead_of_deleting_it() {
+        use crate::claude::rewind;
+        use crate::store::Db;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample");
+        let db = Db::open_app(&dir.path().join("test.db")).unwrap();
+        let original = b"original\r\nlast line";
+        std::fs::write(&file, original).unwrap();
+        let mut update = json!({"kind":"edit"});
+        apply_tool_update(
+            &mut update,
+            &json!({"content":[
+                {"type":"diff","path":"sample","newText":"new\n"}
+            ]}),
+        );
+        std::fs::write(&file, "new\n").unwrap();
+        apply_tool_update(
+            &mut update,
+            &json!({"status":"completed","content":[
+                {"type":"diff","path":"sample","oldText":"original\r\nlast line","newText":"new\n"}
+            ]}),
+        );
+        let edits = extract_edits(&update, dir.path());
+        assert_eq!(edits.len(), 1);
+        rewind::record(&db, "s", "turn", Some(edits[0].patch.clone()))
+            .await
+            .unwrap();
+        let preview = rewind::apply(&db, "s", dir.path(), "turn", true, "")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new\n");
+        rewind::apply(
+            &db,
+            "s",
+            dir.path(),
+            "turn",
+            false,
+            preview["previewToken"].as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(edits[0].kind, "update");
+    }
+
+    #[test]
+    fn same_result_cannot_hide_a_conflicting_before_image() {
+        for before in [json!("first"), Value::Null] {
+            let mut update = json!({});
+            for old in [before, json!("different")] {
+                apply_tool_update(
+                    &mut update,
+                    &json!({"content":[{"type":"diff","path":"sample","oldText":old,"newText":"same"}]}),
+                );
+            }
+            assert_eq!(update["exuiConflict"], true);
+            assert!(extract_edits(&update, Path::new("/tmp")).is_empty());
+        }
+    }
+
+    #[test]
+    fn unnamed_edits_and_leading_noops_use_the_first_effective_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [Value::Null, json!("edit_file")] {
+            let mut update = json!({"name":name,"kind":"edit"});
+            apply_tool_update(
+                &mut update,
+                &json!({"content":[
+                    {"type":"diff","path":"unchanged","oldText":"a","newText":"a"},
+                    {"type":"diff","path":"changed","oldText":"a","newText":"b"}
+                ]}),
+            );
+            apply_tool_update(&mut update, &json!({"status":"completed"}));
+            let (tool, input) = normalize_tool(&update, dir.path());
+            assert_eq!(tool, "Edit");
+            assert_eq!(input["file_path"], "changed");
+            assert_eq!(input["old_string"], "a");
+            assert_eq!(input["new_string"], "b");
+            assert_eq!(extract_edits(&update, dir.path()).len(), 1);
+        }
+    }
+
+    #[test]
+    fn sparse_diffs_preserve_original_content_and_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let patch = |old: &str, new: &str| json!({"content":[{"type":"diff","path":"sample","oldText":old,"newText":new}]});
+        let mut update = json!({"name":"write_file"});
+        for part in [
+            patch("", "B"),
+            patch("B", "C"),
+            patch("B", "C"),
+            patch("", "D"),
+            json!({"status":"completed"}),
+        ] {
+            apply_tool_update(&mut update, &part);
+        }
+        let edits = extract_edits(&update, dir.path());
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].kind, "update");
+        assert_eq!(edits[0].old_text.as_deref(), Some(""));
+        assert_eq!(edits[0].new_text.as_deref(), Some("D"));
+        assert!(!edits[0].patch.contains("/dev/null"));
+        assert!(update["exuiConflict"].is_null());
+        apply_tool_update(&mut update, &patch("unrelated", "E"));
+        assert_eq!(update["exuiConflict"], true);
     }
 
     #[test]

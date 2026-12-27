@@ -21,4 +21,8 @@ config: Record<string, unknown> | null, tools: Array<McpTool>, toolCount: number
 /**
  * Only explicit user and project registrations can be edited.
  */
-editable: boolean, };
+editable: boolean, 
+/**
+ * Binds an edit to the original registration, scope and file revision.
+ */
+revision: string | null, };

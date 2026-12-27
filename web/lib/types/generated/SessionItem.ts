@@ -5,7 +5,7 @@ export type SessionItem = { pinned: boolean, archived: boolean, live: LiveStatus
 /**
  * Running in another process (e.g. the terminal).
  */
-external: boolean, sessionId: string, cwd: string | null, title: string, 
+external: boolean, cursor?: string, sessionId: string, cwd: string | null, title: string, 
 /**
  * custom | ai | prompt | none
  */

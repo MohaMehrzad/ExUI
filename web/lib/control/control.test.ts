@@ -25,6 +25,26 @@ You are a careful reviewer.
 `;
 
 describe("frontmatter", () => {
+  it.each(["\n", "\r\n"])("edits a name without touching dashes or line breaks (%j)", (eol) => {
+    const noNewline = ["---", "name: old", "---"].join(eol);
+    expect(serializeMarkdown(setBody(parseMarkdown(noNewline), "First line"))).toBe(noNewline + eol + "First line");
+    const original = ["---  ", "name: old  # keep", "description: Example---", "extra: |-", "  ---", "  next", "---", "", "Body", "---", ""].join(eol);
+    const md = parseMarkdown(original);
+    expect(getString(md, "description")).toBe("Example---");
+    const edited = serializeMarkdown(setFields(md, { name: "new" }));
+    expect(edited).toBe(original.replace("name: old", "name: new"));
+    const added = serializeMarkdown(setFields(md, { enabled: true }));
+    expect(getString(parseMarkdown(added), "description")).toBe("Example---");
+    expect(added.endsWith(["---", "", "Body", "---", ""].join(eol))).toBe(true);
+    if (eol === "\r\n") expect(added).not.toMatch(/(?<!\r)\n/);
+  });
+
+  it("requires a complete closing line and accepts empty fenced maps", () => {
+    expect(parseMarkdown("---\ndescription: incomplete---\n").head).toBeNull();
+    expect(parseMarkdown("---\n---\nBody").body).toBe("Body");
+    expect(serializeMarkdown(setFields(parseMarkdown("---\nname: a\n---"), {name: "b"}))).toBe("---\nname: b\n---");
+  });
+
   it("returns untouched files byte for byte", () => {
     expect(serializeMarkdown(parseMarkdown(AGENT))).toBe(AGENT);
     const crlf = AGENT.replace(/\n/g, "\r\n");

@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { api, qs } from "@/lib/api";
 import type { DoctorReport, MeResponse, SessionItem, Workspace } from "@/lib/types";
 
@@ -11,13 +11,20 @@ export function useMe() {
 export function useSessionsList(q?: string) {
   return useQuery({
     queryKey: ["sessions", q ?? ""],
-    queryFn: () => api.get<SessionItem[]>(`/api/sessions${qs({ limit: 400, q })}`),
+    queryFn: ({ signal }) => api.get<SessionItem[]>(`/api/sessions${qs({ limit: 400, q })}`, signal),
     placeholderData: (prev) => prev,
   });
 }
 
 export function useWorkspaces() {
   return useQuery({ queryKey: ["workspaces"], queryFn: () => api.get<Workspace[]>("/api/workspaces") });
+}
+
+/** A pending pre-login response must never repopulate the health cache. */
+export async function refreshHealth(client: QueryClient) {
+  const filters = { queryKey: ["doctor"] };
+  await client.cancelQueries(filters);
+  await client.invalidateQueries(filters);
 }
 
 export function useDoctor() {

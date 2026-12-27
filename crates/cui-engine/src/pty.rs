@@ -5,13 +5,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use ts_rs::TS;
 
 use crate::locks::{LockOwner, SessionLocks};
@@ -21,6 +23,25 @@ const MAX_PTYS: usize = 16;
 /// Input chunks waiting for the program to read them. Typing never comes close; a program that
 /// stops reading while you paste a lot fills it, and further input is refused instead of blocking.
 const WRITE_QUEUE: usize = 1024;
+const INPUT_UNIT: usize = 8192;
+const EXIT_DRAIN: Duration = Duration::from_secs(1);
+const REPLAY_RETENTION: Duration = Duration::from_secs(30);
+
+// One queue item per frame. Reserving the entire byte budget first prevents
+// partial pastes, including a second tab inserting Return between chunks.
+struct InputFrame {
+    bytes: Vec<u8>,
+    _budget: OwnedSemaphorePermit,
+}
+
+fn input_units(data: &[u8]) -> Result<u32> {
+    let units = data.len().div_ceil(INPUT_UNIT).max(1);
+    anyhow::ensure!(
+        units <= WRITE_QUEUE,
+        "The paste is too large. Send it in smaller parts."
+    );
+    Ok(units as u32)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -30,6 +51,8 @@ pub enum PtyKind {
     Codex { session_id: Option<String> },
     /// `codex login`.
     Login,
+    /// Interactive Antigravity sign-in without launching a browser on the server.
+    AgyLogin,
     /// The user's login shell.
     Shell,
 }
@@ -53,9 +76,13 @@ pub struct PtySession {
     pub pid: Option<i32>,
     /// Input goes to a writer thread: a blocking PTY write must never stall the async runtime
     /// (the master isn't non-blocking, and a busy program doesn't read stdin).
-    writer: mpsc::SyncSender<Vec<u8>>,
+    writer: mpsc::Sender<InputFrame>,
+    input_budget: Arc<Semaphore>,
+    finished_at: std::sync::OnceLock<Instant>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    shutdown: mpsc::SyncSender<()>,
+    failed: watch::Sender<bool>,
+    ended: AtomicBool,
     replay: Mutex<VecDeque<u8>>,
     out: broadcast::Sender<Bytes>,
     exit: watch::Sender<Option<i32>>,
@@ -86,13 +113,25 @@ impl PtySession {
 
     /// Queues input for the program (never blocks).
     pub fn write(&self, data: &[u8]) -> Result<()> {
-        match self.writer.try_send(data.to_vec()) {
-            Ok(()) => Ok(()),
-            Err(mpsc::TrySendError::Full(_)) => Err(anyhow!(
-                "The terminal isn't reading input right now; some input was dropped."
-            )),
-            Err(mpsc::TrySendError::Disconnected(_)) => Err(anyhow!("The terminal has closed.")),
-        }
+        let budget = self
+            .input_budget
+            .clone()
+            .try_acquire_many_owned(input_units(data)?)
+            .map_err(|_| anyhow!("The terminal is not accepting input."))?;
+        self.enqueue(data, budget)
+    }
+
+    fn enqueue(&self, data: &[u8], budget: OwnedSemaphorePermit) -> Result<()> {
+        anyhow::ensure!(
+            !self.ended.load(Ordering::Acquire),
+            "The terminal has closed."
+        );
+        self.writer
+            .send(InputFrame {
+                bytes: data.to_vec(),
+                _budget: budget,
+            })
+            .map_err(|_| anyhow!("The terminal has stopped reading input."))
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
@@ -109,12 +148,139 @@ impl PtySession {
             .map_err(|e| anyhow!("{e}"))
     }
 
-    pub fn kill(&self) {
-        let _ = self.killer.lock().unwrap_or_else(|p| p.into_inner()).kill();
+    /// Flow control on WebSocket input. Never consume further frames after a
+    /// refused write. The client must decide what to resend after reconnect.
+    pub async fn write_wait(&self, data: &[u8]) -> Result<()> {
+        let budget = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.input_budget
+                .clone()
+                .acquire_many_owned(input_units(data)?),
+        )
+        .await
+        .context("The terminal is not reading input. Check the last command before retrying.")?
+        .context("The terminal has stopped reading input.")?;
+        self.enqueue(data, budget)
+    }
+
+    pub async fn input_failed(&self) {
+        let mut failed = self.failed.subscribe();
+        let _ = failed.wait_for(|failed| *failed).await;
+    }
+
+    pub async fn wait_for_exit(&self) {
+        let mut exit = self.exit.subscribe();
+        let _ = exit.wait_for(Option::is_some).await;
     }
 
     pub fn exited(&self) -> bool {
         self.exit.borrow().is_some()
+    }
+}
+
+/// Until the waiter has taken ownership, even a failed thread spawn must reap
+/// the child. portable-pty starts the child in its own session and process group.
+struct UnclaimedChild(Option<Box<dyn Child + Send + Sync>>);
+
+impl UnclaimedChild {
+    fn take(&mut self) -> Box<dyn Child + Send + Sync> {
+        self.0
+            .take()
+            .expect("the waiter takes the process exactly once")
+    }
+}
+impl Drop for UnclaimedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if let Some(pid) = child.process_id() {
+                crate::procutil::signal_group(pid as i32, libc::SIGKILL);
+                crate::procutil::signal(pid as i32, libc::SIGKILL);
+            } else {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Only this thread can reap the child. Its PID cannot be reused during the
+/// signal sequence. Processes outside its group are identified by start time.
+fn end_program(child: &mut dyn Child) {
+    use crate::procutil::{descendants, signal, signal_group, start_time_us};
+    let Some(pid) = child
+        .process_id()
+        .and_then(|p| i32::try_from(p).ok())
+        .filter(|p| *p > 1)
+    else {
+        let _ = child.kill();
+        return;
+    };
+    let mut known = HashMap::new();
+    for (sig, grace) in [
+        (libc::SIGHUP, 150),
+        (libc::SIGTERM, 350),
+        (libc::SIGKILL, 0),
+    ] {
+        for p in descendants(pid) {
+            if let Some(start) = start_time_us(p) {
+                known.entry(p).or_insert(start);
+            }
+        }
+        signal_group(pid, sig);
+        for (&p, &start) in &known {
+            if start_time_us(p) == Some(start) {
+                signal(p, sig);
+            }
+        }
+        if grace != 0 {
+            std::thread::sleep(Duration::from_millis(grace));
+        }
+    }
+}
+
+fn wait_for_program(mut child: Box<dyn Child + Send + Sync>, close: mpsc::Receiver<()>) -> i32 {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.exit_code() as i32,
+            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return -1,
+            Err(e) => tracing::warn!(error = %e, "waiting for terminal"),
+            Ok(None) => {}
+        }
+        match close.recv_timeout(Duration::from_millis(150)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => end_program(child.as_mut()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Wait for the next readable chunk. A descendant may have inherited a slave
+/// handle, so waiting for EOF alone can strand a dead terminal indefinitely.
+fn readable(fd: std::os::fd::RawFd, ended: &AtomicBool, drain: &mut Option<Instant>) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        if ended.load(Ordering::Acquire)
+            && drain.get_or_insert_with(Instant::now).elapsed() >= EXIT_DRAIN
+        {
+            return false;
+        }
+        // SAFETY: the PTY master remains open for the reader's entire lifetime.
+        let n = unsafe { libc::poll(&mut descriptor, 1, 150) };
+        if n > 0 {
+            return true;
+        }
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if ended.load(Ordering::Acquire) {
+            return false;
+        }
     }
 }
 
@@ -127,13 +293,37 @@ pub struct PtySpec {
 
 #[derive(Clone)]
 pub struct PtyManager {
+    spawning: Arc<Mutex<()>>,
+    slots: Arc<Semaphore>,
     ptys: Arc<Mutex<HashMap<String, Arc<PtySession>>>>,
     locks: SessionLocks,
+}
+
+/// A handoff can wait for an idle actor without giving up the last PTY
+/// slot or racing worktree cleanup. Dropping a cancelled launch releases both.
+pub struct PtyLaunch<'a> {
+    manager: &'a PtyManager,
+    spec: PtySpec,
+    pair: portable_pty::PtyPair,
+    slot: OwnedSemaphorePermit,
+    _folder: crate::locks::FolderGuard,
+}
+
+impl PtyLaunch<'_> {
+    pub fn spawn(
+        self,
+        program: Option<PathBuf>,
+        env: Vec<(String, String)>,
+    ) -> Result<Arc<PtySession>> {
+        self.manager.publish(self, program, env)
+    }
 }
 
 impl PtyManager {
     pub fn new(locks: SessionLocks) -> Self {
         Self {
+            spawning: Arc::default(),
+            slots: Arc::new(Semaphore::new(MAX_PTYS)),
             ptys: Arc::new(Mutex::new(HashMap::new())),
             locks,
         }
@@ -172,16 +362,50 @@ impl PtyManager {
     pub fn spawn(
         &self,
         spec: PtySpec,
-        claude_bin: Option<PathBuf>,
+        program: Option<PathBuf>,
         env: Vec<(String, String)>,
     ) -> Result<Arc<PtySession>> {
-        {
-            let ptys = self.ptys.lock().unwrap_or_else(|p| p.into_inner());
-            if ptys.values().filter(|p| !p.exited()).count() >= MAX_PTYS {
-                anyhow::bail!("Too many open terminals ({MAX_PTYS}). Close one first.");
-            }
-        }
+        self.reserve(spec)?.spawn(program, env)
+    }
+
+    pub fn reserve(&self, spec: PtySpec) -> Result<PtyLaunch<'_>> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|e| match e {
+                tokio::sync::TryAcquireError::Closed => anyhow!("The server is shutting down."),
+                tokio::sync::TryAcquireError::NoPermits => {
+                    anyhow!("Too many open terminals ({MAX_PTYS}). Close one first.")
+                }
+            })?;
+        let folder = self.locks.launching(&spec.cwd)?;
+        let size = PtySize {
+            rows: spec.rows.clamp(2, 500),
+            cols: spec.cols.clamp(2, 1000),
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pair = native_pty_system().openpty(size).context("open pty")?;
+        Ok(PtyLaunch {
+            manager: self,
+            spec,
+            pair,
+            slot,
+            _folder: folder,
+        })
+    }
+
+    fn publish(
+        &self,
+        launch: PtyLaunch<'_>,
+        program: Option<PathBuf>,
+        env: Vec<(String, String)>,
+    ) -> Result<Arc<PtySession>> {
+        let _spawn = self.spawning.lock().unwrap_or_else(|p| p.into_inner());
+        anyhow::ensure!(!self.slots.is_closed(), "The server is shutting down.");
         let id = uuid::Uuid::new_v4().to_string();
+        let spec = &launch.spec;
         let locked_session = match &spec.kind {
             PtyKind::Codex {
                 session_id: Some(s),
@@ -189,6 +413,9 @@ impl PtyManager {
                 self.locks
                     .acquire(s, LockOwner::Pty(id.clone()))
                     .map_err(|owner| match owner {
+                        LockOwner::Maintenance => {
+                            anyhow!("This session is being archived or removed.")
+                        }
                         LockOwner::Chat => {
                             anyhow!("This session is running in the chat view. Stop it first.")
                         }
@@ -198,7 +425,7 @@ impl PtyManager {
             }
             _ => None,
         };
-        let result = self.spawn_inner(&id, spec, claude_bin, env);
+        let result = self.spawn_inner(&id, launch, program, env);
         if result.is_err()
             && let Some(s) = &locked_session
         {
@@ -210,20 +437,20 @@ impl PtyManager {
     fn spawn_inner(
         &self,
         id: &str,
-        spec: PtySpec,
-        claude_bin: Option<PathBuf>,
+        launch: PtyLaunch<'_>,
+        program: Option<PathBuf>,
         env: Vec<(String, String)>,
     ) -> Result<Arc<PtySession>> {
-        let size = PtySize {
-            rows: spec.rows.clamp(2, 500),
-            cols: spec.cols.clamp(2, 1000),
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-        let pair = native_pty_system().openpty(size).context("open pty")?;
+        let PtyLaunch {
+            spec,
+            pair,
+            slot,
+            _folder,
+            ..
+        } = launch;
         let mut cmd = match &spec.kind {
             PtyKind::Codex { session_id } => {
-                let bin = claude_bin.ok_or_else(|| anyhow!("The Codex CLI was not found."))?;
+                let bin = program.ok_or_else(|| anyhow!("The Codex CLI was not found."))?;
                 let mut c = CommandBuilder::new(bin);
                 if let Some(s) = session_id {
                     c.args(["resume", s.as_str()]);
@@ -231,9 +458,15 @@ impl PtyManager {
                 c
             }
             PtyKind::Login => {
-                let bin = claude_bin.ok_or_else(|| anyhow!("The Codex CLI was not found."))?;
+                let bin = program.ok_or_else(|| anyhow!("The Codex CLI was not found."))?;
                 let mut c = CommandBuilder::new(bin);
                 c.args(["login"]);
+                c
+            }
+            PtyKind::AgyLogin => {
+                let bin = program.ok_or_else(|| anyhow!("The Antigravity CLI was not found."))?;
+                let mut c = CommandBuilder::new(bin);
+                c.args(["login", "--no-browser"]);
                 c
             }
             PtyKind::Shell => {
@@ -257,55 +490,64 @@ impl PtyManager {
             cmd.env("LANG", "en_US.UTF-8");
         }
         cmd.cwd(&spec.cwd);
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| anyhow!("{e}"))?;
-        let pid = child.process_id().map(|p| p as i32);
-        drop(pair.slave);
-        let killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow!("{e}"))?;
         let mut writer = pair.master.take_writer().map_err(|e| anyhow!("{e}"))?;
-        // Writer thread: queued input → PTY. Ends when the session (the sender) is dropped or the
-        // program's side closes.
-        let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE);
+        let fd = pair
+            .master
+            .as_raw_fd()
+            .ok_or_else(|| anyhow!("Terminal has no file descriptor."))?;
+        let child = pair.slave.spawn_command(cmd).map_err(|e| anyhow!("{e}"))?;
+        let pid = child.process_id().map(|p| p as i32);
+        let mut child = UnclaimedChild(Some(child));
+        drop(pair.slave);
+        let (write_tx, write_rx) = mpsc::channel::<InputFrame>();
+        let input_budget = Arc::new(Semaphore::new(WRITE_QUEUE));
+        let budget = input_budget.clone();
+        let (failed, _) = watch::channel(false);
+        let failure = failed.clone();
         std::thread::Builder::new()
             .name(format!("pty-write-{id}"))
             .spawn(move || {
-                while let Ok(chunk) = write_rx.recv() {
+                while let Ok(frame) = write_rx.recv() {
                     if writer
-                        .write_all(&chunk)
+                        .write_all(&frame.bytes)
                         .and_then(|()| writer.flush())
                         .is_err()
                     {
+                        budget.close();
+                        failure.send_replace(true);
                         break;
                     }
                 }
             })?;
         let (out, _) = broadcast::channel(1024);
         let (exit_tx, _) = watch::channel(None);
+        let (shutdown, close) = mpsc::sync_channel(1);
         let session = Arc::new(PtySession {
             id: id.to_owned(),
             kind: spec.kind.clone(),
             cwd: spec.cwd.clone(),
             pid,
             writer: write_tx,
+            input_budget,
+            finished_at: std::sync::OnceLock::new(),
             master: Mutex::new(pair.master),
-            killer: Mutex::new(killer),
+            shutdown,
+            failed,
+            ended: AtomicBool::new(false),
             replay: Mutex::new(VecDeque::with_capacity(64 * 1024)),
             out,
             exit: exit_tx,
         });
-        self.ptys
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.to_owned(), session.clone());
-
-        // Reader thread: PTY output → replay buffer + subscribers.
         let s = session.clone();
-        std::thread::Builder::new()
+        let output = std::thread::Builder::new()
             .name(format!("pty-read-{id}"))
             .spawn(move || {
                 let mut buf = [0u8; 16 * 1024];
-                loop {
+                let mut drain = None;
+                while readable(fd, &s.ended, &mut drain) {
                     match reader.read(&mut buf) {
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let mut replay = s.replay.lock().unwrap_or_else(|p| p.into_inner());
@@ -318,21 +560,32 @@ impl PtyManager {
                 }
             })?;
 
-        // Waiter thread: exit status, then release the session lock.
+        // Never signal exit (or release the lock) until the last chunk is in replay and broadcast.
         let s = session.clone();
         let locks = self.locks.clone();
         std::thread::Builder::new()
             .name(format!("pty-wait-{id}"))
             .spawn(move || {
-                let code = child.wait().map(|st| st.exit_code() as i32).unwrap_or(-1);
-                s.exit.send_replace(Some(code));
+                let code = wait_for_program(child.take(), close);
+                s.ended.store(true, Ordering::Release);
+                s.input_budget.close();
+                if output.join().is_err() {
+                    tracing::warn!(id = %s.id, "terminal output reader failed");
+                }
                 if let PtyKind::Codex {
                     session_id: Some(sid),
                 } = &s.kind
                 {
                     locks.release(sid, &LockOwner::Pty(s.id.clone()));
                 }
+                drop(slot);
+                let _ = s.finished_at.set(Instant::now());
+                s.exit.send_replace(Some(code));
             })?;
+        self.ptys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned(), session.clone());
         Ok(session)
     }
 
@@ -349,42 +602,120 @@ impl PtyManager {
         out
     }
 
-    pub fn close(&self, id: &str) {
-        if let Some(p) = self
-            .ptys
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id)
-        {
-            p.kill();
+    pub async fn close(&self, id: &str) -> Result<()> {
+        if let Some(session) = self.get(id) {
+            let mut exit = session.exit.subscribe();
+            // Concurrent closes share the same waiter and observe the same result.
+            if !session.exited() {
+                match session.shutdown.try_send(()) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
+                    Err(mpsc::TrySendError::Disconnected(()))
+                        if !session.ended.load(Ordering::Acquire) =>
+                    {
+                        anyhow::bail!(
+                            "The terminal process could not be stopped. Try closing it again."
+                        )
+                    }
+                    Err(_) => {}
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(4), exit.wait_for(Option::is_some))
+                .await
+                .context("The terminal hasn't finished closing. Try again.")?
+                .context("The terminal did not confirm exit.")?;
+            self.ptys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(id);
         }
+        Ok(())
     }
 
-    pub fn close_all(&self) {
-        let all: Vec<Arc<PtySession>> = self
-            .ptys
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
-        for p in all {
-            p.kill();
-        }
-    }
-
-    /// Drops exited terminals nobody is attached to.
-    pub fn prune(&self) {
+    pub fn running_count(&self) -> usize {
         self.ptys
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|_, p| !p.exited() || p.out.receiver_count() > 0);
+            .values()
+            .filter(|p| !p.exited())
+            .count()
+    }
+
+    pub async fn close_all(&self) {
+        // A request may already have passed HTTP admission. Fence both new
+        // reservations and in-flight launches before snapshotting the registry.
+        {
+            let _spawn = self.spawning.lock().unwrap_or_else(|p| p.into_inner());
+            self.slots.close();
+        }
+        let ids: Vec<_> = self
+            .ptys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        futures_util::future::join_all(ids.into_iter().map(|id| async move {
+            if let Err(e) = self.close(&id).await {
+                tracing::warn!(%id,error=%e,"terminal did not confirm shutdown");
+            }
+        }))
+        .await;
+    }
+
+    /// Retain a newly exited terminal long enough for its first attachment.
+    pub fn prune(&self) {
+        self.prune_at(Instant::now());
+    }
+
+    fn prune_at(&self, now: Instant) {
+        self.ptys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, p| {
+                !p.exited()
+                    || p.out.receiver_count() > 0
+                    || p.finished_at
+                        .get()
+                        .is_none_or(|at| now.saturating_duration_since(*at) < REPLAY_RETENTION)
+            });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_shutdown_fences_unpublished_launch() {
+        let m = PtyManager::new(SessionLocks::default());
+        let spec = || PtySpec {
+            kind: PtyKind::Shell,
+            cwd: std::env::temp_dir(),
+            cols: 80,
+            rows: 24,
+        };
+        let launch = m.reserve(spec()).unwrap();
+        m.close_all().await;
+        assert!(
+            launch
+                .spawn(None, vec![("SHELL".into(), "/usr/bin/false".into())])
+                .is_err()
+        );
+        assert!(m.reserve(spec()).is_err());
+        assert!(m.list().is_empty());
+    }
+
+    #[test]
+    fn drain_stops_even_with_a_continuously_readable_fd() {
+        use std::os::fd::AsRawFd;
+        let (read, mut write) = std::os::unix::net::UnixStream::pair().unwrap();
+        write.write_all(b"output").unwrap();
+        let ended = AtomicBool::new(true);
+        let mut drain = None;
+        assert!(readable(read.as_raw_fd(), &ended, &mut drain));
+        drain = Some(Instant::now() - EXIT_DRAIN);
+        assert!(!readable(read.as_raw_fd(), &ended, &mut drain));
+    }
 
     #[tokio::test]
     async fn shell_round_trip() {
@@ -451,10 +782,77 @@ mod tests {
         })
         .await
         .unwrap();
-        let (_, _, exit) = shell.subscribe();
-        assert_eq!(*exit.borrow(), Some(7));
         manager.prune();
+        assert_eq!(manager.running_count(), 0);
+        let (_, out, exit) = manager.get(&shell.id).unwrap().subscribe();
+        assert_eq!(*exit.borrow(), Some(7));
+        let later = Instant::now() + REPLAY_RETENTION;
+        manager.prune_at(later);
+        assert!(manager.get(&shell.id).is_some());
+        drop(out);
+        manager.prune_at(later);
         assert!(manager.get(&shell.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_a_stubborn_process_waits_for_exit_output_and_session_release() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        let locks = SessionLocks::default();
+        let manager = PtyManager::new(locks.clone());
+        let exe = cwd.join("stubborn");
+        std::fs::write(&exe,"#!/bin/sh\ntrap '' HUP TERM\nprintf ready > ready\n/bin/sleep 4\nprintf complete > finished\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let p = manager
+            .spawn(
+                PtySpec {
+                    kind: PtyKind::Codex {
+                        session_id: Some("temporary".into()),
+                    },
+                    cwd: cwd.to_owned(),
+                    cols: 80,
+                    rows: 24,
+                },
+                Some(exe),
+                vec![
+                    ("HOME".into(), cwd.display().to_string()),
+                    ("PATH".into(), "/bin:/usr/bin".into()),
+                ],
+            )
+            .unwrap();
+        for _ in 0..160 {
+            if cwd.join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(cwd.join("ready").exists());
+        let children = crate::procutil::descendants(p.pid.unwrap());
+        let a = manager.close(&p.id);
+        let b = async {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            assert!(manager.get(&p.id).is_some());
+            assert!(locks.acquire("temporary", LockOwner::Chat).is_err());
+            manager.close(&p.id).await
+        };
+        let (one, two) = tokio::join!(a, b);
+        one.unwrap();
+        two.unwrap();
+        assert!(manager.get(&p.id).is_none());
+        assert!(p.exited());
+        assert!(!crate::procutil::is_alive(p.pid.unwrap()));
+        assert!(!cwd.join("finished").exists());
+        locks.acquire("temporary", LockOwner::Chat).unwrap();
+        for pid in children {
+            for _ in 0..100 {
+                if !crate::procutil::is_alive(pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!crate::procutil::is_alive(pid));
+        }
     }
 
     #[test]

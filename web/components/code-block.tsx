@@ -4,18 +4,30 @@ import { Check, Copy } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { highlight, normalizeLang } from "@/lib/highlight";
 
-export function useCopy(): [boolean, (text: string) => void] {
+export function useCopy(): [boolean, (text: string) => void, string | null] {
   const [copied, setCopied] = useState(false);
-  const copy = (text: string) => {
-    navigator.clipboard?.writeText(text).then(
-      () => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1400);
-      },
-      () => {},
-    );
+  const [error, setError] = useState<string | null>(null);
+  const ticket = useRef(0);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    ticket.current++;
+    window.clearTimeout(timer.current);
+  }, []);
+  const copy = async (text: string) => {
+    const request = ++ticket.current;
+    window.clearTimeout(timer.current);
+    setError(null);
+    setCopied(false);
+    try {
+      await navigator.clipboard.writeText(text);
+      if (ticket.current !== request) return;
+      setCopied(true);
+      timer.current = window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      if (ticket.current === request) setError("Clipboard unavailable. Select the text and copy it manually.");
+    }
   };
-  return [copied, copy];
+  return [copied, copy, error];
 }
 
 /**
@@ -27,7 +39,7 @@ const HIGHLIGHT_EVERY_MS = 250;
 /** A code block: plain text immediately, highlighted once the grammar has loaded. */
 export function CodeBlock({ code, lang, maxHeight = 480, bare }: { code: string; lang?: string; maxHeight?: number; bare?: boolean }) {
   const [html, setHtml] = useState<ReactNode | null>(null);
-  const [copied, copy] = useCopy();
+  const [copied, copy, copyError] = useCopy();
   const lastRun = useRef(0);
   useEffect(() => {
     let alive = true;
@@ -48,19 +60,20 @@ export function CodeBlock({ code, lang, maxHeight = 480, bare }: { code: string;
   return (
     <div className={bare ? "group relative" : "well code-breakout group relative overflow-hidden rounded-well border border-well-edge"}>
       {!bare && (
-        <div className="flex h-8 items-center justify-between border-b border-well-edge px-3 text-[11px] text-fg-faint">
-          <span className="font-mono">{label || "text"}</span>
+        <div className="flex min-h-9 items-center justify-between gap-2 border-b border-well-edge px-3 text-xs text-fg-muted">
+          <span className="truncate font-mono">{label || "text"}</span>
           <button
             type="button"
             onClick={() => copy(code)}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-fg-faint opacity-70 transition-opacity hover:bg-hover hover:text-fg group-hover:opacity-100 pointer-coarse:opacity-100"
-            aria-label="Copy code"
+            className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-fg-muted transition-colors hover:bg-hover hover:text-fg pointer-coarse:min-h-11"
+            aria-live="polite" aria-label={copied ? "Copied code" : "Copy code"}
           >
             {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
             {copied ? "Copied" : "Copy"}
           </button>
         </div>
       )}
+      {copyError && <p role="alert" className="px-3 py-1 text-xs text-danger">{copyError}</p>}
       <div className="overflow-auto" style={{ maxHeight }}>
         <div className="code-text min-w-fit px-3.5 py-3 [&_pre]:!bg-transparent [&_pre]:whitespace-pre">
           {html ?? <pre className="whitespace-pre">{code}</pre>}

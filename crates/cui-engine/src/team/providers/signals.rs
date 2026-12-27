@@ -233,7 +233,7 @@ fn retry_after(v: &Value) -> Option<Duration> {
     Some(duration.min(MAX_DELAY))
 }
 
-pub(super) fn ensure_complete(value: &Value) -> Result<()> {
+pub(crate) fn ensure_complete(value: &Value) -> Result<()> {
     for key in ["finishReason", "finish_reason", "stop_reason", "stopReason"] {
         if let Some(reason) = value.get(key).filter(|v| !v.is_null())
             && !matches!(

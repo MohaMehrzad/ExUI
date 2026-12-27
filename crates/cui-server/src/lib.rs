@@ -33,9 +33,8 @@ use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{delete, get, post};
 use cui_engine::Engine;
-use tokio::sync::Notify;
 
-use crate::state::AppState;
+use crate::state::{AppState, Shutdown};
 
 pub const DEFAULT_PORT: u16 = 7700;
 /// Images are sent base64 inside JSON.
@@ -194,10 +193,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/control/audit", get(c::audit_log))
         .route("/api/control/mcp", get(x::mcp_list).post(x::mcp_add))
-        .route("/api/control/mcp/test", post(x::mcp_test))
+        // A static /test route would shadow PUT and DELETE for a server named "test".
         .route(
             "/api/control/mcp/{name}",
-            axum::routing::put(x::mcp_update).delete(x::mcp_remove),
+            axum::routing::put(x::mcp_update)
+                .delete(x::mcp_remove)
+                .post(x::mcp_test),
         )
         .route("/api/control/mcp/{name}/secret", get(x::mcp_secret))
         .route("/api/control/mcp/{name}/{action}", post(x::mcp_action))
@@ -288,7 +289,7 @@ pub async fn detect_tailscale_host() -> Option<String> {
 pub struct RunningServer {
     pub updates: Arc<updates::Updates>,
     pub addr: SocketAddr,
-    pub shutdown: Arc<Notify>,
+    pub shutdown: Arc<Shutdown>,
     pub handle: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -309,7 +310,7 @@ pub async fn start(engine: Arc<Engine>, cfg: ServerConfig) -> Result<RunningServ
     })?;
     let addr = listener.local_addr()?;
     let site = Arc::new(assets::StaticSite::load());
-    let shutdown = Arc::new(Notify::new());
+    let shutdown = Arc::new(Shutdown::default());
     let push = Arc::new(push::Push::load(engine.app_db.clone()).await?);
     push::spawn_notifier(push.clone(), engine.sessions.clone());
     let updates = updates::Updates::new(&engine.paths, cfg.managed_worker);
@@ -332,15 +333,19 @@ pub async fn start(engine: Arc<Engine>, cfg: ServerConfig) -> Result<RunningServ
         engine: engine.clone(),
     };
     updates::start(state.clone(), cfg.trial)?;
-    control::listen(&engine.paths.control_socket(), state.clone()).await?;
+    let control = control::listen(&engine.paths.control_socket(), state.clone()).await?;
     // Tailscale may be installed, renamed or turned on after ExUI started: keep the
     // allowlist current so Tailscale Serve requests are accepted without a restart.
     let hosts = state.hosts.clone();
+    let host_stop = shutdown.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(TAILSCALE_RECHECK);
         tick.tick().await;
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = host_stop.notified() => break,
+                _ = tick.tick() => {}
+            }
             if let Some(ts) = detect_tailscale_host().await
                 && !hosts.allows(&ts)
             {
@@ -349,11 +354,13 @@ pub async fn start(engine: Arc<Engine>, cfg: ServerConfig) -> Result<RunningServ
             }
         }
     });
+    let gate = state.update_gate.clone();
     let app = router(state);
     tracing::info!(%addr, "ExUI listening on http://localhost:{}", addr.port());
     let stop = shutdown.clone();
     let handle = tokio::spawn(async move {
         let (stopping_tx, mut stopping) = tokio::sync::watch::channel(false);
+        let requested = stop.clone();
         let signal = async move {
             let mut term =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -363,6 +370,8 @@ pub async fn start(engine: Arc<Engine>, cfg: ServerConfig) -> Result<RunningServ
                 _ = term.recv() => {},
                 _ = stop.notified() => {},
             }
+            stop.notify_waiters();
+            gate.close();
             tracing::info!(
                 "shutting down: waiting for running turns (up to {}s)",
                 SHUTDOWN_GRACE.as_secs()
@@ -376,7 +385,9 @@ pub async fn start(engine: Arc<Engine>, cfg: ServerConfig) -> Result<RunningServ
         tokio::select! {
             // The server stopped on its own (an accept error): still stop Codex cleanly.
             result = &mut serve => {
+                requested.notify_waiters();
                 engine.shutdown(SHUTDOWN_GRACE).await;
+                control.abort();
                 let _ = std::fs::remove_file(engine.paths.control_socket());
                 return result.map_err(Into::into);
             }
@@ -393,6 +404,7 @@ pub async fn start(engine: Arc<Engine>, cfg: ServerConfig) -> Result<RunningServ
             }
         };
         tokio::join!(engine.shutdown(SHUTDOWN_GRACE), drain);
+        control.abort();
         let _ = std::fs::remove_file(engine.paths.control_socket());
         Ok(())
     });

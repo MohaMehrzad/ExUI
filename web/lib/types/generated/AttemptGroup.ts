@@ -7,6 +7,6 @@ export type AttemptGroup = { id: string, repo: string, prompt: string,
  */
 base: string, createdAt: number, 
 /**
- * open | kept | discarded
+ * preparing | interrupted | open | kept | discarded
  */
 status: string, kept: number | null, attempts: Array<Attempt>, };

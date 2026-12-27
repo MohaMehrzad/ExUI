@@ -1,11 +1,11 @@
 "use client";
 
 import clsx from "clsx";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ErrorBox, Meter, Notice, PageHeader, Section, Segmented, SkeletonRows } from "@/components/control/kit";
 import { EmptyState } from "@/components/ui";
 import { useUsage, useUsageHistory } from "@/lib/control/queries";
-import { usageTime } from "@/lib/usage";
+import { historyWindow, usageTime } from "@/lib/usage";
 import { windowLabel } from "@/lib/codex";
 import { basename, plural, formatTokens } from "@/lib/format";
 
@@ -33,15 +33,30 @@ function History() {
   const [by, setBy] = useState<"day" | "project" | "model">("day");
   // The day whose label shows on touch screens (no hover there): tap a bar to read it.
   const [pickedDay, setPickedDay] = useState<string | null>(null);
-  const [since] = useState(() => new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10));
-  const { data, isLoading, error, refetch } = useUsageHistory(by, since);
+  const [{ since, through }, setWindow] = useState(() => historyWindow(Date.now()));
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = () => {
+      const now = Date.now();
+      setWindow(historyWindow(now));
+      clearTimeout(timer);
+      timer = setTimeout(refresh, 86_400_000 - now % 86_400_000);
+    };
+    refresh();
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
+  const { data, isLoading, error, refetch } = useUsageHistory(by, since, through);
   const rows = data?.rows ?? [];
   const total = rows.reduce((n, r) => n + r.tokens, 0);
   const max = Math.max(...rows.map((r) => r.tokens), 0.0001);
   return (
     <Section
       title="Last 30 days"
-      description="Tokens reported in local Codex history. Some sessions do not record usage."
+      description="Tokens reported in local Codex history by UTC date. Sessions without readings are excluded."
       actions={
         <Segmented
           label="Group by"
@@ -66,7 +81,7 @@ function History() {
       ) : (
         <div className="py-4">
           <p className="mb-4 text-[13px] text-fg-muted">
-            <span className="text-[22px] font-semibold tabular-nums text-fg">{formatTokens(total)} tokens</span> across {plural(rows.reduce((n, r) => n + r.sessions, 0), "session")}
+            <span className="text-[22px] font-semibold tabular-nums text-fg">{formatTokens(total)} tokens</span> across {plural(data?.sessions ?? 0, "session")}
           </p>
           {by === "day" ? (
             <div className="flex h-32 items-end gap-[3px]" role="img" aria-label={`Daily tokens over the last 30 days, total ${formatTokens(total)}`}>

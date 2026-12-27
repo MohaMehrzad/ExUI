@@ -10,6 +10,14 @@ records: unknown[],
  */
 hasMore: boolean, cursor: string | null, leafUuid: string | null, total: number, 
 /**
+ * The requested cursor no longer belongs to the active branch.
+ */
+cursorReset?: boolean, 
+/**
+ * A readable prefix must not be mistaken for the complete conversation.
+ */
+warning?: string, 
+/**
  * Last surviving turn's settings, for reopening stopped native sessions.
  */
 model?: string, effort?: string, };

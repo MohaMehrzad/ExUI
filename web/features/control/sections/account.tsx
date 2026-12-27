@@ -3,8 +3,9 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { ConfirmDialog, ErrorBox, PageHeader, Row, Section, SkeletonRows, StatusText } from "@/components/control/kit";
-import { Button, Dialog } from "@/components/ui";
-import { TerminalView } from "@/features/terminal/terminal-panel";
+import { Button } from "@/components/ui";
+import { refreshHealth, useDoctor } from "@/lib/queries";
+import { TerminalDialog } from "@/features/terminal/terminal-panel";
 import { api } from "@/lib/api";
 import { runAction, useAccount } from "@/lib/control/queries";
 import type { PtyInfo } from "@/lib/types";
@@ -23,9 +24,14 @@ export default function Account() {
   const [term, setTerm] = useState<PtyInfo | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const loggedIn = data?.loggedIn === true;
+  const { data: doctor } = useDoctor();
+  const [starting, setStarting] = useState(false);
 
   const signIn = async () => {
+    if (starting || term) return;
+    setStarting(true);
     const info = await runAction("Couldn't start sign-in", () => api.post<PtyInfo>("/api/terminals", { kind: "login", cols: 100, rows: 28 }));
+    setStarting(false);
     if (info) setTerm(info);
   };
 
@@ -50,8 +56,8 @@ export default function Account() {
               {str(data?.apiProvider) && str(data?.apiProvider) !== "firstParty" && <Row title="Provider" description={str(data?.apiProvider)} />}
             </>
           )}
-          <Row title={loggedIn ? "Switch account" : "Sign in"} description="Opens Codex's sign-in on this Mac. Follow the link it shows, then come back.">
-            <Button variant={loggedIn ? "secondary" : "primary"} onClick={signIn}>
+          <Row title={loggedIn ? "Switch account" : "Sign in"} description={doctor?.cli.found === false ? "Codex isn’t installed. See Health in Advanced for the available sign-in options." : "Opens Codex’s sign-in on this Mac. Follow the link it shows, then come back."}>
+            <Button loading={starting} disabled={doctor?.cli.found === false} variant={loggedIn ? "secondary" : "primary"} onClick={signIn}>
               {loggedIn ? "Sign in again…" : "Sign in…"}
             </Button>
             {loggedIn && (
@@ -62,25 +68,10 @@ export default function Account() {
           </Row>
         </Section>
       )}
-      <Dialog
-        open={!!term}
-        onOpenChange={(o) => {
-          if (!o && term) {
-            api.del(`/api/terminals/${term.id}`).catch(() => {});
-            setTerm(null);
-            void qc.invalidateQueries({ queryKey: ["control"] });
-          }
-        }}
-        title="Sign in to Codex"
-        size="fill"
-        className="max-w-3xl"
-      >
-        {term && (
-          <div className="min-h-0 flex-1 overflow-hidden rounded-well border border-well-edge">
-            <TerminalView ptyId={term.id} onExit={() => void qc.invalidateQueries({ queryKey: ["control"] })} />
-          </div>
-        )}
-      </Dialog>
+      {term && (
+        <TerminalDialog key={term.id} ptyId={term.id} title="Sign in to Codex"
+          onClose={() => setTerm((current) => current?.id === term.id ? null : current)} />
+      )}
       <ConfirmDialog
         open={signingOut}
         onOpenChange={setSigningOut}
@@ -90,7 +81,7 @@ export default function Account() {
         danger
         onConfirm={async () => {
           await runAction("Couldn't sign out", () => api.post("/api/control/account/logout"), "Signed out");
-          await qc.invalidateQueries({ queryKey: ["control"] });
+          await Promise.all([refreshHealth(qc), qc.invalidateQueries({ queryKey: ["control"] })]);
         }}
       />
     </>

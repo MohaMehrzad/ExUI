@@ -10,7 +10,8 @@ use admission::Pools;
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use signals::{Failure, ensure_complete};
+use signals::Failure;
+pub(crate) use signals::ensure_complete;
 pub(crate) use signals::{FailureKind, failure_kind};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -59,18 +60,17 @@ pub(crate) struct Providers {
     workspaces: Option<crate::Workspaces>,
     project: Option<PathBuf>,
     model_provider: String,
+    // A standalone Antigravity transcript has no Codex thread handshake.
+    // Bind its first verified GPT catalog to this project's configured provider.
+    standalone_provider: Option<Arc<std::sync::OnceLock<String>>>,
     pools: Arc<Pools>,
 }
 
-fn executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.is_absolute()
-        && path
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
 impl Providers {
+    pub(super) fn has_codex(&self) -> bool {
+        self.codex.is_some()
+    }
+
     pub(super) fn has_antigravity(&self) -> bool {
         self.google.is_some()
     }
@@ -92,13 +92,7 @@ impl Providers {
         env: &EnvSnapshot,
         workspaces: Option<crate::Workspaces>,
     ) -> Self {
-        let google = match std::env::var_os("EXUI_AGY_BIN") {
-            Some(path) => Some(PathBuf::from(path)).filter(|p| executable(p)),
-            None => env.which("agy").filter(|p| executable(p)).or_else(|| {
-                let bin = Path::new(env.vars.get("HOME")?).join(".local/bin/agy");
-                executable(&bin).then_some(bin)
-            }),
-        };
+        let google = crate::env::resolve_agy(env);
         Self {
             codex,
             google,
@@ -106,14 +100,31 @@ impl Providers {
             workspaces,
             project: None,
             model_provider: String::new(),
+            standalone_provider: None,
             pools: POOLS.clone(),
         }
     }
 
     pub(super) fn accepts_memory(&self) -> bool {
-        self.model_provider == "openai"
-            || self.model_provider == "antigravity"
-            || (cfg!(test) && self.model_provider == "fixture")
+        match self.codex_provider() {
+            Some(provider) => provider == "openai" || (cfg!(test) && provider == "fixture"),
+            None => self.standalone_provider.is_some(),
+        }
+    }
+
+    fn codex_provider(&self) -> Option<&str> {
+        match &self.standalone_provider {
+            Some(value) => value.get().map(String::as_str),
+            None => Some(&self.model_provider)
+                .filter(|id| !id.is_empty())
+                .map(String::as_str),
+        }
+    }
+
+    pub(crate) fn in_antigravity_workspace(mut self, cwd: &Path) -> Self {
+        self.project = Some(cwd.to_owned());
+        self.standalone_provider = Some(Default::default());
+        self
     }
 
     pub(crate) fn in_workspace(mut self, cwd: &Path, model_provider: &str) -> Self {
@@ -141,7 +152,7 @@ impl Providers {
             "The workspace is no longer trusted. Start a new request after checking the folder."
         );
         ensure!(
-            !self.model_provider.is_empty(),
+            self.standalone_provider.is_some() || !self.model_provider.is_empty(),
             "Cannot verify the Codex model provider."
         );
         Ok(())
@@ -156,8 +167,15 @@ impl Providers {
             workspaces: None,
             project: None,
             model_provider: "fixture".into(),
+            standalone_provider: None,
             pools: Arc::new(Pools::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_codex(mut self) -> Self {
+        self.codex = None;
+        self
     }
 
     fn command(&self, transport: Transport, cwd: &Path) -> Result<Command> {
@@ -352,8 +370,14 @@ impl Providers {
     }
 
     pub(super) async fn fresh_models(&self, initial: &[Value]) -> Result<Vec<Value>> {
+        if self.codex.is_none() {
+            return Ok(Vec::new());
+        }
         #[cfg(test)]
-        if self.model_provider == "fixture" {
+        if self.model_provider == "fixture"
+            && self.standalone_provider.is_none()
+            && !initial.is_empty()
+        {
             return Ok(initial.to_vec());
         }
         #[cfg(not(test))]
@@ -363,6 +387,29 @@ impl Providers {
             let dir = tempfile::tempdir()?;
             let mut cmd = self.command(Transport::Codex, dir.path())?;
             let mut cli = Lines::codex(&mut cmd).await?;
+            if let Some(bound) = &self.standalone_provider {
+                self.check_workspace().await?;
+                let cwd = self.project.as_deref().context("Missing team project.")?;
+                let reply = cli
+                    .rpc(
+                        102,
+                        "config/read",
+                        json!({"cwd":cwd, "includeLayers":false}),
+                    )
+                    .await?;
+                let config = reply["config"]
+                    .as_object()
+                    .context("Could not verify the Codex provider.")?;
+                let configured = match config.get("model_provider") {
+                    None | Some(Value::Null) => "openai",
+                    Some(Value::String(id)) if !id.trim().is_empty() => id,
+                    _ => bail!("Invalid Codex model provider."),
+                };
+                ensure!(
+                    bound.get_or_init(|| configured.to_owned()) == configured,
+                    "The Codex provider changed. Reopen this session before using GPT advisors."
+                );
+            }
             let mut params = json!({"limit":100});
             let mut models = Vec::new();
             for id in 2..102 {
@@ -475,7 +522,10 @@ impl Providers {
                             {
                                 Ok(s) => s,
                                 Err(fb_err)
-                                    if failure_kind(&fb_err) == FailureKind::Unavailable =>
+                                    if matches!(
+                                        failure_kind(&fb_err),
+                                        FailureKind::Unavailable | FailureKind::RateLimited
+                                    ) =>
                                 {
                                     return Err(fb_err);
                                 }
@@ -508,7 +558,10 @@ impl Providers {
                                     s
                                 }
                                 Err(acp_err)
-                                    if failure_kind(&acp_err) == FailureKind::Unavailable =>
+                                    if matches!(
+                                        failure_kind(&acp_err),
+                                        FailureKind::Unavailable | FailureKind::RateLimited
+                                    ) =>
                                 {
                                     return Err(acp_err);
                                 }
@@ -641,7 +694,10 @@ impl Providers {
                                 .await
                                 .map_err(|_| expired())?,
                                 Err(fb_err)
-                                    if failure_kind(&fb_err) == FailureKind::Unavailable =>
+                                    if matches!(
+                                        failure_kind(&fb_err),
+                                        FailureKind::Unavailable | FailureKind::RateLimited
+                                    ) =>
                                 {
                                     Err(fb_err)
                                 }
@@ -671,7 +727,10 @@ impl Providers {
                                         .map_err(|_| expired())?
                                 }
                                 Err(acp_err)
-                                    if failure_kind(&acp_err) == FailureKind::Unavailable =>
+                                    if matches!(
+                                        failure_kind(&acp_err),
+                                        FailureKind::Unavailable | FailureKind::RateLimited
+                                    ) =>
                                 {
                                     Err(acp_err)
                                 }
@@ -684,7 +743,13 @@ impl Providers {
             } else {
                 timeout(
                     TIMEOUT,
-                    ask_codex(&mut cmd, &self.model_provider, request, before_send),
+                    ask_codex(
+                        &mut cmd,
+                        self.codex_provider()
+                            .context("No verified Codex provider for GPT advisors.")?,
+                        request,
+                        before_send,
+                    ),
                 )
                 .await
                 .map_err(|_| {

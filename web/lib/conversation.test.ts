@@ -87,3 +87,17 @@ describe("keys while streaming", () => {
     expect(a.parts.map((p) => p.key)).toEqual(["m1:0", "m1:1"]);
   });
 });
+
+it("preserves literal protocol-like XML in user prompts", () => {
+  const name = "<command-name>build</command-name>";
+  const output = "<local-command-stdout>x</local-command-stdout> explain";
+  const { records, order } = recordsOf([
+    user("literal", name + " explain"),
+    user("stdout", output),
+    { ...user("native", name), turnId: "native" },
+    { ...user("optimistic", name), optimistic: true },
+    { ...user("agy", name), entrypoint: "antigravity" },
+  ]);
+  expect(buildItems(records, order, null, false).map((item) => item.kind === "user" && item.text))
+    .toEqual([name + " explain", output, name, name, name]);
+});

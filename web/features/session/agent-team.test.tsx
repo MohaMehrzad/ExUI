@@ -16,7 +16,7 @@ const google: TeamCatalog["google"] = {
     { value: sonnet, displayName: "Claude Sonnet 5.5 (Medium)" },
   ],
   limits: [{ name: "Weekly", remaining: 91, reset: null }],
-  claudeLimits: [{ name: "Five Hour", remaining: 0, reset: null }],
+  claudeLimits: [{ name: "Five Hour", remaining: 12, reset: null }],
   error: null,
 };
 
@@ -54,10 +54,12 @@ describe("Antigravity specialists", () => {
   it("discloses executor context and image requirements in the composer bar", () => {
     const { rerender } = render(<TeamPicker scope="session" project={null} team={teamDefaults} selectTeam={vi.fn()}
       executor={NEON} executorUsesAntigravity executorStatus="Neon XHigh is unavailable." />);
-    expect(screen.getByText(/workspace context and attached images through Antigravity/)).toBeTruthy();
+    const disclosure = "Antigravity receives workspace context and any images you attach.";
+    expect(screen.getByText(disclosure)).toBeTruthy();
     expect(screen.getByRole("status").textContent).toContain("Neon XHigh is unavailable.");
     rerender(<TeamPicker scope="session" project={null} team={teamDefaults} selectTeam={vi.fn()} executor={ASTRA} />);
-    expect(screen.queryByText(/workspace context through Antigravity/)).toBeNull();
+    expect(screen.queryByText(disclosure)).toBeNull();
+    expect(screen.queryByText("Neon XHigh is unavailable.")).toBeNull();
     expect(screen.getByRole("status").textContent).toContain("stays selected until you change the executor");
   });
 
@@ -74,7 +76,7 @@ describe("Antigravity specialists", () => {
     const select = await open();
     expect(screen.getByText("1 GPT · 1 Gemini · 2 Claude")).toBeTruthy();
     expect(screen.getByText(/Gemini remaining/).textContent).toBe("Gemini remaining · weekly 91%");
-    expect(screen.getByText(/Claude remaining/).textContent).toContain("5-hour 0% · Check your plan");
+    expect(screen.getByText(/Claude remaining/).textContent).toContain("5-hour 12%");
     fireEvent.click(button("Choose models"));
     fireEvent.click(button("Claude"));
     expect(screen.queryByRole("checkbox", { name: NEON })).toBeNull();
@@ -145,6 +147,35 @@ describe("Antigravity specialists", () => {
     expect(screen.getByText(/Astra will lead/)).toBeTruthy();
     fireEvent.click(button("Save team"));
     expect(select).toHaveBeenCalledWith(team);
+  });
+
+  it("accepts Neon and Claude without GPT in both automatic and pinned teams", async () => {
+    const select = await open(null, google, []);
+    expect(screen.getByText("0 GPT · 1 Gemini · 2 Claude")).toBeTruthy();
+    expect(button("Use team").hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button("Choose models"));
+    fireEvent.click(checkbox(opus));
+    fireEvent.click(button("Use team"));
+    expect(select).toHaveBeenCalledWith({ ...teamDefaults, workers: [opus], limit: 1 });
+  });
+
+  it("rejects a saved exhausted specialist but permits removal and prevents a new pin", async () => {
+    const select = await open({ ...teamDefaults, workers: [opus] }, { ...google, claudeLimits: [{ name: "Weekly", remaining: 0, reset: null }] });
+    expect(screen.getByText(/Claude remaining/).textContent).toContain("0% · Check your plan");
+    expect(button("Save team").hasAttribute("disabled")).toBe(true);
+    expect(checkbox(sonnet).disabled).toBe(true);
+    fireEvent.click(checkbox(opus));
+    expect(checkbox(opus).disabled).toBe(true);
+    fireEvent.click(checkbox(ASTRA));
+    fireEvent.click(button("Save team"));
+    expect(select).toHaveBeenCalledWith({ ...teamDefaults, limit: 1, workers: [ASTRA] });
+  });
+
+  it("does not count an automatic Astra or another Neon effort as a separate specialist", async () => {
+    await open(null, { ...google, models: [...google.models, { value: "gemini-4-neon-high", displayName: "Neon High" }],
+      claudeLimits: [{ name: "Weekly", remaining: 0, reset: null }] }, [astra]);
+    expect(button("Use team").hasAttribute("disabled")).toBe(true);
+    expect(screen.getByText(/No available specialists/)).toBeTruthy();
   });
 
   it("starts automatic teams under Neon and accepts roles, opt-in fallback and a call limit", async () => {

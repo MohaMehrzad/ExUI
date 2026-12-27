@@ -8,4 +8,4 @@ publicKey: string,
 /**
  * This device gets push notifications.
  */
-subscribed: boolean, };
+subscribed: boolean, endpointHash: string | null, };

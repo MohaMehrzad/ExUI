@@ -5,4 +5,4 @@ export type Attempt = { n: number, sessionId: string, style: string, worktree: s
 /**
  * What it changed so far, against the starting commit (empty once cleaned up).
  */
-files: Array<FileStat>, added: number, removed: number, };
+files: Array<FileStat>, revision: string | null, previewError: string | null, added: number, removed: number, };

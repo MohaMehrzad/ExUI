@@ -11,6 +11,48 @@ pub use indexer::{Indexer, SessionSummary};
 pub use live::ExternalSession;
 pub use transcript::TranscriptPage;
 
+/// Only legacy protocol wrappers are hidden. Ordinary markup is prompt text.
+fn legacy_context(text: &str) -> bool {
+    let trimmed = text.trim();
+    [
+        "system-reminder",
+        "local-command-caveat",
+        "local-command-stdout",
+        "local-command-stderr",
+    ]
+    .iter()
+    .any(|tag| {
+        trimmed
+            .strip_prefix(&format!("<{tag}>"))
+            .and_then(|rest| rest.split_once(&format!("</{tag}>")))
+            .is_some_and(|(_, tail)| tail.is_empty())
+    })
+}
+
+fn legacy_command(text: &str) -> bool {
+    let mut rest = text.trim();
+    let mut named = false;
+    while !rest.is_empty() {
+        let Some(tag) = ["command-name", "command-message", "command-args"]
+            .into_iter()
+            .find(|tag| rest.starts_with(&format!("<{tag}>")))
+        else {
+            return false;
+        };
+        let Some((inner, tail)) = rest[tag.len() + 2..].split_once(&format!("</{tag}>")) else {
+            return false;
+        };
+        if tag == "command-name" {
+            if named || inner.trim().is_empty() {
+                return false;
+            }
+            named = true;
+        }
+        rest = tail.trim_start();
+    }
+    named
+}
+
 /// Leave rollout moves and state database updates to the native app-server. Never
 /// rewrite the CLI's files or retry a potentially successful mutation.
 pub async fn set_archived(

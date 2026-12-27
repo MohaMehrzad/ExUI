@@ -61,6 +61,8 @@ pub enum StartError {
     CliMissing,
     #[error("This session is open in the terminal. Close the terminal first.")]
     LockedByTerminal,
+    #[error("Wait for the original conversation to finish saving before copying the whole chat.")]
+    ParentBusy,
     #[error("Too many live sessions ({0}). Stop one first.")]
     TooMany(usize),
     #[error("The folder {0} doesn't exist.")]
@@ -89,20 +91,25 @@ struct Inner {
 pub struct SessionManager {
     inner: Arc<Inner>,
     workspaces: Option<crate::Workspaces>,
+    indexer: Option<crate::history::Indexer>,
     pub(crate) usage: Arc<UsageFeed>,
 }
 
 struct Observer(std::sync::Weak<Inner>);
 
 impl SessionObserver for Observer {
-    fn status_changed(&self, status: LiveStatus) {
+    fn status_changed(&self, mut status: LiveStatus) {
         if let Some(inner) = self.0.upgrade() {
             inner.sleep.set(&status.session_id, status.state.is_busy());
-            inner
-                .statuses
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(status.session_id.clone(), status.clone());
+            let mut statuses = inner.statuses.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(previous) = statuses.get(&status.session_id)
+                && previous.epoch == status.epoch
+                && previous.state == status.state
+                && previous.first_request == status.first_request
+            {
+                status.transition = previous.transition;
+            }
+            statuses.insert(status.session_id.clone(), status.clone());
             let _ = inner.status_tx.send(status);
         }
     }
@@ -171,8 +178,14 @@ impl SessionManager {
         Self {
             inner,
             workspaces: None,
+            indexer: None,
             usage: Arc::default(),
         }
+    }
+
+    pub(crate) fn with_indexer(mut self, indexer: crate::history::Indexer) -> Self {
+        self.indexer = Some(indexer);
+        self
     }
 
     pub(crate) fn with_workspaces(mut self, workspaces: crate::Workspaces) -> Self {
@@ -195,6 +208,64 @@ impl SessionManager {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    async fn standalone_owner(&self, id: &str) -> anyhow::Result<bool> {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Ok(false);
+        }
+        let path = self
+            .agy_sessions_dir()
+            .join("exui")
+            .join(format!("{id}.jsonl"));
+        if !path.is_file() {
+            return Ok(false);
+        }
+        if let Some(indexer) = &self.indexer {
+            // A restored rollout or a cold scan can race an older shadow row.
+            // Recheck the source files before deciding which provider receives a prompt.
+            let index = indexer.clone();
+            let session = id.to_owned();
+            let source =
+                tokio::task::spawn_blocking(move || index.find_transcript(&session)).await?;
+            if let Some(source) = source
+                && crate::history::codex::thread_id(&source).is_some()
+            {
+                indexer.update(source).await?;
+                return Ok(false);
+            }
+            if let Some(summary) = indexer.get_fresh(id).await? {
+                return Ok(
+                    !summary.is_codex() && summary.path.canonicalize()? == path.canonicalize()?
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    pub async fn terminal_unavailable(&self, id: &str) -> Option<&'static str> {
+        use std::os::unix::fs::PermissionsExt;
+        // A Codex thread can temporarily use a Gemini or Claude executor.
+        // Only the owner of its transcript determines whether it can resume.
+        let standalone = match self.get(id) {
+            Some(live) => live.standalone_agy(),
+            None => match self.standalone_owner(id).await {
+                Ok(value) => value,
+                Err(_) => return Some("Unable to check which CLI owns this chat. Try again."),
+            },
+        };
+        if standalone {
+            return Some(
+                "This Antigravity chat has no Codex thread to open in a terminal. Continue in chat.",
+            );
+        }
+        if !self.claude_bin().is_some_and(|bin| {
+            bin.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }) {
+            return Some("The Codex CLI is unavailable. Continue in chat or install Codex.");
+        }
+        None
     }
 
     pub fn agy_bin(&self) -> Option<PathBuf> {
@@ -249,6 +320,17 @@ impl SessionManager {
             .unwrap_or_else(|p| p.into_inner())
             .values()
             .cloned()
+            .collect()
+    }
+
+    /// Includes starting and draining actors even before their first public status.
+    pub(crate) fn live_folders(&self) -> Vec<(String, String)> {
+        self.inner
+            .live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .map(|s| (s.id.clone(), s.cwd()))
             .collect()
     }
 
@@ -364,13 +446,21 @@ impl SessionManager {
         preview: String,
         team: Option<crate::team::TeamOptions>,
     ) -> Result<(LiveSession, String), StartError> {
+        let new_session = !matches!(&spec.target, Target::Resume { .. })
+            && self.get(spec.target.session_id()).is_none();
         let live = self.start(spec).await?;
         let uuid = uuid::Uuid::new_v4().to_string();
-        live.send_with_team(uuid.clone(), content, None, preview, team)
+        if let Err(e) = live
+            .send_with_team(uuid.clone(), content, None, preview, team)
             .await
-            .map_err(|e| {
-                StartError::Other(anyhow::anyhow!("couldn't send the first message: {e}"))
-            })?;
+        {
+            if new_session {
+                live.stop().await;
+            }
+            return Err(StartError::Other(anyhow::anyhow!(
+                "couldn't send the first message: {e}"
+            )));
+        }
         Ok((live, uuid))
     }
 
@@ -390,6 +480,11 @@ impl SessionManager {
         if let Some(existing) = self.get(&session_id) {
             return Ok(existing);
         }
+        let _folder = self
+            .inner
+            .locks
+            .launching(&spec.cwd)
+            .map_err(StartError::Other)?;
         let live_count = self
             .inner
             .live
@@ -402,6 +497,11 @@ impl SessionManager {
         match self.inner.locks.acquire(&session_id, LockOwner::Chat) {
             Ok(()) => {}
             Err(LockOwner::Pty(_)) => return Err(StartError::LockedByTerminal),
+            Err(LockOwner::Maintenance) => {
+                return Err(StartError::Invalid(
+                    "This session is being archived or removed.".into(),
+                ));
+            }
             Err(LockOwner::Chat) => {
                 // A concurrent start of the same session: return it once it's registered.
                 for _ in 0..50 {
@@ -417,17 +517,24 @@ impl SessionManager {
         let observer: Arc<dyn SessionObserver> = Arc::new(Observer(Arc::downgrade(&self.inner)));
         let cwd = &spec.cwd;
         let agy_dir = self.agy_sessions_dir();
-        let existing_agy_session = match &spec.target {
-            Target::Resume { session_id } => agy_dir
-                .join("exui")
-                .join(format!("{session_id}.jsonl"))
-                .is_file(),
-            Target::Fork { from, .. } => {
-                agy_dir.join("exui").join(format!("{from}.jsonl")).is_file()
-            }
-            Target::New { .. } => false,
+        if let Target::Fork { from, at: None, .. } = &spec.target
+            && let Some(parent) = self.get(from)
+            && parent.standalone_agy()
+            && parent.idle_check(None).is_none()
+        {
+            return Err(StartError::ParentBusy);
+        }
+        let use_standalone_agy = match &spec.target {
+            Target::Resume { session_id } => self.standalone_owner(session_id).await?,
+            Target::Fork { from, .. } => self.standalone_owner(from).await?,
+            Target::New { .. } => self.claude_bin().is_none(),
         };
-        let use_standalone_agy = existing_agy_session || self.claude_bin().is_none();
+        if !use_standalone_agy && self.claude_bin().is_none() {
+            return Err(StartError::Invalid(
+                "This chat requires the Codex CLI. Install Codex or start a new Antigravity chat."
+                    .into(),
+            ));
+        }
 
         if use_standalone_agy {
             if self.agy_bin().is_none() {
@@ -617,20 +724,16 @@ impl SessionManager {
             loop {
                 tick.tick().await;
                 let cutoff = now_ms() - timeout.as_millis() as i64;
-                let idle: Vec<LiveSession> = {
+                let idle: Vec<_> = {
                     let live = this.inner.live.lock().unwrap_or_else(|p| p.into_inner());
                     live.values()
-                        .filter(|s| {
-                            s.subscribers() == 0
-                                && s.snapshot().state == RunState::Idle
-                                && s.last_activity_ms() < cutoff
-                        })
-                        .cloned()
+                        .filter_map(|s| Some((s.clone(), s.idle_check(Some(cutoff))?)))
                         .collect()
                 };
-                for s in idle {
-                    tracing::info!(session = %s.id, "stopping idle session");
-                    s.stop().await;
+                for (s, check) in idle {
+                    if s.stop_if_idle(check).await {
+                        tracing::info!(session = %s.id, "stopped idle session");
+                    }
                 }
             }
         });

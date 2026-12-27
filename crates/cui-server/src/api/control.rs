@@ -15,13 +15,15 @@ use ts_rs::TS;
 
 use crate::auth::AuthedDevice;
 use crate::error::{ApiError, ApiResult};
-use crate::policy::{self, Capability, POLICY_KEY};
+use crate::policy::{self, Capability};
 use crate::state::AppState;
 
 impl From<ProbeError> for ApiError {
     fn from(e: ProbeError) -> Self {
         match e {
             ProbeError::Cli(m) => ApiError::conflict("cli_error", m),
+            ProbeError::Unsupported(_) => ApiError::conflict("unsupported_method", e.to_string()),
+            ProbeError::InvalidShape(_) => ApiError::conflict("cli_error", e.to_string()),
             ProbeError::Timeout => {
                 ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout", e.to_string())
             }
@@ -237,7 +239,7 @@ fn parse_scope(raw: &str) -> ApiResult<Scope> {
 }
 
 async fn after_settings_write(s: &AppState, device: &AuthedDevice, scope: Scope, what: String) {
-    s.engine.control.probes.invalidate(None).await;
+    s.engine.control.mcp.recheck_logins();
     s.engine.notify_config("settings");
     audit(s, device, "settings.write", format!("{scope:?} {what}")).await;
 }
@@ -512,19 +514,20 @@ pub async fn usage(State(s): State<AppState>) -> ApiResult<Json<Value>> {
 pub struct HistoryQuery {
     pub by: Option<String>,
     pub since: Option<String>,
+    pub through: Option<String>,
 }
 
 pub async fn usage_history(
     State(s): State<AppState>,
     Query(q): Query<HistoryQuery>,
 ) -> ApiResult<Json<Value>> {
-    let rows = s
+    let (rows, sessions) = s
         .engine
         .indexer
-        .cost_breakdown(q.by.as_deref().unwrap_or("day"), q.since)
+        .usage_history(q.by.as_deref().unwrap_or("day"), q.since, q.through)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    Ok(Json(json!({"rows": rows})))
+    Ok(Json(json!({"rows": rows,"sessions":sessions})))
 }
 
 pub async fn auto_mode(State(s): State<AppState>) -> ApiResult<Json<Value>> {
@@ -672,7 +675,7 @@ pub async fn purge(
         .ok_or_else(|| ApiError::bad_request("Choose a project."))?;
     // Keep the existing maintenance route, but archive only the exact previewed
     // sessions through the same reversible action as the individual session menu.
-    use super::sessions::{self, ListQuery, PatchSession};
+    use super::sessions::{self, ListQuery};
     let Json(rows) = sessions::list(
         State(s.clone()),
         Query(ListQuery {
@@ -721,20 +724,7 @@ pub async fn purge(
     let mut archived = vec![];
     let mut failed = vec![];
     for id in ids {
-        if s.engine.sessions.get(&id).is_some()
-            || s.engine.ptys.for_session(&id).is_some()
-            || s.engine
-                .external_sessions()
-                .iter()
-                .any(|x| x.session_id == id)
-            || sessions::patch(
-                State(s.clone()),
-                Path(id.clone()),
-                Json(PatchSession {
-                    archived: Some(true),
-                    ..Default::default()
-                }),
-            )
+        if sessions::archive_previewed(s.clone(), id.clone(), project.clone())
             .await
             .is_err()
         {
@@ -784,10 +774,11 @@ pub async fn set_policy(
     if !matches!(req.policy.as_str(), "full" | "view") {
         return Err(ApiError::bad_request("unknown policy"));
     }
-    s.engine.app_db.kv_set(POLICY_KEY, &req.policy).await?;
+    let engine = s.engine.clone();
+    s.auth
+        .set_remote_policy(req.policy.clone(), move || engine.notify_config("policy"))
+        .await?;
     audit(&s, &device, "policy.remote", req.policy).await;
-    // Signed-in devices refresh what they may do.
-    s.engine.notify_config("policy");
     Ok(StatusCode::NO_CONTENT)
 }
 

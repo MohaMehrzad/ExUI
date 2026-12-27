@@ -15,6 +15,7 @@ interface AppState {
   setMe(me: MeResponse | null): void;
   setConnection(c: ConnectionStatus): void;
   setServerBuild(id: string): void;
+  replaceLive(snapshot: LiveStatus[]): void;
   setLive(s: LiveStatus): void;
   setPalette(open: boolean): void;
 }
@@ -29,6 +30,7 @@ export const useApp = create<AppState>((set) => ({
   setMe: (me) => set((s) => ({ me, loadedBuildId: s.loadedBuildId ?? me?.buildId ?? null })),
   setConnection: (connection) => set({ connection }),
   setServerBuild: (id) => set((s) => ({ serverBuildId: id, loadedBuildId: s.loadedBuildId ?? id })),
+  replaceLive: (snapshot) => set({ live: Object.fromEntries(snapshot.filter((st) => st.state !== "exited").map((st) => [st.sessionId, st])) }),
   setLive: (st) =>
     set((s) => {
       const live = { ...s.live };

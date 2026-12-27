@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
 import { openHome, project, signedInTest as test, watchConsole } from "../e2e/helpers";
@@ -101,6 +101,17 @@ test("a Neon team delegates to GPT, Sonnet and Opus and manages scoped evidence"
   await button("Agent team, Neon XHigh leads").click();
   await expect(page.getByLabel("Effort for " + astra)).toHaveValue("medium");
   await snapshot("mobile-setup");
+  await page.setViewportSize({ width: 320, height: 568 });
+  const mentions = page.getByRole("checkbox", { name: /Include text from/ });
+  const changes = page.getByRole("checkbox", { name: /Share change excerpts/ });
+  await mentions.check();
+  await changes.check();
+  await expect(button("Save team")).toBeInViewport({ ratio: 1 });
+  await expect(button("Use solo")).toBeInViewport({ ratio: 1 });
+  await expect(page.getByText("Mentioned file contents are included.")).toBeInViewport();
+  await mentions.uncheck();
+  await changes.uncheck();
+  await page.setViewportSize({ width: 390, height: 844 });
   await button("Manage memory").click();
   await button("Add note").click();
   await page.getByLabel("Project fact or decision", { exact: true }).fill("Use the example tree.");
@@ -123,10 +134,13 @@ test("a Neon team delegates to GPT, Sonnet and Opus and manages scoped evidence"
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await button(/^Astra 6.3/).click();
   await button("Save team").click();
+  await page.getByRole("textbox", { name: "Message team" }).fill("Draft for switching back");
   await button("Agent team, Astra 6.3 leads").click();
   await expect(page.getByRole("checkbox", { name: neon })).toBeChecked();
   await button("Use solo").click();
   await expect(button("Agent team")).toBeVisible();
+  await expect(button("Agent team")).toBeFocused();
+  await expect(page.getByRole("textbox", { name: "Message Codex" })).toHaveValue("Draft for switching back");
   check();
 });
 
@@ -173,6 +187,18 @@ test("Astra selected on Home survives trust cancellation and a queued send keeps
   await expect(sol).toBeVisible();
   const routes = workspaceRoutes("DELAY", "QUEUED");
   expect(routes.map((r) => [r.which, r.model])).toEqual([["DELAY", workspace.model], ["QUEUED", workspace.model]]);
+  // Responses normalizes Ultra to xhigh. Read the two actual requested efforts
+  // from this thread, without counting temporary specialist threads.
+  const sessions = join(process.env.EXUI_E2E_DIR!, "codex", "sessions");
+  const id = new URL(page.url()).searchParams.get("id")!;
+  expect(id).toBeTruthy();
+  await expect.poll(() => {
+    const file = readdirSync(sessions, { recursive: true, encoding: "utf8" }).find((f) => f.endsWith(id + ".jsonl"));
+    if (!file) return [];
+    return readFileSync(join(sessions, file), "utf8").split("\n").slice(0, -1)
+      .map((line) => JSON.parse(line)).filter((r) => r.type === "turn_context")
+      .map(({ payload }) => ({ model: payload.model, effort: payload.effort }));
+  }).toEqual([workspace, workspace]);
   expect(requests).toHaveLength(2);
   check();
 });

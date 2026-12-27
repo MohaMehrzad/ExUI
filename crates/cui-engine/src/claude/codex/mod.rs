@@ -2,6 +2,7 @@
 //! peer runtime and cross-engine continuity ledger. Only normalized events reach browsers.
 mod approvals;
 mod events;
+mod forms;
 mod teams;
 use super::{StartSpec, Target, agy, continuity, rewind, session::MAX_LINE_BYTES};
 use crate::control::usage::UsageStream;
@@ -31,6 +32,12 @@ pub enum Effect {
     Wire(Value),
     Ui(Value),
     Error(String),
+    /// The permission response was rejected before delivery. Keep the card pending.
+    AnswerRejected(String),
+    QueuedCorrection {
+        uuid: String,
+        preview: String,
+    },
 }
 use Effect::{Error, Ui, Wire};
 fn text(v: &Value) -> &str {
@@ -165,15 +172,24 @@ impl Settings {
     }
 }
 enum Request {
-    WorkspaceSave(Value),
+    WorkspaceSave(Value, tokio::time::Instant),
     Control(String),
     Settings(String, Settings),
+    RefreshEffort(String, Settings, u8),
     Turn(String),
     Steer(String),
     Compact(String),
 }
+struct Steering {
+    id: String,
+    prompt: String,
+    had_images: bool,
+    accepted: bool,
+}
+
 #[derive(Default)]
 struct CodexTurnCapture {
+    steering: Vec<Steering>,
     model: String,
     was_team: bool,
     user_prompt: String,
@@ -182,6 +198,21 @@ struct CodexTurnCapture {
     commands_run: Vec<continuity::CommandSummary>,
     assistant_answer: String,
 }
+impl CodexTurnCapture {
+    fn accept_steer(&mut self, client: &str) {
+        if let Some(note) = self.steering.iter_mut().find(|s| s.id == client) {
+            note.accepted = true;
+        }
+    }
+
+    fn finish_steering(&mut self) {
+        for note in self.steering.drain(..).filter(|s| s.accepted) {
+            continuity::append_correction(&mut self.user_prompt, &note.prompt);
+            self.had_images |= note.had_images;
+        }
+    }
+}
+
 pub struct Bridge {
     pub id: String,
     providers: crate::team::Providers,
@@ -192,8 +223,8 @@ pub struct Bridge {
     agy: Option<agy::AgyRuntime>,
     agy_active: bool,
     ledger: continuity::SessionLedger,
-    rollout_path: Option<PathBuf>,
     codex_capture: Option<CodexTurnCapture>,
+    steering_completion: Option<(Value, tokio::time::Instant)>,
     db: Db,
     cwd: PathBuf,
     version: String,
@@ -250,6 +281,12 @@ fn check_effort(models: &[Value], model: &str, effort: &str) -> Result<()> {
 }
 
 impl Bridge {
+    pub(super) fn workspace_save_pending(&self) -> bool {
+        self.requests
+            .values()
+            .any(|r| matches!(r, Request::WorkspaceSave(..)))
+    }
+
     /// An approved plan can enqueue a follow-up entirely inside this bridge,
     /// without the browser ever sending a second message.
     pub(super) fn busy_for_update(&self) -> bool {
@@ -288,17 +325,8 @@ impl Bridge {
         }
         let (mut method, mut params) = thread_request(spec);
         let mut history = Vec::new();
-        if let Target::Fork {
-            from, at: Some(at), ..
-        } = &spec.target
-            && let Some(raw) = db.kv_get(&format!("team:run:{from}:{at}")).await?
-            && let Ok(run) = serde_json::from_str::<crate::team::TeamRun>(&raw)
-            && run
-                .options
-                .workspace
-                .as_ref()
-                .is_some_and(crate::team::WorkspaceExecutor::is_antigravity)
-        {
+        let mut ledger = continuity::SessionLedger::default();
+        if let Target::Fork { from, at, .. } = &spec.target {
             let source = call(
                 child,
                 stdout,
@@ -306,27 +334,44 @@ impl Bridge {
                 json!({"threadId":from,"includeTurns":false}),
             )
             .await?;
+            ensure!(
+                &source["thread"]["id"] == from,
+                "Codex returned a different source thread"
+            );
             let path = PathBuf::from(
                 source["thread"]["path"]
                     .as_str()
                     .context("Missing source chat history.")?,
             );
-            let at = at.clone();
-            let fork = tokio::task::spawn_blocking(move || {
-                crate::history::transcript::workspace_fork(&path, &at)
-            })
-            .await??
-            .context("The workspace message is no longer available to edit.")?;
-            let map = params.as_object_mut().context("Invalid fork parameters.")?;
-            map.remove("beforeTurnId");
-            if let Some(last) = fork.last_native {
-                map.insert("lastTurnId".into(), json!(last));
-            } else {
-                map.remove("threadId");
-                map.remove("excludeTurns");
-                method = "thread/start";
+            ledger = continuity::SessionLedger::restore(
+                &db,
+                continuity::Source::Fork {
+                    from,
+                    before: at.as_deref(),
+                },
+                &path,
+                text(&source["thread"]["model"]),
+            )
+            .await?;
+            // Inherited injected turns retain their marker, but a child
+            // thread need not have a local team report for its ancestor.
+            if let Some(at) = at.clone()
+                && let Some(fork) = tokio::task::spawn_blocking(move || {
+                    crate::history::transcript::workspace_fork(&path, &at)
+                })
+                .await??
+            {
+                let map = params.as_object_mut().context("Invalid fork parameters.")?;
+                map.remove("beforeTurnId");
+                if let Some(last) = fork.last_native {
+                    map.insert("lastTurnId".into(), json!(last));
+                } else {
+                    map.remove("threadId");
+                    map.remove("excludeTurns");
+                    method = "thread/start";
+                }
+                history = fork.messages;
             }
-            history = fork.messages;
         }
         let result = call(child, stdout, method, params).await?;
         let providers = providers.in_workspace(&spec.cwd, text(&result["modelProvider"]));
@@ -344,11 +389,10 @@ impl Bridge {
                 "Codex returned a different working directory"
             );
         }
+        if let Target::Fork { from, .. } = &spec.target {
+            ensure!(from != &id, "Invalid workspace branch.");
+        }
         if !history.is_empty() {
-            ensure!(
-                matches!(&spec.target,Target::Fork{from,..} if from!=&id),
-                "Invalid workspace branch."
-            );
             call(
                 child,
                 stdout,
@@ -394,34 +438,58 @@ impl Bridge {
             .await?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let rollout_path = result["thread"]["path"].as_str().map(PathBuf::from);
+        let mut rollout_path = result["thread"]["path"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if matches!(spec.target, Target::Resume { .. }) && rollout_path.is_none() {
+            let source = call(
+                child,
+                stdout,
+                "thread/read",
+                json!({"threadId":id,"includeTurns":false}),
+            )
+            .await?;
+            ensure!(
+                source["thread"]["id"] == id,
+                "Codex returned a different chat history."
+            );
+            rollout_path = source["thread"]["path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+        }
         let (team_context, previous) =
-            crate::team::previous(&db, &id, result["thread"]["path"].as_str()).await?;
-        let previous_team = previous.as_ref().and_then(teams::brief);
-        let ledger = match &spec.target {
-            Target::Resume { session_id } => {
-                continuity::SessionLedger::load(&db, session_id).await?
-            }
-            Target::Fork { from, at, .. } => {
-                let parent = continuity::SessionLedger::load(&db, from).await?;
-                let forked = parent.fork_before(at.as_deref());
-                let _ = forked.save(&db, &id).await;
-                forked
-            }
-            Target::New { .. } => continuity::SessionLedger::default(),
-        };
+            crate::team::previous(&db, &id, rollout_path.as_deref().and_then(|p| p.to_str()))
+                .await?;
+        let previous_team = previous.as_ref().and_then(crate::team::TeamRun::brief);
+        if let Target::Resume { session_id } = &spec.target {
+            let path = rollout_path.as_deref().context(
+                "Cannot verify history for this chat. Wait for Codex to save it and retry.",
+            )?;
+            ledger = continuity::SessionLedger::restore(
+                &db,
+                continuity::Source::Resume(session_id),
+                path,
+                &model,
+            )
+            .await?;
+        }
+        if !matches!(spec.target, Target::New { .. }) {
+            ledger.save(&db, &id).await?;
+        }
         Ok(Self {
             id,
             providers,
             team: None,
             previous_team,
             team_context,
-            continuity_injected: false,
+            continuity_injected: !matches!(spec.target, Target::New { .. }),
             agy: None,
             agy_active: false,
             ledger,
-            rollout_path,
             codex_capture: None,
+            steering_completion: None,
             db,
             skills,
             models,
@@ -510,6 +578,15 @@ impl Bridge {
         }
         let cmd = text(content).trim();
         let action = if steer {
+            if let Some(capture) = &mut self.codex_capture {
+                let (prompt, had_images) = continuity::extract_user_text(content);
+                capture.steering.push(Steering {
+                    id: id.clone(),
+                    prompt,
+                    had_images,
+                    accepted: false,
+                });
+            }
             if let Some(t) = &mut self.team {
                 t.steered = true;
             }
@@ -568,15 +645,15 @@ impl Bridge {
     fn changing_settings(&self) -> bool {
         self.requests
             .values()
-            .any(|r| matches!(r, Request::Settings(..)))
+            .any(|r| matches!(r, Request::Settings(..) | Request::RefreshEffort(..)))
     }
     pub fn expire(&mut self, id: &str) -> bool {
         let ambiguous = self
             .requests
             .values()
-            .any(|r| matches!(r,Request::Settings(s,_) if s==id));
+            .any(|r| matches!(r,Request::Settings(s,_)|Request::RefreshEffort(s,..) if s==id));
         self.requests
-            .retain(|_, r| !matches!(r,Request::Control(s)|Request::Settings(s,_) if s==id));
+            .retain(|_, r| !matches!(r,Request::Control(s)|Request::Settings(s,_)|Request::RefreshEffort(s,..) if s==id));
         ambiguous
     }
     fn next_queued(&mut self) -> Vec<Effect> {
@@ -597,14 +674,12 @@ impl Bridge {
         let id = text(&m["uuid"]).to_owned();
         // An explicitly selected team always gets its own turn, even at the head of the queue.
         if self.active.is_some()
+            && self.steering_completion.is_none()
             && !self.agy_active
             && m["priority"] == "now"
             && m.get("team").is_none()
             && self.team.as_ref().is_none_or(|t| !t.agy_turn)
-            && !self
-                .requests
-                .values()
-                .any(|r| matches!(r, Request::WorkspaceSave(_)))
+            && !self.workspace_save_pending()
         {
             return self.submit(m, true);
         }
@@ -671,10 +746,30 @@ impl Bridge {
             }
             "interrupt" => {
                 let mut out = vec![];
+                if self.active.is_none() {
+                    let plans: Vec<_> = self
+                        .pending
+                        .keys()
+                        .filter(|key| key.starts_with("plan:"))
+                        .cloned()
+                        .collect();
+                    for key in plans {
+                        self.pending.remove(&key);
+                        out.push(Ui(
+                            json!({"type":"control_cancel_request","request_id":key}),
+                        ));
+                        out.extend(self.cancel_queue());
+                    }
+                }
                 if p["cancel_queued"] == true {
                     for m in self.queue.drain(..) {
                         out.push(lifecycle(text(&m["uuid"]), "cancelled"));
                     }
+                }
+                if self.steering_completion.is_some() {
+                    out.extend(self.settle_steering(true).await);
+                    out.push(ok());
+                    return out;
                 }
                 if self.agy_active {
                     self.cancel_team_job();
@@ -703,11 +798,8 @@ impl Bridge {
                         return out;
                     }
                 }
-                if self
-                    .requests
-                    .values()
-                    .any(|r| matches!(r, Request::WorkspaceSave(_)))
-                {
+                if self.workspace_save_pending() {
+                    out.extend(self.expire_workspace_save(true).await);
                     out.push(ok());
                 } else if let Some(turn) = &self.active {
                     out.push(self.rpc(
@@ -752,8 +844,19 @@ impl Bridge {
                     settings.effort = match p.get("effort") {
                         Some(Value::Null) => None,
                         Some(Value::String(effort)) => {
-                            if let Err(e) = check_effort(&self.models, &settings.model, effort) {
-                                return vec![reply(id, Err(e))];
+                            if !super::valid_effort_id(effort) {
+                                return vec![reply(
+                                    id,
+                                    Err(anyhow::anyhow!("Invalid reasoning effort")),
+                                )];
+                            }
+                            if check_effort(&self.models, &settings.model, effort).is_err() {
+                                settings.effort = Some(effort.clone());
+                                return vec![self.rpc(
+                                    "model/list",
+                                    json!({"limit":100}),
+                                    Request::RefreshEffort(id.into(), settings, 1),
+                                )];
                             }
                             Some(effort.clone())
                         }

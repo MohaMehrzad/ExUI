@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -80,7 +81,25 @@ pub struct Message {
     pub urgent: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct Recipient {
+    device: String,
+    endpoint: String,
+    p256dh: Vec<u8>,
+    auth: Vec<u8>,
+    created_at: i64,
+}
+
+struct Pending(Arc<AtomicUsize>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct Push {
+    pending: Arc<AtomicUsize>,
     db: Db,
     key: EcdsaKeyPair,
     /// The VAPID public key, base64url (the browser's `applicationServerKey`).
@@ -110,12 +129,22 @@ impl Push {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
+            pending: Arc::default(),
             db,
             key,
             public_key,
             rng,
             client,
         })
+    }
+
+    fn hold_notification(&self) -> Pending {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        Pending(self.pending.clone())
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) != 0
     }
 
     pub fn public_key(&self) -> &str {
@@ -162,35 +191,54 @@ impl Push {
     }
 
     pub async fn is_subscribed(&self, device: &str) -> Result<bool> {
-        let device = device.to_owned();
-        self.db
-            .call(move |c| {
-                c.query_row(
-                    "SELECT COUNT(*) FROM push_subscriptions WHERE device_id = ?1",
-                    [device],
-                    |r| r.get::<_, i64>(0),
-                )
-            })
-            .await
-            .map(|n| n > 0)
+        Ok(!self.recipients(Some(device)).await?.is_empty())
     }
 
-    /// Sends `msg` to every subscribed device that is still signed in (or only to `device`).
-    /// Subscriptions the push service no longer knows are removed. Returns how many got it.
-    pub async fn send_all(&self, msg: &Message, device: Option<&str>) -> usize {
+    pub async fn endpoint_hash(&self, device: &str) -> Result<Option<String>> {
+        Ok(self
+            .recipients(Some(device))
+            .await?
+            .first()
+            .map(|s| crate::auth::hash_token(&s.endpoint)))
+    }
+
+    async fn recipients(&self, device: Option<&str>) -> Result<Vec<Recipient>> {
         let only = device.map(str::to_owned);
-        let subs = match self
-            .db
+        self.db
             .call(move |c| {
+                crate::auth::prune_subscriptions(c)?;
                 let mut st = c.prepare(
-                    "SELECT p.endpoint, p.p256dh, p.auth FROM push_subscriptions p JOIN devices d ON d.id = p.device_id \
-                     WHERE d.revoked_at IS NULL AND (?1 IS NULL OR p.device_id = ?1)",
+                    "SELECT p.device_id, p.endpoint, p.p256dh, p.auth, p.created_at
+                 FROM push_subscriptions p JOIN devices d ON d.id = p.device_id
+                 WHERE d.revoked_at IS NULL
+                   AND d.last_seen_at >= CASE WHEN d.remote THEN ?2 ELSE ?3 END
+                   AND (?1 IS NULL OR p.device_id = ?1)",
                 )?;
-                st.query_map([only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?)))?
-                    .collect::<cui_engine::store::rusqlite::Result<Vec<_>>>()
+                st.query_map(
+                    cui_engine::store::params![
+                        only,
+                        crate::auth::active_since(true),
+                        crate::auth::active_since(false)
+                    ],
+                    |r| {
+                        Ok(Recipient {
+                            device: r.get(0)?,
+                            endpoint: r.get(1)?,
+                            p256dh: r.get(2)?,
+                            auth: r.get(3)?,
+                            created_at: r.get(4)?,
+                        })
+                    },
+                )?
+                .collect()
             })
             .await
-        {
+    }
+
+    /// Sends to active devices only. Recheck between sends since a relay can
+    /// take seconds to answer while the next device signs out or resubscribes.
+    pub async fn send_all(&self, msg: &Message, device: Option<&str>) -> usize {
+        let subs = match self.recipients(device).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(error = %e, "push: couldn't read subscriptions");
@@ -202,18 +250,27 @@ impl Push {
             _ => return 0,
         };
         let mut sent = 0;
-        for (endpoint, p256dh, auth) in subs {
-            match self.send(&endpoint, &p256dh, &auth, &payload, msg).await {
+        for sub in subs {
+            if !self
+                .recipients(Some(&sub.device))
+                .await
+                .is_ok_and(|rows| rows.contains(&sub))
+            {
+                continue;
+            }
+            match self
+                .send(&sub.endpoint, &sub.p256dh, &sub.auth, &payload, msg)
+                .await
+            {
                 Ok(()) => sent += 1,
                 Err(SendError::Gone) => {
                     tracing::info!("push: a subscription expired; removing it");
-                    let endpoint = endpoint.clone();
                     let _ = self
                         .db
                         .call(move |c| {
                             c.execute(
-                                "DELETE FROM push_subscriptions WHERE endpoint = ?1",
-                                [endpoint],
+                                "DELETE FROM push_subscriptions WHERE endpoint=?1 AND device_id=?2 AND created_at=?3 AND p256dh=?4 AND auth=?5",
+                                cui_engine::store::params![sub.endpoint, sub.device, sub.created_at, sub.p256dh, sub.auth],
                             )
                             .map(|_| ())
                         })
@@ -421,74 +478,134 @@ fn encrypt(
 /// - "Codex finished" when a turn of at least `FINISHED_MIN_TURN` ends and nothing new started
 ///   within `NOTIFY_DELAY`.
 pub fn spawn_notifier(push: Arc<Push>, sessions: cui_engine::SessionManager) {
+    let mut rx = sessions.subscribe_status();
     tokio::spawn(async move {
-        let mut rx = sessions.subscribe_status();
-        let mut seen: HashMap<String, (RunState, Instant)> = HashMap::new();
-        let mut working_since: HashMap<String, Instant> = HashMap::new();
+        let mut tracker = Reminders::default();
         loop {
-            let status = match rx.recv().await {
-                Ok(s) => s,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            };
-            if status.kind != "chat" {
-                continue;
-            }
-            let id = status.session_id.clone();
-            let before = seen.get(&id).map(|(s, _)| *s);
-            if before == Some(status.state) {
-                continue;
-            }
-            seen.insert(id.clone(), (status.state, Instant::now()));
-            match status.state {
-                RunState::Running => {
-                    working_since.entry(id.clone()).or_insert_with(Instant::now);
-                }
-                RunState::AwaitingInput => {
-                    schedule(push.clone(), sessions.clone(), status, Kind::NeedsYou)
-                }
-                RunState::Idle
-                    if matches!(before, Some(RunState::Running | RunState::AwaitingInput)) =>
-                {
-                    let long = working_since
-                        .remove(&id)
-                        .is_some_and(|t| t.elapsed() >= FINISHED_MIN_TURN);
-                    if long {
-                        schedule(push.clone(), sessions.clone(), status, Kind::Finished);
+            match rx.recv().await {
+                Ok(status) => tracker.observe(&push, &sessions, status),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    rx = rx.resubscribe();
+                    let statuses = sessions.statuses();
+                    tracker
+                        .0
+                        .retain(|id, _| statuses.iter().any(|s| &s.session_id == id));
+                    for status in statuses {
+                        tracker.observe(&push, &sessions, status);
                     }
                 }
-                RunState::Exited => {
-                    seen.remove(&id);
-                    working_since.remove(&id);
-                }
-                _ => {}
+                Err(_) => break,
             }
         }
     });
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     NeedsYou,
     Finished,
 }
 
-fn schedule(push: Arc<Push>, sessions: cui_engine::SessionManager, status: LiveStatus, kind: Kind) {
-    tokio::spawn(async move {
-        tokio::time::sleep(NOTIFY_DELAY).await;
-        let statuses = sessions.statuses();
-        let now = statuses
-            .iter()
-            .find(|s| s.session_id == status.session_id)
-            .map(|s| s.state);
-        // Still worth saying? Answered already, or already working again: stay quiet.
-        let still = match kind {
-            Kind::NeedsYou => now == Some(RunState::AwaitingInput),
-            Kind::Finished => now == Some(RunState::Idle),
-        };
-        if !still {
+#[derive(Default)]
+struct Reminders(HashMap<String, Watch>);
+
+struct Watch {
+    status: LiveStatus,
+    working_since: Option<Instant>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn same_transition(a: &LiveStatus, b: &LiveStatus) -> bool {
+    a.session_id == b.session_id
+        && a.epoch == b.epoch
+        && a.transition == b.transition
+        && a.state == b.state
+        && a.first_request == b.first_request
+}
+
+impl Reminders {
+    fn observe(
+        &mut self,
+        push: &Arc<Push>,
+        sessions: &cui_engine::SessionManager,
+        status: LiveStatus,
+    ) {
+        let id = status.session_id.clone();
+        if status.kind != "chat" || status.state == RunState::Exited {
+            self.0.remove(&id);
             return;
         }
+        if self
+            .0
+            .get(&id)
+            .is_some_and(|w| same_transition(&w.status, &status))
+        {
+            return;
+        }
+        // Cancels the preceding timer (also when the next request is already pending).
+        let mut working_since = self
+            .0
+            .remove(&id)
+            .filter(|w| w.status.epoch == status.epoch)
+            .and_then(|w| w.working_since);
+        let kind = match status.state {
+            RunState::Running => {
+                working_since.get_or_insert_with(Instant::now);
+                None
+            }
+            RunState::AwaitingInput => Some(Kind::NeedsYou),
+            RunState::Idle => working_since
+                .take()
+                .filter(|t| t.elapsed() >= FINISHED_MIN_TURN)
+                .map(|_| Kind::Finished),
+            _ => {
+                working_since = None;
+                None
+            }
+        };
+        let task = kind.map(|kind| schedule(push.clone(), sessions.clone(), status.clone(), kind));
+        self.0.insert(
+            id,
+            Watch {
+                status,
+                working_since,
+                task,
+            },
+        );
+    }
+}
+
+fn schedule(
+    push: Arc<Push>,
+    sessions: cui_engine::SessionManager,
+    status: LiveStatus,
+    kind: Kind,
+) -> tokio::task::JoinHandle<()> {
+    // Take the guard before spawning so update admission sees even a timer
+    // that hasn't had its first poll. Cancellation also drops the guard.
+    let pending = push.hold_notification();
+    tokio::spawn(async move {
+        let _pending = pending;
+        if push
+            .recipients(None)
+            .await
+            .is_ok_and(|recipients| recipients.is_empty())
+        {
+            return;
+        }
+        tokio::time::sleep(NOTIFY_DELAY).await;
+        let statuses = sessions.statuses();
+        let Some(status) = statuses.iter().find(|s| same_transition(s, &status)) else {
+            return;
+        };
         let waiting = statuses
             .iter()
             .filter(|s| s.state == RunState::AwaitingInput)
@@ -519,12 +636,116 @@ fn schedule(push: Arc<Push>, sessions: cui_engine::SessionManager, status: LiveS
             },
         };
         push.send_all(&msg, None).await;
-    });
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn push_with_devices() -> Arc<Push> {
+        let db = Db::open_memory(&cui_engine::store::APP_MIGRATIONS.join(";\n")).unwrap();
+        db.call(|c| {
+            for (id,remote,days,revoked) in [
+                ("remote",true,29,false), ("local",false,364,false),
+                ("old-phone",true,31,false), ("old-mac",false,366,false),
+                ("gone",false,0,true)
+            ] {
+                let then = now_ms() - days * 86_400_000_i64;
+                c.execute("INSERT INTO devices(id,name,token_hash,created_at,last_seen_at,remote,revoked_at) VALUES (?1,?1,?1,?2,?2,?3,?4)",
+                    cui_engine::store::params![id,then,remote,revoked.then_some(then)])?;
+                c.execute("INSERT INTO push_subscriptions VALUES (?1,?1,X'00',X'01',?2)",cui_engine::store::params![id,then])?;
+            }
+            Ok(())
+        }).await.unwrap();
+        Arc::new(Push::load(db).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn recipient_lookup_rechecks_device_expiry_and_revocation_without_touching_last_seen() {
+        let push = push_with_devices().await;
+        let mut ids: Vec<_> = push
+            .recipients(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.device)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["local", "remote"]);
+        assert!(push.is_subscribed("remote").await.unwrap());
+        assert!(!push.is_subscribed("old-phone").await.unwrap());
+        let auth = crate::auth::AuthService::new(push.db.clone());
+        assert_eq!(auth.list_devices().await.unwrap().len(), 2);
+        auth.revoke("local").await.unwrap();
+        assert!(!push.is_subscribed("local").await.unwrap());
+        push.db.call(|c| {
+            let (number, last):(i64,i64) = c.query_row(
+                "SELECT count(*), max(last_seen_at) FROM push_subscriptions p JOIN devices d ON d.id=p.device_id",[],
+                |r| Ok((r.get(0)?,r.get(1)?)))?;
+            assert_eq!(number,1);
+            assert!(last <= now_ms()-29 * 86_400_000_i64);
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reminders_are_bound_to_one_wait_and_hold_restart_until_done_or_aborted() {
+        let push = push_with_devices().await;
+        let sessions = cui_engine::SessionManager::new(
+            push.db.clone(),
+            cui_engine::env::EnvSnapshot {
+                vars: Default::default(),
+                source: "test".into(),
+                captured_at_ms: 0,
+            },
+            None,
+            Default::default(),
+        );
+        let mut reminders = Reminders::default();
+        let mut s = LiveStatus {
+            session_id: "chat".into(),
+            cwd: "/".into(),
+            title: None,
+            pending: 1,
+            kind: "chat".into(),
+            state: RunState::AwaitingInput,
+            epoch: 1,
+            transition: 11,
+            first_request: Some(("a".into(), 1)),
+        };
+        reminders.observe(&push, &sessions, s.clone());
+        let first = reminders.0["chat"].task.as_ref().unwrap().abort_handle();
+        assert!(push.has_pending());
+        s.title = Some("Updated".into());
+        reminders.observe(&push, &sessions, s.clone());
+        assert_eq!(reminders.0["chat"].task.as_ref().unwrap().id(), first.id());
+        let previous = s.clone();
+        s.first_request = Some(("b".into(), 2));
+        s.transition += 1;
+        assert!(!same_transition(&previous, &s));
+        reminders.observe(&push, &sessions, s.clone());
+        tokio::task::yield_now().await;
+        assert!(first.is_finished());
+        assert_eq!(push.pending.load(Ordering::Acquire), 1);
+        s.first_request = None;
+        s.state = RunState::Running;
+        reminders.observe(&push, &sessions, s.clone());
+        tokio::task::yield_now().await;
+        assert!(!push.has_pending());
+        reminders.0.get_mut("chat").unwrap().working_since =
+            Some(Instant::now() - FINISHED_MIN_TURN);
+        s.state = RunState::Idle;
+        reminders.observe(&push, &sessions, s.clone());
+        assert!(push.has_pending());
+        let mut restarted = s.clone();
+        restarted.epoch += 1;
+        assert!(!same_transition(&s, &restarted));
+        s.state = RunState::Exited;
+        reminders.observe(&push, &sessions, s);
+        tokio::task::yield_now().await;
+        assert!(!push.has_pending());
+    }
 
     fn b64(s: &str) -> Vec<u8> {
         URL_SAFE_NO_PAD.decode(s).unwrap()

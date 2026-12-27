@@ -21,9 +21,9 @@ export interface Hello {
 
 type ServerMsg =
   | { type: "hello"; buildId: string; device: string; live: LiveStatus[] }
-  | { type: "event"; sessionId: string; epoch: number; seq: number; event: SessionEvent }
-  | { type: "snapshot"; sessionId: string; snapshot: SessionSnapshot }
-  | { type: "not_live"; sessionId: string }
+  | { type: "event"; sessionId: string; subscriptionId?: number; epoch: number; seq: number; event: SessionEvent }
+  | { type: "snapshot"; sessionId: string; subscriptionId?: number; snapshot: SessionSnapshot }
+  | { type: "not_live"; sessionId: string; subscriptionId?: number }
   | { type: "live"; status: LiveStatus }
   | { type: "sessions_changed"; ids: string[] }
   | { type: "config_changed"; topic: string }
@@ -36,6 +36,8 @@ const PONG_TIMEOUT_MS = 4000;
 
 interface Sub {
   handler: SessionHandler;
+  detached: boolean;
+  subscriptionId: number;
   lastSeq: number | null;
   /** Epoch of `lastSeq`. */
   epoch: number | null;
@@ -43,6 +45,7 @@ interface Sub {
 
 // The session exit and sidebar status arrive on independent streams, in either order.
 function clearCursor(sub: Sub) {
+  sub.detached = true;
   sub.lastSeq = null;
   sub.epoch = null;
 }
@@ -50,6 +53,7 @@ function clearCursor(sub: Sub) {
 class Socket {
   private ws: WebSocket | null = null;
   private attempt = 0;
+  private nextSubscription = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private subs = new Map<string, Sub>();
   private started = false;
@@ -142,15 +146,20 @@ class Socket {
     switch (msg.type) {
       case "hello":
         this.helloListeners.forEach((l) => l(msg));
-        msg.live.forEach((s) => this.liveListeners.forEach((l) => l(s)));
+        // A replacement greeting after server-side lag can be the only
+        // indication that another tab reopened a conversation.
+        for (const status of msg.live) {
+          if (status.state !== "exited" && this.subs.get(status.sessionId)?.detached) this.resubscribe(status.sessionId);
+        }
         break;
       case "event": {
         const sub = this.subs.get(msg.sessionId);
-        if (!sub) return;
+        if (!sub || (msg.subscriptionId != null && sub.subscriptionId !== msg.subscriptionId)) return;
         if (sub.lastSeq !== null && sub.epoch === msg.epoch && msg.seq <= sub.lastSeq) return;
         if (msg.event.type === "exited" || (msg.event.type === "state" && msg.event.state === "exited")) {
           clearCursor(sub);
         } else {
+          sub.detached = false;
           sub.lastSeq = msg.seq;
           sub.epoch = msg.epoch;
         }
@@ -159,10 +168,12 @@ class Socket {
       }
       case "snapshot": {
         const sub = this.subs.get(msg.sessionId);
-        if (!sub) return;
+        if (!sub || (msg.subscriptionId != null && sub.subscriptionId !== msg.subscriptionId)) return;
+        if (sub.lastSeq !== null && sub.epoch === msg.snapshot.startedAt && msg.snapshot.lastSeq < sub.lastSeq) return;
         if (msg.snapshot.state === "exited") {
           clearCursor(sub);
         } else {
+          sub.detached = false;
           sub.lastSeq = msg.snapshot.lastSeq;
           sub.epoch = msg.snapshot.startedAt;
         }
@@ -171,7 +182,7 @@ class Socket {
       }
       case "not_live": {
         const sub = this.subs.get(msg.sessionId);
-        if (!sub) return;
+        if (!sub || (msg.subscriptionId != null && sub.subscriptionId !== msg.subscriptionId)) return;
         clearCursor(sub);
         sub.handler.onNotLive();
         break;
@@ -208,7 +219,12 @@ class Socket {
     if (this.ws?.readyState !== WebSocket.OPEN) return;
     // Without its epoch a `since` is meaningless: the server then sends a snapshot.
     const from = since === 0 ? { since } : since !== null && epoch !== null ? { since, epoch } : {};
-    this.ws.send(JSON.stringify({ type: "subscribe", sessionId, ...from }));
+    const sub = this.subs.get(sessionId);
+    if (!sub) return;
+    // Frames already on the wire can outlive a visit, even on one socket.
+    sub.detached = false;
+    sub.subscriptionId = ++this.nextSubscription;
+    this.ws.send(JSON.stringify({ type: "subscribe", sessionId, subscriptionId: sub.subscriptionId, ...from }));
   }
 
   /**
@@ -217,7 +233,7 @@ class Socket {
    */
   subscribe(sessionId: string, handler: SessionHandler, since: number | null = null, epoch: number | null = null): () => void {
     this.start();
-    this.subs.set(sessionId, { handler, lastSeq: since, epoch });
+    this.subs.set(sessionId, { handler, detached: false, lastSeq: since, epoch, subscriptionId: 0 });
     this.sendSubscribe(sessionId, since, epoch);
     return () => {
       if (this.subs.get(sessionId)?.handler !== handler) return;

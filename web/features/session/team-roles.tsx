@@ -57,7 +57,14 @@ function Directory({ initial, limit, close, apply }: {
 
   return (
     <Dialog open nested onOpenChange={(v) => { if (!v) close(); }} title="Role directory" className="sm:max-w-2xl"
-      description="Choose the work your team must cover. Each role needs a specialist slot. Browsing templates starts no workers.">
+      description="Each role uses one specialist slot. You can look through the directory without starting work."
+      footer={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <span className="mr-auto text-xs tabular-nums text-fg-muted" role="status">{selected.length} of {limit} selected</span>
+          <Button type="button" variant="ghost" onClick={close}>Cancel</Button>
+          <Button type="button" variant="primary" onClick={() => { apply(selected); close(); }}>{selected.length ? "Use selected roles" : "Let lead choose"}</Button>
+        </div>
+      }>
       <div className="space-y-3 pt-1 text-[13px]">
         <div className="grid gap-2 sm:grid-cols-[auto_auto_1fr]">
           <select aria-label="Directory size" className="well min-h-10 rounded-control border border-edge px-2"
@@ -72,8 +79,7 @@ function Directory({ initial, limit, close, apply }: {
           <input type="search" value={filter} aria-label="Find a role" placeholder="Role, subject or ID" onChange={(e) => { setFilter(e.target.value); setPage(0); }}
             className="well min-h-10 min-w-0 rounded-control border border-edge px-3" />
         </div>
-        <div className="flex flex-wrap items-center gap-1 text-[12px]">
-          <span aria-live="polite" className="mr-1 text-fg-muted">{selected.length} of {limit} selected</span>
+        <div className="flex flex-wrap items-center gap-1 text-[12px] empty:hidden">
           {selected.map((id) => <button key={id} type="button" aria-label={`Remove ${id}`} className="min-h-8 rounded-control bg-accent-soft px-2 text-accent hover:bg-hover"
             onClick={() => remove(id)}>{id} ×</button>)}
         </div>
@@ -99,10 +105,6 @@ function Directory({ initial, limit, close, apply }: {
             <Button type="button" size="sm" className="min-h-9" onClick={() => setPage(page - 1)} disabled={!page}>Previous</Button>
             <Button type="button" size="sm" className="min-h-9" onClick={() => setPage(page + 1)} disabled={page + 1 >= pages}>Next</Button>
           </div>
-        </div>
-        <div className="flex flex-wrap justify-end gap-2 border-t border-edge pt-3">
-          <Button type="button" variant="ghost" onClick={close}>Cancel</Button>
-          <Button type="button" variant="primary" onClick={() => { apply(selected); close(); }}>{selected.length ? "Use selected roles" : "Let lead choose"}</Button>
         </div>
       </div>
     </Dialog>

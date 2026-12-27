@@ -162,7 +162,7 @@ for line in sys.stdin:
 "#;
     let config = json!({"type":"stdio","command":python,"args":["-I","-u","-c",code],"env":{"SAMPLE":"sensitive"}});
     let test = mcp
-        .test(probes.neutral_cwd(), "local", &config)
+        .test(probes.neutral_cwd(), "local", &config, None)
         .await
         .unwrap();
     assert_eq!(test.status, "connected");
@@ -181,7 +181,14 @@ for line in sys.stdin:
             .any(|s| s.name == "local" && s.status == "connected")
     );
     assert!(!serde_json::to_string(&all).unwrap().contains("sensitive"));
-    mcp.toggle(probes.neutral_cwd(), "local", false)
+    let revision = all
+        .iter()
+        .find(|s| s.name == "local")
+        .unwrap()
+        .revision
+        .as_deref()
+        .unwrap();
+    mcp.toggle(probes.neutral_cwd(), "local", "user", revision, false)
         .await
         .unwrap();
     assert!(
@@ -191,7 +198,20 @@ for line in sys.stdin:
             .iter()
             .any(|s| s.name == "local" && s.status == "disabled")
     );
-    mcp.remove(probes.neutral_cwd(), "local", "user")
+    assert!(
+        mcp.remove(probes.neutral_cwd(), "local", "user", revision)
+            .await
+            .is_err()
+    );
+    let refreshed = mcp.list(probes.neutral_cwd()).await.unwrap();
+    let current = refreshed
+        .iter()
+        .find(|s| s.name == "local")
+        .unwrap()
+        .revision
+        .as_deref()
+        .unwrap();
+    mcp.remove(probes.neutral_cwd(), "local", "user", current)
         .await
         .unwrap();
     let market = root.join("market");
@@ -212,7 +232,7 @@ for line in sys.stdin:
         plugins.list(true).await.unwrap()["available"][0]["pluginId"],
         id
     );
-    let job = plugins.install(id, "user", false).unwrap();
+    let job = plugins.install(id, "user", false, None).unwrap();
     wait_for_job(&jobs, &job.id).await;
     assert_eq!(plugins.list(false).await.unwrap()["installed"][0]["id"], id);
     plugins.set_enabled(id, None, false).await.unwrap();

@@ -73,7 +73,11 @@ impl CompatChecker {
             .kv_get(&format!("{KV_PREFIX}{version}"))
             .await
             .ok()??;
-        serde_json::from_str(&raw).ok()
+        // Older releases cached RPC rejections as incompatible. Reuse only
+        // confirmed passes, so Re-check always retries a warning.
+        serde_json::from_str::<CompatReport>(&raw)
+            .ok()
+            .filter(|r| r.version == version && r.compatible && r.problems.is_empty())
     }
 
     /// The verdict for `version`: cached, or checked now (one check at a time).
@@ -93,7 +97,8 @@ impl CompatChecker {
         let report = tokio::time::timeout(CHECK_TIMEOUT, self.run(version))
             .await
             .map_err(|_| "the check took too long".to_owned())??;
-        if let Ok(raw) = serde_json::to_string(&report)
+        if report.compatible
+            && let Ok(raw) = serde_json::to_string(&report)
             && let Err(e) = self.db.kv_set(&format!("{KV_PREFIX}{version}"), &raw).await
         {
             tracing::warn!(error = %e, "couldn't store the compatibility verdict");
@@ -120,7 +125,10 @@ impl CompatChecker {
                 Ok(v) => {
                     replies.insert(name, v);
                 }
-                Err(super::probe::ProbeError::Cli(_)) => {}
+                Err(
+                    super::probe::ProbeError::Unsupported(rejected)
+                    | super::probe::ProbeError::InvalidShape(rejected),
+                ) if rejected == method => {}
                 Err(e) => return Err(e.to_string()),
             }
         }

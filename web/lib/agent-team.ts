@@ -130,11 +130,14 @@ export function nativeSoloModel(choice: Executor | null) {
   return choice?.model.startsWith("gpt-") && choice.model !== ASTRA ? choice.model : null;
 }
 
-export function rememberSolo(id: string, workspace: Executor | null) {
+export function rememberSolo(id: string, workspace: Executor | null, explicitEffort = workspace?.model === ASTRA) {
   const key = soloKey(id);
-  // Other models use a plain id. Only Astra has a separate direct-chat effort.
+  // An old plain model ID inherits the native effort. An explicit Default
+  // must override any previous effort still recorded in the transcript.
   const choice = workspace && isDirectSpecialist(workspace.model)
-    ? workspace.model === ASTRA ? JSON.stringify({ model: ASTRA, effort: workspace.effort }) : workspace.model
+    ? explicitEffort && workspace.model.startsWith("gpt-")
+      ? JSON.stringify({ model: workspace.model, effort: workspace.effort })
+      : workspace.model
     : "";
   try {
     if (choice) localStorage.setItem(key, choice);
@@ -146,22 +149,25 @@ export function rememberSolo(id: string, workspace: Executor | null) {
   window.dispatchEvent(new Event("exui-team"));
 }
 
-export function useSoloModel(id: string): Executor | null {
+export function useSoloPreference(id: string): { choice: Executor | null; explicitEffort: boolean } {
   const key = soloKey(id);
   const value = useSyncExternalStore(subscribe, () => temporary.get(key) ?? readStorage(key), () => null);
-  if (!value) return null;
-  if (isDirectSpecialist(value)) return { model: value, effort: null };
+  if (!value) return { choice: null, explicitEffort: false };
+  if (isDirectSpecialist(value)) return { choice: { model: value, effort: null }, explicitEffort: false };
   try {
     const saved = JSON.parse(value);
-    if (saved?.model === ASTRA) {
-      // Keep Astra visible if the saved effort is invalid. The picker blocks
-      // sending until a supported effort is selected.
-      return { model: ASTRA, effort: typeof saved.effort === "string" ? saved.effort : null };
+    if (typeof saved?.model === "string" && saved.model.startsWith("gpt-") && isDirectSpecialist(saved.model)) {
+      const effort = typeof saved.effort === "string" ? saved.effort : null;
+      return { choice: { model: saved.model, effort }, explicitEffort: true };
     }
   } catch {
     // Ignore corrupt preferences.
   }
-  return null;
+  return { choice: null, explicitEffort: false };
+}
+
+export function useSoloModel(id: string): Executor | null {
+  return useSoloPreference(id).choice;
 }
 
 export function directChat(model: string, effort: string | null = null): TeamOptions {

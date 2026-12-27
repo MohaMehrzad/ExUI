@@ -35,6 +35,45 @@ pub fn start_time_us(_pid: i32) -> Option<u64> {
     None
 }
 
+/// Kernel-reported working directory. A thread lock can exist before its first
+/// rollout is on disk, or an app-server may serve several different workspaces.
+#[cfg(target_os = "macos")]
+pub fn working_directory(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = size_of::<libc::proc_vnodepathinfo>() as i32;
+    // SAFETY: proc_pidinfo writes into the declared buffer and we inspect only
+    // the byte array after it reports a complete structure.
+    let bytes = unsafe {
+        if libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        ) != size
+        {
+            return None;
+        }
+        info.assume_init().pvi_cdir.vip_path
+    };
+    let raw = bytes.as_flattened();
+    let len = raw.iter().position(|&b| b == 0)?;
+    let path = String::from_utf8(raw[..len].iter().map(|&b| b as u8).collect()).ok()?;
+    path.starts_with('/').then_some(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn working_directory(pid: i32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
 /// Executable path of `pid`.
 #[cfg(target_os = "macos")]
 pub fn exe_path(pid: i32) -> Option<String> {

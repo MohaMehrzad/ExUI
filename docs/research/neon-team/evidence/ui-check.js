@@ -60,8 +60,10 @@ async page=>{
  await choose('Stages','1000')
  await choose('Conditions','dependencyFailure')
  check(await match('993') && await safe(),'failure isolation')
+ const metric=label=>page.locator('main .line').filter({has:page.getByText(label,{exact:true})}).locator('strong').innerText()
+ check(await metric('Late results ignored')==='0','non-cancelled control')
  await choose('Conditions','cancel')
- check(await match('Late results ignored'),'cancellation')
+ check(await metric('Cancelled')==='1000' && await metric('Late results ignored')==='1–5','cancellation and suppressed late results')
  await click('Findings')
  check(await match('13 / 28') && await safe(),'baseline')
  }

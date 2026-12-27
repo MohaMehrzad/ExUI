@@ -42,7 +42,11 @@ describe("markdown sanitizer", () => {
   it("blocks remote images until clicked", () => {
     const { container } = render(<Markdown text="![t](https://tracker.example/p.png)" />);
     expect(container.querySelector("img")).toBeNull();
-    expect(container.textContent).toContain("tracker.example");
+    expect(container.textContent).toContain("Open image from tracker.example");
+    const link = container.querySelector("a")!;
+    expect(link.href).toBe("https://tracker.example/p.png");
+    expect(link.rel).toContain("noreferrer");
+    expect(link.target).toBe("_blank");
   });
 
   it("allows only http(s)/mailto/# URLs", () => {

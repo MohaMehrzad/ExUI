@@ -37,7 +37,7 @@ async function getHighlighter(): Promise<HighlighterCore> {
       import("shiki/engine/javascript"),
     ]);
     return createHighlighterCore({
-      themes: [import("shiki/themes/github-light.mjs"), import("shiki/themes/github-dark.mjs")],
+      themes: [import("shiki/themes/github-light-high-contrast.mjs"), import("shiki/themes/github-dark.mjs")],
       langs: [],
       engine: createJavaScriptRegexEngine(),
     });
@@ -83,7 +83,7 @@ export async function highlight(code: string, lang: string | undefined): Promise
   }
   const hast = hl.codeToHast(code, {
     lang: id,
-    themes: { light: "github-light", dark: "github-dark" },
+    themes: { light: "github-light-high-contrast", dark: "github-dark" },
     defaultColor: false,
   });
   const node = toJsxRuntime(hast, { Fragment, jsx, jsxs }) as ReactNode;

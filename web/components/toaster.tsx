@@ -58,7 +58,7 @@ export function Toaster() {
     <div
       aria-live="polite"
       className={clsx(
-        "pointer-events-none fixed inset-x-3 bottom-[max(12px,env(safe-area-inset-bottom))] z-[60] flex flex-col items-stretch gap-2",
+        "pointer-events-none fixed inset-x-3 bottom-[calc(var(--view-bottom)+max(12px,env(safe-area-inset-bottom)))] z-[60] flex flex-col items-stretch gap-2",
         "sm:inset-x-auto sm:right-4 sm:w-[360px]",
       )}
     >

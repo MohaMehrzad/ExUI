@@ -1,5 +1,5 @@
 // Disposable integration fixture for native-harness.mjs. No network or hosted model.
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { strict as assert } from "node:assert";
@@ -40,7 +40,40 @@ function assignmentsFor(which, model) {
   return [assignment(model === astra ? neon : sol, "coding")];
 }
 
-function respond(scratch, model, prompt, schema, tools, transport, effort = null, sessionHasReport = false, pid = null) {
+// Every independent specialist, including Codex and ACP, waits at the same
+// rendezvous. The dependent Sol review cannot count toward the required five.
+export async function requireOverlap(scratch, model, waitMs = 12000) {
+  const independent = largeTeam.slice(0, -1);
+  assert(independent.includes(model), "Unexpected parallel specialist");
+  const active = (id) => join(scratch, "waiting-" + id);
+  const ready = join(scratch, "all-five-overlap");
+  const deadline = Date.now() + waitMs;
+  writeFileSync(active(model), String(process.pid), { mode: 0o600, flag: "wx" });
+  try {
+    while (!existsSync(ready)) {
+      const waiting = independent.every((id) => {
+        try {
+          const pid = Number(readFileSync(active(id), "utf8"));
+          if (!(pid > 0)) return false;
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (waiting) {
+        writeFileSync(ready, "ready", { mode: 0o600 });
+        return;
+      }
+      assert(Date.now() < deadline, "Independent specialists were serialized");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  } finally {
+    unlinkSync(active(model));
+  }
+}
+
+async function respond(scratch, model, prompt, schema, tools, transport, effort = null, sessionHasReport = false, pid = null, hasImage = false) {
   const workspaceAction = Boolean(schema?.properties?.action && schema?.properties?.payload);
   const stage = workspaceAction ? "workspace"
     : schema?.properties?.assignments ? "plan" : schema?.properties?.usedModels ? "review"
@@ -51,6 +84,7 @@ function respond(scratch, model, prompt, schema, tools, transport, effort = null
   const meta = {
     model, stage, which, tools, transport, effort,
     ...(pid != null ? { pid } : {}),
+    ...(hasImage ? { hasImage, transport: "antigravity-acp" } : {}),
     ...(which.startsWith("SOLO") ? { priorDirect: prompt.includes("previousDirectTurn"), sawPriorAnswer: prompt.includes("local direct reply for SOLOFIRST") } : {}),
     ...(which === "BRANCHPROBE" ? { branchMessages: [...prompt.matchAll(/EXUI-TEAM-([A-Z]+)/g)].map(m => m[1]) } : {}),
     hasContinuity: prompt.includes("<exui_chat_continuity>"),
@@ -89,6 +123,7 @@ function respond(scratch, model, prompt, schema, tools, transport, effort = null
     return { answer: `${model} approved team answer for ${which}`, usedModels };
   }
   if (stage === "specialist") {
+    if (which === "MANY" && model !== sol) await requireOverlap(scratch, model);
     const report = `${model} evidence from specialist`;
     // Exercise the real Codex context budget and a multibyte truncation boundary.
     const result = { outcome:"complete", report, evidence:["checked fixture"], question:"" };
@@ -111,11 +146,11 @@ function respond(scratch, model, prompt, schema, tools, transport, effort = null
   return { action: "answer", payload };
 }
 
-export function codexFixture(scratch, body) {
+export async function codexFixture(scratch, body) {
   const text = JSON.stringify(body.input);
   if (!scenario(text)) return null;
   assert(body.model.startsWith("gpt-"), "Only GPT should use Codex");
-  const reply = respond(scratch, body.model, text, body.text?.format?.schema, body.tools?.length ?? 0, "codex", body.reasoning?.effort);
+  const reply = await respond(scratch, body.model, text, body.text?.format?.schema, body.tools?.length ?? 0, "codex", body.reasoning?.effort);
   if ((reply?.assignments || reply?.usedModels) && body.model === astra) {
     assert.equal(body.reasoning?.effort, "xhigh", "Astra team lead effort");
   }
@@ -196,15 +231,7 @@ export async function antigravityFixture() {
             ? JSON.parse(fullText.split("Return ONLY one valid JSON object matching this exact JSON Schema (no markdown fences or commentary outside the JSON):\n")[1])
             : null;
           sessionHasReport = sessionHasReport || fullText.includes("evidence from specialist");
-          const answer = respond(process.env.HOME, model, fullText, schema, 0, "antigravity", null, sessionHasReport, process.pid);
-          const file = join(process.env.HOME, "team-routes.jsonl");
-          if (hasImage && existsSync(file)) {
-            const lines = readFileSync(file, "utf8").trim().split("\n");
-            const last = JSON.parse(lines.pop());
-            last.hasImage = true;
-            last.transport = "antigravity-acp";
-            writeFileSync(file, [...lines, JSON.stringify(last)].join("\n") + "\n", { mode: 0o600 });
-          }
+          const answer = await respond(process.env.HOME, model, fullText, schema, 0, "antigravity", null, sessionHasReport, process.pid, hasImage);
           const text = typeof answer === "string" ? answer : JSON.stringify(answer);
           emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
           emit({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { totalTokens: 55 } } });
@@ -225,6 +252,7 @@ export async function antigravityFixture() {
             pid: process.pid,
             sessionId: sid,
             loadedExisting,
+            sawCorrection: userText === "Leave the fixture alone.",
             hasImage,
             hasContinuity: fullText.includes("<exui_chat_continuity>"),
             sawPriorGpt: fullText.includes("EXUI-TEAM-GPTDIRECT") || fullText.includes("EXUI-TEAM-SOLOHARD"),
@@ -237,8 +265,20 @@ export async function antigravityFixture() {
             sawFile: fullText.includes("explicit team file evidence"),
           };
           appendFileSync(join(process.env.HOME, "team-routes.jsonl"), JSON.stringify(meta) + "\n", { mode: 0o600 });
-          if (which === "WORKSPACESTOP") {
-            emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working..." } } } });
+          if (which === "WORKSPACESTOP" || which === "QUITAFTEREDIT") {
+            const update = (update) => emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update } });
+            const afterEdit = which === "QUITAFTEREDIT";
+            if (afterEdit) {
+              const target = join(process.cwd(), "stopped-edit.txt");
+              writeFileSync(target, "before stop\n", { flag: "wx" });
+              update({
+                sessionUpdate: "tool_call", toolCallId: "call_stop_write", name: "write_file", kind: "edit",
+                status: "in_progress", rawInput: { Path: target },
+                content: [{ type: "diff", path: target, oldText: null, newText: "before stop\n" }],
+              });
+              update({ sessionUpdate: "tool_call_update", toolCallId: "call_stop_write", status: "completed" });
+            }
+            update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: afterEdit ? "partial after write" : "working..." } });
             while (true) {
               const incoming = await nextMsg();
               if (!incoming) return;
@@ -327,21 +367,9 @@ export async function antigravityFixture() {
     assert.equal(msg.event, "user");
     const prompt = msg.message.content;
     sessionHasReport = sessionHasReport || prompt.includes("evidence from specialist");
-    const answer = respond(process.env.HOME, model, prompt, schema, 0, "antigravity", null, sessionHasReport, process.pid);
+    const answer = await respond(process.env.HOME, model, prompt, schema, 0, "antigravity", null, sessionHasReport, process.pid);
     const which = prompt.match(/EXUI-TEAM-([A-Z]+)/)?.[1];
     if (which === "WORKSPACESTOP" && schema?.properties?.action) await new Promise((resolve) => setTimeout(resolve, 40000));
-    if (which === "MANY" && schema?.properties?.outcome) {
-      // A sequential dispatcher cannot pass this barrier. Five independent
-      // requests must start before any of the three Gemini workers return.
-      const file = join(process.env.HOME, "team-routes.jsonl");
-      const deadline = Date.now() + 12000;
-      while (true) {
-        const calls = readFileSync(file, "utf8").trim().split("\n").map((s) => JSON.parse(s));
-        if (calls.filter((r) => r.which === "MANY" && r.stage === "specialist").length >= 5) break;
-        assert(Date.now() < deadline, "Independent specialists were serialized");
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-    }
     if (which === "REVIEWSTOP" && schema?.properties.usedModels) await new Promise((resolve) => setTimeout(resolve, 40000));
     if (which === "REVOKE" && schema?.properties?.outcome) {
       const deadline = Date.now() + 12000;

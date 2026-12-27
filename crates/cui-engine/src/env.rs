@@ -120,7 +120,16 @@ pub async fn capture_login_env(home: &Path) -> Result<EnvSnapshot> {
         .await
         .context("login shell did not finish within 10s")?
         .context("failed to run login shell")?;
-    let vars = parse_env_output(&output.stdout)?;
+    let mut vars = parse_env_output(&output.stdout)?;
+    // Binary selection belongs to the process that started ExUI. Keep it with the
+    // snapshot so injected environments never consult the caller's accounts.
+    for key in ["EXUI_CODEX_BIN", "EXUI_AGY_BIN"] {
+        if let Some(value) = std::env::var_os(key) {
+            vars.insert(key.into(), value.into_string().unwrap_or_default());
+        } else {
+            vars.remove(key);
+        }
+    }
     if !vars.contains_key("PATH") {
         bail!("login shell environment has no PATH");
     }
@@ -197,8 +206,8 @@ pub fn fallback_env(home: &Path) -> EnvSnapshot {
 
 /// Locates the `codex` binary: `EXUI_CODEX_BIN`, then PATH, then the native installer location.
 pub fn resolve_claude(env: &EnvSnapshot, home: &Path) -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("EXUI_CODEX_BIN") {
-        return Some(PathBuf::from(explicit));
+    if let Some(explicit) = env.vars.get("EXUI_CODEX_BIN") {
+        return (!explicit.is_empty()).then(|| PathBuf::from(explicit));
     }
     env.which("codex").or_else(|| {
         let native = home.join(".local/bin/codex");
@@ -206,9 +215,49 @@ pub fn resolve_claude(env: &EnvSnapshot, home: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Doctor and the team runtime must use the same CLI. An explicit empty or
+/// unusable path disables discovery, including the installer fallback.
+pub fn resolve_agy(env: &EnvSnapshot) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &PathBuf| {
+        path.is_absolute()
+            && path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if let Some(path) = env.vars.get("EXUI_AGY_BIN") {
+        return Some(PathBuf::from(path)).filter(executable);
+    }
+    env.which("agy").filter(executable).or_else(|| {
+        Some(Path::new(env.vars.get("HOME")?).join(".local/bin/agy")).filter(executable)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_overrides_are_isolated_and_do_not_leak_to_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agy");
+        std::os::unix::fs::symlink("/bin/sh", &path).unwrap();
+        let mut env = EnvSnapshot {
+            vars: BTreeMap::from([("PATH".into(), dir.path().display().to_string())]),
+            source: "test".into(),
+            captured_at_ms: 0,
+        };
+        assert_eq!(resolve_agy(&env), Some(path));
+        for disabled in ["", "/no-such-test-binary"] {
+            env.vars.insert("EXUI_AGY_BIN".into(), disabled.into());
+            assert_eq!(resolve_agy(&env), None);
+        }
+        env.vars.insert("EXUI_AGY_BIN".into(), "/bin/sh".into());
+        env.vars.insert("EXUI_CODEX_BIN".into(), "/bin/zsh".into());
+        assert_eq!(resolve_agy(&env), Some("/bin/sh".into()));
+        assert_eq!(resolve_claude(&env, dir.path()), Some("/bin/zsh".into()));
+        assert!(!env.child_env().keys().any(|k| k.starts_with("EXUI_")));
+    }
 
     #[test]
     fn strips_parent_session_variables() {

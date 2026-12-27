@@ -91,6 +91,77 @@ pub struct AuthService {
     codes: Arc<Mutex<Vec<PendingCode>>>,
     login_tokens: Arc<Mutex<HashMap<String, Instant>>>,
     buckets: Arc<Mutex<HashMap<&'static str, Bucket>>>,
+    sockets: Arc<Mutex<Vec<Connection>>>,
+}
+
+struct Connection {
+    device: String,
+    remote_terminal: bool,
+    lifetime: tokio::sync::watch::Sender<()>,
+}
+
+pub(crate) struct SocketAccess {
+    db: Db,
+    remote_terminal: bool,
+    device: String,
+    lifetime: tokio::sync::watch::Receiver<()>,
+}
+
+/// The same idle cutoffs apply to authentication, device listings, open
+/// connections and notification delivery. Delivery never refreshes last_seen_at.
+pub(crate) fn active_since(remote: bool) -> i64 {
+    now_ms()
+        - if remote {
+            REMOTE_IDLE_EXPIRY_MS
+        } else {
+            LOCAL_IDLE_EXPIRY_MS
+        }
+}
+
+pub(crate) fn prune_subscriptions(
+    c: &cui_engine::store::rusqlite::Connection,
+) -> cui_engine::store::rusqlite::Result<usize> {
+    c.execute("DELETE FROM push_subscriptions WHERE device_id NOT IN (
+        SELECT id FROM devices WHERE revoked_at IS NULL AND last_seen_at >= CASE WHEN remote THEN ?1 ELSE ?2 END
+    )",[active_since(true),active_since(false)])
+}
+
+impl SocketAccess {
+    async fn active(&self) -> bool {
+        let id = self.device.clone();
+        let remote_terminal = self.remote_terminal;
+        self.db
+            .call(move |c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND revoked_at IS NULL
+              AND last_seen_at >= CASE WHEN remote THEN ?2 ELSE ?3 END
+              AND (NOT ?4 OR COALESCE((SELECT value FROM kv WHERE key=?5), 'full') = 'full'))",
+                    cui_engine::store::params![
+                        id,
+                        active_since(true),
+                        active_since(false),
+                        remote_terminal,
+                        crate::policy::POLICY_KEY
+                    ],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(crate) async fn closed(self) {
+        let mut lifetime = self.lifetime.clone();
+        tokio::select! {
+            _ = lifetime.changed() => {},
+            _ = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    if !self.active().await { break; }
+                }
+            } => {},
+        }
+    }
 }
 
 pub fn random_token(bytes: usize) -> String {
@@ -126,7 +197,62 @@ impl AuthService {
             codes: Arc::new(Mutex::new(Vec::new())),
             login_tokens: Arc::new(Mutex::new(HashMap::new())),
             buckets: Arc::new(Mutex::new(HashMap::new())),
+            sockets: Arc::default(),
         }
+    }
+
+    /// Register before rechecking access so a concurrent revocation cannot fall
+    /// between HTTP authentication and the WebSocket upgrade.
+    pub(crate) async fn socket_access(
+        &self,
+        id: &str,
+        remote_terminal: bool,
+    ) -> Result<SocketAccess, ApiError> {
+        let (tx, rx) = tokio::sync::watch::channel(());
+        {
+            let mut sockets = self.sockets.lock().unwrap_or_else(|p| p.into_inner());
+            sockets.retain(|s| !s.lifetime.is_closed());
+            sockets.push(Connection {
+                device: id.into(),
+                remote_terminal,
+                lifetime: tx,
+            });
+        }
+        let access = SocketAccess {
+            remote_terminal,
+            db: self.db.clone(),
+            device: id.into(),
+            lifetime: rx,
+        };
+        if !access.active().await {
+            return Err(ApiError::unauthorized());
+        }
+        Ok(access)
+    }
+
+    pub(crate) async fn set_remote_policy(
+        &self,
+        policy: String,
+        notify: impl FnOnce() + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let auth = self.clone();
+        self.db.call(move |c| {
+            c.execute(
+                "INSERT INTO kv(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [crate::policy::POLICY_KEY, &policy])?;
+            // The HTTP caller can vanish while the blocking task runs. Keep
+            // cancellation and the change broadcast with the committed write.
+            if policy == "view" { auth.close_remote_terminals(); }
+            notify();
+            Ok(())
+        }).await
+    }
+
+    fn close_remote_terminals(&self) {
+        self.sockets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|s| !s.remote_terminal && !s.lifetime.is_closed());
     }
 
     /// Allows `per_minute` calls per minute to `key` (with that many as burst).
@@ -260,6 +386,31 @@ impl AuthService {
         Ok(None)
     }
 
+    /// A code may be approved while another tab signs in. Never replace
+    /// a valid login in this browser and strand its push subscription.
+    pub(crate) async fn finish_code(
+        &self,
+        token: String,
+        current: Option<&str>,
+        remote: bool,
+    ) -> Result<String, ApiError> {
+        let Some(current) = current else {
+            return Ok(token);
+        };
+        if current != token
+            && self
+                .device_for_token(current)
+                .await
+                .is_some_and(|d| d.remote == remote)
+        {
+            if let Some(unused) = self.device_for_token(&token).await {
+                self.revoke(&unused.id).await?;
+            }
+            return Ok(current.to_owned());
+        }
+        Ok(token)
+    }
+
     /// One-time login token for `exui open` (issued over the control socket only).
     pub fn issue_login_token(&self) -> String {
         let token = random_token(32);
@@ -275,6 +426,7 @@ impl AuthService {
         name: &str,
         ua: Option<String>,
         remote: bool,
+        browser_session: Option<&str>,
     ) -> Result<String, ApiError> {
         self.rate_limit("auth.exchange", 20.0)?;
         let valid = {
@@ -287,7 +439,19 @@ impl AuthService {
                 "This sign-in link expired. Run `exui open` again.",
             ));
         }
-        let session = self.create_device(name, ua, remote).await?;
+        // A fresh Finder link is single use even for an already signed-in
+        // browser. Keep its identity, subscriptions and outstanding sockets.
+        let session = match browser_session {
+            Some(existing)
+                if self
+                    .device_for_token(existing)
+                    .await
+                    .is_some_and(|d| d.remote == remote) =>
+            {
+                existing.to_owned()
+            }
+            _ => self.create_device(name, ua, remote).await?,
+        };
         let _ = self
             .db
             .audit(None, "device.login_link", Some(name.to_owned()))
@@ -345,12 +509,7 @@ impl AuthService {
             .flatten();
         let device = device?;
         let now = now_ms();
-        let expiry = if device.remote {
-            REMOTE_IDLE_EXPIRY_MS
-        } else {
-            LOCAL_IDLE_EXPIRY_MS
-        };
-        if now - device.last_seen_at > expiry {
+        if device.last_seen_at < active_since(device.remote) {
             return None;
         }
         if now - device.last_seen_at > 60_000 {
@@ -371,10 +530,12 @@ impl AuthService {
     pub async fn list_devices(&self) -> anyhow::Result<Vec<Device>> {
         self.db
             .call(|c| {
+                prune_subscriptions(c)?;
                 let mut st = c.prepare(
-                    "SELECT id, name, created_at, last_seen_at, user_agent, remote FROM devices WHERE revoked_at IS NULL ORDER BY last_seen_at DESC",
+                    "SELECT id, name, created_at, last_seen_at, user_agent, remote FROM devices WHERE revoked_at IS NULL
+                      AND last_seen_at >= CASE WHEN remote THEN ?1 ELSE ?2 END ORDER BY last_seen_at DESC",
                 )?;
-                st.query_map([], |r| {
+                st.query_map([active_since(true),active_since(false)], |r| {
                     Ok(Device {
                         id: r.get(0)?,
                         name: r.get(1)?,
@@ -391,13 +552,22 @@ impl AuthService {
 
     pub async fn revoke(&self, device_id: &str) -> anyhow::Result<bool> {
         let id = device_id.to_owned();
+        let sockets = self.sockets.clone();
         let n = self
             .db
             .call(move |c| {
-                c.execute(
+                let tx = c.transaction()?;
+                let n = tx.execute(
                     "UPDATE devices SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
                     cui_engine::store::params![id, now_ms()],
-                )
+                )?;
+                tx.execute("DELETE FROM push_subscriptions WHERE device_id = ?1", [&id])?;
+                tx.commit()?;
+                sockets
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|s| s.device != id && !s.lifetime.is_closed());
+                Ok(n)
             })
             .await?;
         Ok(n > 0)
@@ -529,17 +699,77 @@ mod tests {
         let t = auth.issue_login_token();
         assert!(auth.sign_in_pending());
         let session = auth
-            .exchange_login_token(&t, "Mac", None, false)
+            .exchange_login_token(&t, "Mac", None, false, None)
             .await
             .unwrap();
         assert!(auth.device_for_token(&session).await.is_some());
         assert!(!auth.sign_in_pending());
         assert!(
-            auth.exchange_login_token(&t, "Mac", None, false)
+            auth.exchange_login_token(&t, "Mac", None, false, None)
                 .await
                 .is_err()
         );
         assert!(auth.device_for_token("not-a-token").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn repeat_code_keeps_one_active_identity() {
+        let auth = service().await;
+        let current = auth.create_device("Mac", None, false).await.unwrap();
+        let (id, code) = auth
+            .start_code("Already signed in".into(), None, false)
+            .unwrap();
+        auth.approve_code(&code, None).await.unwrap();
+        let token = auth.poll_code(&id).unwrap().unwrap();
+        assert_eq!(
+            auth.finish_code(token.clone(), Some(&current), false)
+                .await
+                .unwrap(),
+            current
+        );
+        assert!(auth.device_for_token(&token).await.is_none());
+        assert_eq!(auth.list_devices().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_database_admission_cannot_skip_socket_cleanup() {
+        use futures_util::FutureExt;
+        for policy_change in [true, false] {
+            let auth = service().await;
+            let token = auth.create_device("Mac", None, false).await.unwrap();
+            let id = auth.device_for_token(&token).await.unwrap().id;
+            let access = auth.socket_access(&id, policy_change).await.unwrap();
+            let (held, acquired) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let db = auth.db.clone();
+            let blocker = tokio::spawn(async move {
+                db.call(move |_| {
+                    held.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(4)).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap()
+            });
+            acquired.await.unwrap();
+            // Poll through spawn_blocking, then abandon the HTTP future.
+            if policy_change {
+                assert!(
+                    auth.set_remote_policy("view".into(), || {})
+                        .now_or_never()
+                        .is_none()
+                );
+            } else {
+                assert!(auth.revoke(&id).now_or_never().is_none());
+            }
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), access.closed())
+                .await
+                .unwrap();
+            assert!(auth.socket_access(&id, policy_change).await.is_err());
+            assert_eq!(auth.socket_access(&id, false).await.is_ok(), policy_change);
+        }
     }
 
     #[tokio::test]

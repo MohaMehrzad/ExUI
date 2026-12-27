@@ -8,6 +8,7 @@ import { create } from "zustand";
 import { Button, Dialog, EmptyState, Spinner } from "@/components/ui";
 import { api, qs } from "@/lib/api";
 import { basename, relativeTime } from "@/lib/format";
+import { useCan } from "@/lib/store";
 import { errorMessage, toast } from "@/lib/toast";
 import type { SessionItem } from "@/lib/types";
 
@@ -22,16 +23,17 @@ export function ArchivedDialog() {
   const open = useArchivedDialog((s) => s.open);
   const setOpen = useArchivedDialog((s) => s.setOpen);
   return (
-    <Dialog open={open} onOpenChange={setOpen} title="Archived sessions" description="Archived sessions stay on your Mac; they're only out of the sidebar.">
+    <Dialog open={open} onOpenChange={setOpen} title="Archived sessions" description="Archived sessions stay on your Mac and are hidden from the sidebar.">
       {open && <ArchivedList close={() => setOpen(false)} />}
     </Dialog>
   );
 }
 
 function ArchivedList({ close }: { close(): void }) {
+  const canChat = useCan("chat");
   const qc = useQueryClient();
   const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ["sessions", "archived"],
+    queryKey: ["sessions", { archived: true, limit: 300 }],
     queryFn: () => api.get<SessionItem[]>(`/api/sessions${qs({ archived: "true", limit: 300 })}`),
   });
   const [busy, setBusy] = useState<string | null>(null);
@@ -74,9 +76,11 @@ function ArchivedList({ close }: { close(): void }) {
             <span className="shrink-0 text-[12px] text-fg-faint">{basename(s.cwd)}</span>
             <span className="w-10 shrink-0 text-right text-[12px] tabular-nums text-fg-faint">{relativeTime(s.updatedAt)}</span>
           </Link>
-          <Button size="sm" variant="ghost" loading={busy === s.sessionId} onClick={() => void restore(s)} aria-label={`Unarchive ${s.title}`}>
-            <ArchiveRestore className="size-3.5" aria-hidden /> Unarchive
-          </Button>
+          {canChat && (
+            <Button size="sm" variant="ghost" loading={busy === s.sessionId} onClick={() => void restore(s)} aria-label={`Unarchive ${s.title}`}>
+              <ArchiveRestore className="size-3.5" aria-hidden /> Unarchive
+            </Button>
+          )}
         </li>
       ))}
     </ul>

@@ -1016,3 +1016,113 @@ else:
     assert_eq!(call().await.unwrap().text, "via-stream");
     assert_eq!(read_log(), vec!["stream", "acp", "acp", "acp", "stream"]);
 }
+
+#[tokio::test]
+async fn rate_limits_survive_both_fallback_directions() {
+    for (acp_first, fallback) in [(false, false), (false, true), (true, true)] {
+        let (d, p) = fixture();
+        let f = d.path().join("advisor");
+        std::fs::write(
+            &f,
+            r#"#!/usr/bin/env python3
+import json,sys,os
+home=os.environ['HOME']
+limited={'code':429,'message':'HTTP 429 too many requests','retryAfterSeconds':100}
+transient={'code':503,'message':'temporarily unavailable'}
+acp='acp' in sys.argv
+name="acp" if acp else "stream"
+error=transient if os.path.isfile(os.path.join(home,'fail-'+name)) else limited
+open(os.path.join(home,'tried-'+name),'w').close()
+if acp:
+    m=json.loads(sys.stdin.readline())
+    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'error':error}),flush=True)
+else:
+    print(json.dumps({'event':'result','result':{'status':'ERROR','error':error}}),flush=True)
+"#,
+        )
+        .unwrap();
+        if acp_first {
+            p.pools.mark_acp_preferred();
+        }
+        if fallback {
+            std::fs::write(
+                d.path()
+                    .join(if acp_first { "fail-acp" } else { "fail-stream" }),
+                "yes",
+            )
+            .unwrap();
+        }
+        let err = dispatch(&p, "gemini-example-high").await.unwrap_err();
+        assert_eq!(failure_kind(&err), FailureKind::RateLimited, "{err:#}");
+        assert_eq!(
+            err.downcast_ref::<Failure>().unwrap().retry_after,
+            Some(Duration::from_secs(100))
+        );
+        assert_eq!(d.path().join("tried-acp").is_file(), fallback);
+        assert!(d.path().join("tried-stream").is_file());
+        assert!(p.pools.cooling(Transport::Antigravity));
+    }
+}
+
+#[tokio::test]
+async fn standalone_uses_verified_codex_provider_and_rejects_cross_provider_delivery() {
+    for configured in ["openai", "antigravity", "other"] {
+        let (dir, mut p) = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let cwd = root.join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let paths = crate::Paths {
+            home: root.clone(),
+            data_dir: root.join("data"),
+            logs_dir: root.join("logs"),
+            claude_dir: root.join("codex"),
+            claude_json: root.join("codex/config.toml"),
+        };
+        paths.ensure_dirs().unwrap();
+        let db = crate::store::Db::open_memory(&crate::store::APP_MIGRATIONS.join("\n")).unwrap();
+        let workspaces = crate::Workspaces::new(db, paths);
+        let added = workspaces.add(&cwd).await.unwrap();
+        p.workspaces = Some(workspaces.clone());
+        p = p.in_antigravity_workspace(&cwd);
+        let exe = dir.path().join("advisor");
+        let script = std::fs::read_to_string(&exe)
+            .unwrap()
+            .replace("modelProvider='fixture'", "modelProvider='openai'")
+            .replace(
+                "    if req['method']=='model/list':",
+                &format!(
+                    r#"    if req['method']=='config/read':
+        assert req['params']['cwd']==os.path.realpath(os.path.join(os.environ['HOME'],'project'))
+        emit(dict(id=req['id'],result=dict(config=dict(model_provider='{configured}'))))
+        req=read()
+    if req['method']=='model/list':"#
+                ),
+            );
+        std::fs::write(exe, script).unwrap();
+        assert!(p.fresh_models(&[]).await.is_err());
+        assert!(p.codex_provider().is_none());
+        workspaces
+            .update(&added, None, Some(true), None)
+            .await
+            .unwrap();
+        let models = p.fresh_models(&[]).await.unwrap();
+        assert_eq!(models[0]["value"], "gpt-current");
+        assert_eq!(p.codex_provider(), Some(configured));
+        assert_eq!(p.accepts_memory(), configured == "openai");
+        let result = dispatch(&p, "gpt-current").await;
+        if configured == "openai" {
+            assert_eq!(result.unwrap().text, "full answer");
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("different provider")
+            );
+        }
+        assert_eq!(
+            dir.path().join("submitted").exists(),
+            configured == "openai"
+        );
+    }
+}

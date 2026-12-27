@@ -507,6 +507,10 @@ fn save_installed(list: Vec<Value>) {
     write_json(&plugins_file(), &json!({"installed": list}));
 }
 
+pub fn logged_in() -> bool {
+    !config_dir().join("fake-signed-out").exists()
+}
+
 /// Runs a CLI subcommand (`mcp`, `plugin`, `agents`, `auth`, …). `None` = not a subcommand.
 pub fn subcommand(args: &[String]) -> Option<i32> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -519,10 +523,25 @@ pub fn subcommand(args: &[String]) -> Option<i32> {
         1
     };
     Some(match a.as_slice() {
+        ["login", "status"] => {
+            if logged_in() {
+                0
+            } else {
+                fail("Not logged in")
+            }
+        }
+        ["auth", "status", ..] | ["auth"] if !logged_in() => json_out(json!({"loggedIn":false})),
         ["auth", "status", ..] | ["auth"] => json_out(
             json!({"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max", "email": "fake@example.test"}),
         ),
-        ["auth", "logout", ..] => {
+        ["logout"] | ["auth", "logout", ..] => {
+            let dir = config_dir();
+            if std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(dir.join("fake-signed-out"), []))
+                .is_err()
+            {
+                return Some(fail("Cannot persist fixture logout"));
+            }
             println!("Successfully logged out.");
             0
         }
@@ -606,7 +625,12 @@ pub fn subcommand(args: &[String]) -> Option<i32> {
                 return Some(fail(&format!("Plugin {id} not found")));
             };
             println!("Installing {id}…");
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            let delay = std::env::var("FAKE_INSTALL_DELAY_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(300)
+                .min(5000);
+            std::thread::sleep(std::time::Duration::from_millis(delay));
             println!("Downloaded {}", entry["version"]);
             let mut list = installed();
             list.retain(|p| p["id"] != *id);

@@ -12,6 +12,16 @@ import type { TurnResult } from "./TurnResult";
  */
 export type SessionSnapshot = { sessionId: string, team?: TeamRun, cwd: string, state: RunState, permissionMode: string | null, model: string | null, title: string | null, pending: Array<PendingInput>, queue: Array<QueuedMessage>, 
 /**
+ * Current-turn records and recent delivery failures not represented
+ * in the saved transcript. They precede the live stream at lastSeq.
+ */
+recent?: unknown[], 
+/**
+ * Cumulative progress for recent agent calls at lastSeq. Their nested
+ * messages are intentionally absent from the chat transcript.
+ */
+subagentSteps?: Record<string, number>, 
+/**
  * `stream_event` messages of the assistant message currently being streamed.
  */
 inflight: unknown[], 

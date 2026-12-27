@@ -1,19 +1,31 @@
 "use client";
 
 import clsx from "clsx";
-import { CalendarClock, ChevronDown, Gauge, RefreshCw, X } from "lucide-react";
+import { ChevronDown, RefreshCw, X } from "lucide-react";
 import { Popover } from "radix-ui";
+import { GlassPanel } from "@/components/glass";
 import { IconButton } from "@/components/ui";
 import { useUsage } from "@/lib/control/queries";
 import { useApp } from "@/lib/store";
 import { forecastUsage, usageTime, type Forecast, type UsageWindow } from "@/lib/usage";
 
-function Outlook({ forecast, reset }: { forecast: Forecast; reset: number | null }) {
+function UsageTime({ at, compact }: { at: number; compact: boolean }) {
+  if (!compact) return usageTime(at);
+  const short = new Date(at).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  return (
+    <time dateTime={new Date(at).toISOString()} title={usageTime(at, true)}>
+      <span className="hidden @min-[230px]/limit:inline">{usageTime(at)}</span>
+      <span className="@min-[230px]/limit:hidden">{short}</span>
+    </time>
+  );
+}
+
+function Outlook({ forecast, reset, compact = false }: { forecast: Forecast; reset: number | null; compact?: boolean }) {
   if (forecast.kind === "stale") return <span className="text-warn">Last known usage</span>;
-  if (forecast.kind === "reached") return <span className="text-danger">Limit reached{reset ? " · Resets " + usageTime(reset) : ""}</span>;
-  if (forecast.kind === "unavailable") return reset ? "Resets " + usageTime(reset) : "Forecast unavailable";
-  if (forecast.kind === "limit") return <span className="text-warn">Est. limit {usageTime(forecast.at)}</span>;
-  return (forecast.uncertain ? "May reset first · " : "Resets first · ") + usageTime(forecast.at);
+  if (forecast.kind === "reached") return <span className="text-danger">Limit reached{reset ? <> · Resets <UsageTime at={reset} compact={compact} /></> : ""}</span>;
+  if (forecast.kind === "unavailable") return reset ? <>Resets <UsageTime at={reset} compact={compact} /></> : "Forecast unavailable";
+  if (forecast.kind === "limit") return <span className="text-warn">Est. limit <UsageTime at={forecast.at} compact={compact} /></span>;
+  return <>{forecast.uncertain ? "May reset first · " : "Resets first · "}<UsageTime at={forecast.at} compact={compact} /></>;
 }
 
 function UsageDetails({ window, forecast }: { window: UsageWindow; forecast: Forecast }) {
@@ -26,7 +38,7 @@ function UsageDetails({ window, forecast }: { window: UsageWindow; forecast: For
         className="glass-float z-50 max-h-(--radix-popover-content-available-height) w-[min(340px,calc(100vw-20px))] overflow-auto rounded-well border border-edge p-4 text-[13px] shadow-float"
       >
         <div className="mb-2 flex items-center justify-between gap-2">
-          <h2 className="font-semibold">{window.label} usage</h2>
+          <h2 className="text-base font-semibold">Codex usage · {window.label === "5h" ? "5 hours" : window.label}</h2>
           <Popover.Close asChild>
             <IconButton label="Close usage details" size="sm"><X className="size-4" aria-hidden /></IconButton>
           </Popover.Close>
@@ -53,28 +65,33 @@ function UsageDetails({ window, forecast }: { window: UsageWindow; forecast: For
 }
 
 function UsageMeter({ window, forecast }: { window: UsageWindow; forecast: Forecast }) {
+  const color = window.used >= 90 ? "text-danger" : window.used >= 70 ? "text-warn"
+    : window.key === "primary" ? "text-(--gauge)" : "text-(--gauge-long)";
   return (
     <Popover.Root>
       <Popover.Trigger asChild>
-        <button type="button" className="@container/limit min-w-0 flex-1 rounded-control px-2 py-1 text-left transition-colors hover:bg-hover data-[state=open]:bg-hover">
-          <span className="flex flex-col gap-0.5 @min-[520px]/limit:flex-row @min-[520px]/limit:items-center @min-[520px]/limit:gap-4">
-            <span className="flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap @min-[370px]/limit:gap-3">
-              <span className="font-semibold">{window.label}</span>
-              <span aria-hidden className="h-1.5 min-w-3 flex-1 overflow-hidden rounded-full bg-press">
-                <span
-                  className={clsx("block h-full rounded-full motion-safe:transition-[width] motion-safe:duration-300",
-                    window.used >= 90 ? "bg-danger" : window.used >= 70 ? "bg-warn" : "bg-accent")}
-                  style={{ width: window.used + "%" }}
-                />
+        <button type="button" className="@container/limit relative min-w-0 flex-1 rounded-[1.35rem] px-1.5 py-1 text-left transition-colors hover:bg-hover data-[state=open]:bg-hover @min-[640px]/workspace:px-3">
+          <span className="flex h-full items-center gap-2.5">
+            <svg viewBox="0 0 36 36" className="hidden size-8 shrink-0 -rotate-90 @min-[262px]/limit:block" aria-hidden="true" fill="none" strokeWidth="3.75">
+              <circle cx="18" cy="18" r="15" className="stroke-press" />
+              {window.used > 0 && <circle cx="18" cy="18" r="15" stroke="currentColor" strokeLinecap="round"
+                pathLength="100" strokeDasharray={window.used + " 100"}
+                className={clsx(color, "motion-safe:transition-[stroke-dasharray] motion-safe:duration-300")} />}
+            </svg>
+            <span className="flex min-w-0 flex-1 flex-col justify-center gap-0.5 leading-snug wrap-anywhere">
+              <span className="usage-summary flex flex-wrap items-center gap-x-1.5 @min-[200px]/limit:gap-x-2">
+                <span className="flex w-full items-center gap-1 font-bold @min-[202px]/limit:w-auto">
+                  <span className={clsx("size-1.5 shrink-0 rounded-full bg-current @min-[262px]/limit:hidden", color)} aria-hidden />
+                  {window.label}
+                </span>
+                <span className="font-medium text-nowrap">{window.used}% used</span>
+                <span className="text-nowrap text-fg-muted">{window.left}% left</span>
               </span>
-              <span className="font-medium">{window.used}% used</span>
-              <span className="text-fg-muted">{window.left}% left</span>
+              <span className="usage-forecast text-[.7rem] text-balance text-fg-muted @min-[262px]/limit:text-[.7375rem]">
+                <Outlook compact forecast={forecast} reset={window.reset} />
+              </span>
             </span>
-            <span className="flex items-center gap-1 text-[11.5px] text-fg-muted @min-[370px]/limit:text-xs">
-              <CalendarClock className="mr-0.5 hidden size-3.5 shrink-0 @min-[340px]/limit:block" aria-hidden />
-              <Outlook forecast={forecast} reset={window.reset} />
-              <ChevronDown className="ml-auto size-3 shrink-0" aria-hidden />
-            </span>
+            <ChevronDown className="hidden size-3.5 shrink-0 text-fg-faint @min-[300px]/limit:block" aria-hidden />
           </span>
         </button>
       </Popover.Trigger>
@@ -83,7 +100,7 @@ function UsageMeter({ window, forecast }: { window: UsageWindow; forecast: Forec
   );
 }
 
-export function UsageBar() {
+export function UsageBar({ start }: { start?: React.ReactNode }) {
   const { data, error, isPending, isFetching, refetch, windows, now } = useUsage({ monitor: true });
   const connection = useApp((s) => s.connection);
   const failed = error || data?.refreshFailed;
@@ -95,28 +112,29 @@ export function UsageBar() {
   return (
     <section
       aria-label="Codex usage"
-      className="glass-pane flex min-h-10 shrink-0 items-center gap-1 border-b border-edge px-1 py-0.5 pt-[max(2px,env(safe-area-inset-top))] text-xs tabular-nums @min-[720px]/workspace:px-3 @min-[900px]/workspace:text-[13px]"
+      data-meters={meters.length}
+      className="usage-strip flex shrink-0 items-center justify-center gap-1 px-1.5 pb-1 pt-[max(8px,env(safe-area-inset-top))] text-[.6875rem] tabular-nums @min-[370px]/workspace:text-xs @min-[640px]/workspace:px-4 @min-[760px]/workspace:pt-3 short:py-0.5"
     >
-      <span className="mr-2 hidden items-center gap-1.5 border-r border-edge-strong pr-3 font-medium text-fg-muted @min-[840px]/workspace:flex">
-        <Gauge className="size-4" aria-hidden /> Usage
-      </span>
-      {meters.length ? (
-        <div className="flex min-w-0 flex-1 flex-col divide-y divide-edge @min-[640px]/workspace:flex-row @min-[640px]/workspace:divide-x @min-[640px]/workspace:divide-y-0">
-          {meters.map((meter) => <UsageMeter key={meter.window.key} {...meter} />)}
-        </div>
-      ) : (
-        <span role="status" className="min-w-0 flex-1 px-2 text-fg-muted">
-          {isPending ? "Checking Codex usage…" : failed ? "Couldn’t refresh usage" : data?.rate_limits_available ? "Waiting for updated usage" : "Usage unavailable for this account"}
+      {start}
+      <div className={clsx("liquid flex min-w-0 items-center rounded-[1.65rem] p-1 @min-[600px]/workspace:rounded-[2rem] @min-[600px]/workspace:pr-2",
+        meters.length > 1 ? "w-full max-w-[680px]" : meters.length ? "w-full max-w-[410px]" : "gap-2")}>
+        <GlassPanel />
+        {meters.length ? (
+          <div className="flex min-w-0 flex-1 items-stretch [&>button+button]:before:absolute [&>button+button]:before:top-[18%] [&>button+button]:before:left-0 [&>button+button]:before:h-[64%] [&>button+button]:before:w-px [&>button+button]:before:bg-edge-strong">
+            {meters.map((meter) => <UsageMeter key={meter.window.key} {...meter} />)}
+          </div>
+        ) : (
+          <span role="status" className="min-w-0 flex-1 px-3 py-1 text-fg-muted">
+            {isPending ? "Checking Codex usage…" : failed ? "Couldn’t refresh usage" : data?.rate_limits_available ? "Waiting for updated usage" : "Usage unavailable for this account"}
+          </span>
+        )}
+        <span className="relative">
+          <IconButton size="sm" label="Refresh usage" onClick={() => void refetch()} disabled={isFetching}>
+            <RefreshCw className={clsx("size-3.5", isFetching && "motion-safe:animate-spin")} aria-hidden />
+          </IconButton>
+          {live && <span title="Live usage" className="pointer-events-none absolute right-1 top-1 size-1.5 rounded-full bg-ok" aria-label="Live usage" role="img" />}
         </span>
-      )}
-      {live && (
-        <span className="ml-2 hidden items-center gap-1.5 text-xs text-fg-muted @min-[900px]/workspace:flex">
-          <span className="size-1.5 rounded-full bg-ok" aria-hidden /> Live
-        </span>
-      )}
-      <IconButton size="sm" label="Refresh usage" onClick={() => void refetch()} disabled={isFetching}>
-        <RefreshCw className={clsx("size-3.5", isFetching && "motion-safe:animate-spin")} aria-hidden />
-      </IconButton>
+      </div>
     </section>
   );
 }

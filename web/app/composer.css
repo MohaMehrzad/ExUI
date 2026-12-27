@@ -1,0 +1,454 @@
+/* The same composer can sit next to a dock, below a transcript or alone on Home.
+   Size controls to the writing surface, independent of the browser width. */
+.start-heading {
+  text-align: center;
+  padding: 0 1.25rem clamp(1.35rem, 3.9dvh, 2.3rem);
+  margin-inline: auto;
+  width: 100%;
+}
+.start-mark {
+  display: block;
+  width: clamp(6.5rem, 16dvh, 9rem);
+  margin: 0 auto .25rem;
+  filter: drop-shadow(0 .6rem 1rem rgb(65 103 219 / .14));
+}
+.start-heading h1 {
+  font-size: clamp(1.875rem, 5cqi, 2.75rem);
+  font-weight: 640;
+  letter-spacing: -.042em;
+  word-spacing: .025em;
+  line-height: 1.16;
+  text-wrap: balance;
+}
+.start-guide {
+  margin-top: .85rem;
+  font-size: clamp(.88rem, 2.2cqi, 1rem);
+  color: var(--fg-muted);
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.start-guide span { white-space: break-spaces; }
+.start-heading[data-returning="true"] .start-mark {
+  width: clamp(5rem, 11dvh, 7rem);
+}
+.composer {
+  container: composer / inline-size;
+  --button-size: 2.375rem;
+  --bar-gap: .2rem;
+  min-width: 0;
+}
+.message-box {
+  border-radius: 1.9rem;
+  transition: box-shadow .22s var(--ease-out-soft);
+}
+.message-box:focus-within {
+  box-shadow: var(--lens-depth), 0 0 0 1px var(--edge-strong);
+}
+.message-box:has(textarea:focus-visible) {
+  box-shadow: var(--lens-depth), 0 0 0 1px color-mix(in srgb, var(--accent) 52%, transparent);
+}
+.message-input {
+  display: block;
+  width: 100%;
+  resize: none;
+  outline: none;
+  min-height: 3.375rem;
+  max-height: min(20rem, 34dvh);
+  padding: 1.05rem 1.25rem .35rem;
+  overflow-y: auto;
+  background-color: transparent;
+  font-size: 1rem;
+  line-height: 1.55;
+  letter-spacing: -.012em;
+}
+.composer[data-home] .message-input {
+  min-height: 5.25rem;
+  padding: 1.25rem 1.4rem .4rem;
+}
+.message-input::placeholder { color: var(--fg-faint); }
+.message-input:disabled { cursor: not-allowed; }
+.compose-toolbar {
+  padding: .35rem .7rem .7rem;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--bar-gap);
+}
+.advanced-options, .compose-tuning {
+  display: flex;
+  align-items: center;
+  gap: var(--bar-gap);
+  min-width: 0;
+}
+.compose-tuning {
+  flex: 1 1 0%;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+@layer components {
+  .compose-chip, .compose-icon, .send-button {
+    border-radius: 2rem;
+    display: inline-flex;
+    flex: none;
+    gap: .35rem;
+    align-items: center;
+    justify-content: center;
+    transition: scale .16s var(--ease-out-soft), background-color .16s, opacity .16s, color .16s;
+  }
+  .compose-chip, .compose-icon {
+    color: var(--fg-muted);
+    min-height: var(--button-size, 2.375rem);
+    font-size: .8125rem;
+    letter-spacing: -.016em;
+    font-weight: 540;
+  }
+  .compose-chip { padding: .375rem .625rem; }
+  .compose-chip:not(.choose-project):enabled:is(:hover,[data-state="open"]),
+  .compose-icon:enabled:is(:hover,[aria-expanded="true"]) {
+    background-color: var(--hover);
+    color: var(--fg);
+  }
+  .compose-chip:disabled, .compose-icon:disabled { opacity: .55; }
+  .compose-chip:enabled:active, .compose-icon:enabled:active, .send-button:enabled:active { scale: .96; }
+  .compose-icon, .send-button {
+    width: var(--button-size);
+    height: var(--button-size);
+  }
+  .chosen-project {
+    max-width: clamp(6.125rem, 19cqi, 11.5rem);
+    color: var(--fg);
+    background-color: var(--hover);
+    padding-inline: .75rem;
+  }
+  .choose-project {
+    color: var(--field-base);
+    padding-inline: 1rem;
+    font-size: .84rem;
+    font-weight: 600;
+    gap: .45rem;
+    order: -1;
+  }
+  .choose-project:hover { opacity: .95; }
+  .model-chip {
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 auto;
+    color: var(--fg);
+    font-weight: 610;
+  }
+}
+.composer :is(.choose-project, .send-button.ink-action) {
+  color: white;
+  background-color: #0964db;
+}
+.composer .options-button, .compact-access { display: none; }
+.composer[data-needs-folder] .options-button {
+  display: inline-flex;
+  width: auto;
+  padding-inline: .675rem;
+  gap: .45rem;
+}
+.composer[data-needs-folder] .send-button { margin-left: auto; }
+.composer[data-needs-folder] .advanced-options, .composer[data-needs-folder] .compose-tuning {
+  display: none;
+}
+.composer[data-needs-folder][data-expanded="true"] :is(.advanced-options,.compose-tuning) {
+  display: flex;
+  flex-wrap: wrap;
+  order: 1;
+  justify-content: flex-start;
+  flex-basis: 100%;
+}
+.composer[data-needs-folder][data-expanded="true"] .advanced-options {
+  margin-top: .35rem;
+  border-top: 1px solid var(--edge);
+  padding-top: .35rem;
+}
+.composer[data-needs-folder][data-expanded="false"] .compact-access {
+  display: block;
+  font-size: .8rem;
+  margin: .7rem 1rem 0;
+  text-align: center;
+}
+.example-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .625rem;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1.5rem;
+  min-height: var(--button-size);
+}
+.example {
+  border-radius: 2rem;
+  min-height: var(--button-size);
+  padding: .4rem 1rem;
+  display: inline-flex;
+  align-items: center;
+  gap: .55rem;
+  border: 1px solid var(--edge);
+  background: var(--raised-bg);
+  color: var(--fg);
+  font-size: .825rem;
+  font-weight: 600;
+}
+.example:hover {
+  color: var(--fg);
+  background: var(--raised-bg);
+  box-shadow: var(--shadow-raised);
+}
+@media (pointer: coarse) {
+  .composer { --button-size: 2.75rem; }
+}
+@container composer (width < 47rem) {
+  .compose-chip:not(.choose-project) { padding-inline: .44rem; gap: .25rem; }
+  .composer:not([data-needs-folder]) :is(.team-chip,.compare-chip) .lucide-chevron-down,
+  .composer:not([data-needs-folder]) .compare-label { display: none; }
+  .composer:not([data-needs-folder]) .compare-chip { min-width: var(--button-size); }
+}
+@container composer (width < 41.5rem) {
+  .composer[data-home]:not([data-needs-folder]) .team-label,
+  .composer:not([data-needs-folder]) .permission-chip .lucide-chevron-down { display: none; }
+  .composer:not([data-needs-folder]) .team-chip { min-width: var(--button-size); }
+}
+@container composer (width < 34.5rem) {
+  .composer .options-button { display: inline-flex; }
+  .composer .options-button .options-label { display: none; }
+  .composer[data-needs-folder] .options-button { width: var(--button-size); padding-inline: 0; }
+  .composer .compose-toolbar { gap: .125rem; padding: .25rem .55rem .55rem; }
+  .composer .message-input { padding: 1rem 1.125rem .25rem; }
+  .composer .advanced-options, .composer[data-home] .compose-tuning { display: none; }
+  .composer[data-home] .send-button { margin-left: auto; }
+  .composer .chosen-project { max-width: min(12rem, 43cqi); }
+  .composer[data-expanded="true"] .advanced-options, .composer[data-home][data-expanded="true"] .compose-tuning {
+    display: flex;
+    flex-wrap: wrap;
+    flex-basis: 100%;
+    order: 1;
+    justify-content: flex-start;
+  }
+  .composer[data-expanded="true"] .advanced-options {
+    margin-top: .35rem;
+    padding-top: .35rem;
+    border-top: 1px solid var(--edge);
+  }
+  .composer[data-expanded="true"] .advanced-options :is(.team-label,.compare-label) { display: inline; }
+  .composer .advanced-options .compare-chip, .composer .advanced-options .team-chip { min-width: var(--button-size); }
+  .composer[data-expanded="false"] .compact-access {
+    display: block;
+    font-size: .78rem;
+    margin: .4rem .5rem 0;
+    text-align: center;
+  }
+  .example-row { margin-top: 1.15rem; gap: .45rem; }
+  .example { padding-inline: .8rem; }
+}
+@container composer (width >= 30rem) and (width < 34.5rem) {
+  .composer:not([data-home]) .options-button, .composer:not([data-home]) .compact-access { display: none; }
+  .composer:not([data-home]) .advanced-options {
+    display: flex;
+    flex-basis: auto;
+    flex-wrap: nowrap;
+    order: 0;
+    border: 0;
+    margin: 0;
+    padding: 0;
+  }
+  .composer:not([data-home]) .team-chip .team-label { display: none; }
+}
+@container composer (width < 30rem) {
+  .example-row {
+    display: grid;
+    grid-template-columns: repeat(3,minmax(0,1fr));
+    min-height: 5rem;
+    align-items: stretch;
+    margin-top: .875rem;
+  }
+  .example-row p { grid-column: 1 / -1; align-self: center; }
+  .example {
+    flex-direction: column;
+    justify-content: flex-start;
+    border-radius: 1.05rem;
+    gap: .4rem;
+    padding: .75rem .25rem .6rem;
+    line-height: 1.35;
+    font-size: .775rem;
+    text-wrap: balance;
+  }
+  .composer .choose-project { padding-inline: .7rem; gap: .35rem; font-size: .8rem; }
+  .composer .model-chip { padding-inline: .25rem; }
+}
+@container composer (width < 22rem) {
+  .composer .compose-tuning { gap: 0; }
+  .composer .compose-tuning .compose-chip { font-size: .76rem; padding-inline: .25rem; }
+  .composer .compose-tuning .lucide-chevron-down { display: none; }
+  .composer .chosen-project { max-width: 39cqi; }
+}
+@media (max-height: 640px), (max-width: 480px) {
+  .start-heading { padding: 0 1rem 1.25rem; }
+  .start-mark { width: 6.25rem; }
+  .start-guide { margin-top: .65rem; }
+  .composer[data-home] .message-input { min-height: 4.6rem; }
+}
+@media (max-height: 600px) {
+  .start-page > div { padding-block: .5rem; }
+  .start-heading { padding-bottom: 1rem; }
+  .start-heading .start-mark { width: 5rem; }
+  .start-guide { margin-top: .5rem; }
+  .example-row { margin-top: .65rem; }
+}
+@media (max-height: 520px) {
+  .start-mark { display: none; }
+  .start-heading { padding-bottom: .7rem; }
+  .start-heading h1 { font-size: 1.375rem; }
+  .start-guide { margin-top: .25rem; font-size: .8125rem; }
+  .example-row { margin-top: .6rem; }
+  .composer[data-home] .message-input, .message-input {
+    min-height: 2.5rem;
+    max-height: 24dvh;
+    padding-block: .6rem .2rem;
+  }
+  .compose-toolbar { padding: .125rem .5rem .5rem; }
+}
+
+/* The conversation, requests and composer share a split pane. At extreme sizes
+   keep a scrollable path to all three instead of clipping the send controls. */
+.session-chat > * { flex-shrink: 0; }
+.session-chat > .transcript { flex: 1 0 min(7rem, 34cqh); }
+.transcript .well { background-color: var(--pane-bg); }
+.transcript .code-breakout > div:first-child { border-bottom: none; }
+/* Extend only the virtual scrollport. Its section remains the visible reading
+   area used by keyboard navigation and the jump-to-latest button. Margins and
+   list spacers cancel out, keeping the scroll distance and end anchors intact. */
+.conversation-pane {
+  --under-header: 0px;
+  --under-composer: 0px;
+}
+@media (min-height: 521px) {
+  :root:not([data-reduced-viewport]) .workspace-bar + main .conversation-pane:has(.signal-edge + .transcript > .transcript-flow:first-child) {
+    --under-header: calc(var(--glass-active) * min(3.5rem, 8dvh));
+    margin-top: calc(-1 * var(--under-header));
+    padding-top: var(--under-header);
+  }
+  .conversation-pane > .session-chat {
+    margin-top: calc(-1 * var(--under-header));
+    padding-top: var(--under-header);
+  }
+}
+.session-chat > .transcript:has(+ .composer > .message-box:first-child) {
+  --under-composer: calc(var(--glass-active) * min(5.5rem, 17cqh));
+}
+.session-chat > .composer { position: relative; z-index: 1; }
+.transcript-flow {
+  margin-top: calc(-1 * var(--under-header));
+  margin-bottom: calc(-1 * var(--under-composer));
+  scroll-padding-block: var(--under-header) var(--under-composer);
+  mask-image: linear-gradient(to bottom,
+    transparent, rgb(0 0 0 / .045) calc(var(--under-header) * .78),
+    black calc(var(--under-header) + min(8px, var(--under-header))),
+    black calc(100% - var(--under-composer) - min(11px, var(--under-composer))),
+    rgb(0 0 0 / .045) calc(100% - var(--under-composer) * .84), transparent);
+}
+/* Soften what moves under the title and composer, including the gaps between
+   controls. Only the two narrow edges are filtered, never the reading area. */
+.transcript::before, .transcript::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  -webkit-backdrop-filter: blur(9px);
+  backdrop-filter: blur(9px);
+}
+.transcript::before {
+  z-index: 1;
+  bottom: 100%;
+  height: var(--under-header);
+  mask-image: linear-gradient(black 72%, transparent);
+}
+.transcript::after {
+  top: 100%;
+  height: var(--under-composer);
+  mask-image: linear-gradient(transparent, black 30%);
+}
+.transcript-start { padding-top: calc(.5rem + var(--under-header)); }
+.transcript-end { padding-bottom: calc(1.5rem + var(--under-composer)); }
+.session-chat .signal-edge {
+  position: relative;
+  z-index: 1;
+  width: min(30%, 12rem);
+  align-self: center;
+  pointer-events: none;
+}
+.session-chat .pending-input {
+  max-height: clamp(12rem, 55cqh, 36rem);
+}
+.session-chat .message-input { max-height: min(20rem, 29cqh); }
+.draft-images {
+  scrollbar-width: thin;
+  scroll-padding-inline: .75rem;
+  border-radius: inherit;
+}
+.draft-images img { display: block; }
+@container chat (height < 32rem) {
+  .session-chat:has(.pending-input) > .transcript { flex-basis: min(5rem, 16cqh); }
+  .session-chat .pending-input { max-height: clamp(11rem, 100cqh - min(5rem, 16cqh) - 7.5rem, 16rem); }
+}
+@container chat (height < 25rem) {
+  .session-chat .draft-images { padding-block: .5rem .125rem; }
+  .session-chat .draft-images img { width: 46px; height: 46px; }
+  .session-chat .draft-images button { width: 30px; height: 30px; }
+  .session-chat .message-input { min-height: 2.5rem; max-height: max(2.5rem, 19cqh); padding-block: .5rem .2rem; }
+  .session-chat:has(.pending-input) > .transcript { flex-basis: min(4rem, 13cqh); }
+  .session-chat:has(.pending-input) > .transcript button[aria-label="Scroll to latest"] {
+    bottom: 0;
+    width: 32px;
+    height: 32px;
+  }
+  .session-chat .pending-input { max-height: clamp(11rem, 100cqh - 9.5rem, 15rem); }
+  .session-chat .composer { padding-bottom: .35rem; }
+}
+@container composer (width < 22rem) {
+  .composer:not([data-home]) .compose-tuning:has(.effort-chip) {
+    order: 1;
+    flex: 1 0 100%;
+    justify-content: flex-start;
+    border-top: 1px solid var(--edge);
+    padding-top: .25rem;
+    gap: .375rem;
+  }
+  .composer:not([data-home]) :is(.send-button, .stop-button) { margin-left: auto; }
+  .composer:not([data-home]) .stop-button ~ .send-button { margin-left: 0; }
+}
+@container composer (width < 15.5rem) {
+  .composer .compose-tuning { order: 1; flex-basis: 100%; justify-content: flex-start; }
+}
+@container composer (width < 17rem) {
+  .composer .choose-project, .composer .chosen-project { max-width: 100%; flex: 1 0 100%; order: -1; }
+  .example-row { grid-template-columns: 1fr; }
+  .example { flex-direction: row; align-items: center; padding: .5rem .75rem; }
+}
+
+/* In landscape, give the request its own scroll area beside the draft. The
+   outer chat container anchors the card even if the draft grows or scrolls. */
+@container chat (height < 27rem) and (width >= 32rem) {
+  .session-chat:has(> .pending-input) {
+    --request-width: clamp(16rem, 46cqi, 27rem);
+    margin-right: var(--request-width);
+  }
+  .session-chat > .pending-input {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: var(--request-width);
+    max-height: 100%;
+    padding-inline: .4rem .75rem;
+    padding-block: .4rem 0;
+    overscroll-behavior: contain;
+  }
+  .session-chat:has(.pending-input) > .transcript { flex-basis: min(5rem, 28cqh); }
+}
+@container request (width < 25rem) {
+  .request-actions kbd { display: none; }
+}
+@container request (width < 18rem) {
+  .request-actions { gap: .25rem; padding-inline: .5rem; }
+  .request-actions button { padding-inline: .625rem; }
+}

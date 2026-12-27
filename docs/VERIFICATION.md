@@ -1,5 +1,43 @@
 # ExUI local release verification
 
+## 0.5.5 Liquid Glass
+
+The local Apple silicon bundle served build `a23f6a36d38c` on December 27, 2026 UTC. The previous Glass bundle served `8df366b5b116`. Tests used disposable profiles and local responses. The original app, active server, accounts and production update feed stayed in place.
+
+### Material and interaction
+
+- Compared all 11 renderer files with the [Liquid Glass UI 4.0.5 registry](https://liquidglass.onemorethink.dev/r/liquid-glass.json). Each matched byte for byte. The [import notes](../web/vendor/liquid-glass/README.md) include the registry digest and [license notices](../web/public/licenses/liquid-glass.txt).
+- Sampled an alternating diagonal pattern on the decorative background. The Liquid rim displaced the stripes while the center kept their direction. The browser tests also cover pulling and releasing a button, dragging the selector, quick arrow keys, wrapped rows, switch cancellation and a rejected change.
+- Instrumented drawing in a disposable browser. The option lens drew the expected fixed labels. The marked draft, search, portal text and test image stayed outside the glass backdrop. Home used one WebGL2 context. Appearance used a second for switches. Twenty material changes kept the count at two. Higher contrast removed all canvases.
+- Checked the signed bundle in Chrome, Firefox and WebKit with the service worker enabled. Verified an unavailable GPU, denied canvas reads, lost graphics contexts, reduced motion, increased contrast and light and dark themes using browser controls or simulated errors.
+- A WebKit launch stopped during a passive push lookup before permission was granted. Skipping that lookup restored startup and repeat navigation. Tests cover pending and denied permission, matching and stale endpoints, and explicit cleanup. Real push delivery remains untested.
+
+### Build and replacement
+
+- Formatting, Clippy with warnings denied, 438 standard Rust tests, 2 installed-CLI integration tests, 2 Node fixture tests, TypeScript, ESLint, 307 Vitest tests and a static production build passed. The 105 generated TypeScript files matched the source tree.
+- All 162 standard browser tests passed on the final build, including desktop, phone, landscape, portrait and short displays. All 7 installed-CLI browser tests passed using a loopback provider and simulated Antigravity. They included the team setup and role directory, model selection, queued messages, resume and reload.
+- Replaced 0.5.4 with the signed candidate, started it from `/` and repeated the replacement. Login and a pinned workspace persisted. Chrome and Firefox retained the old Glass preference as Liquid and recovered the unsent draft after using the update banner. The signed update fixture used isolated keys and tested delayed activation, interrupted startup, rollback and restoration of prior data.
+- Compared the extracted ZIP with the signed bundle and verified its signature. The extracted app served 30 checked files identical to the web export, including the two license notices.
+
+One WebKit run reached Home without an active offline cache. Four further fresh launches and four independent server stop and recovery cycles passed. The cold-start failure was not reproduced in those runs. WebKit also logged a closed socket during intentional terminal deletion. Both repeats returned HTTP 204, released the socket and retained the draft.
+
+The app is signed ad hoc for local use. Phone sizes and touch were emulated. These checks did not use a physical iPhone, production model calls, Developer ID signing or Apple notarization.
+
+## 0.5.4 local candidate
+
+Built on Apple silicon on December 27, 2026 UTC from the local changes to `b381da3`. The locally signed test bundle reported version `0.5.4` and served web build `b36791508968`. All profiles, provider responses and update feeds used for these checks were disposable. Nothing was installed or published.
+
+| Check | What passed |
+|---|---|
+| Source | Rust 1.92 formatting, Clippy with warnings denied, both Node harness tests and 438 workspace Rust tests passed. The installed-CLI archive and Control Center tests passed separately for 440 Rust tests in total. The generated TypeScript bindings matched the checked source. TypeScript, ESLint and 293 Vitest tests across 37 files passed. |
+| Browser | All 128 offline Chrome cases passed across desktop, emulated phone, wide, tall and short viewports. Seven installed-CLI cases passed with loopback providers. Solo and team Astra retained the selected effort across sends and reloads. A queued Ultra request kept both native effort fields and the persisted request after a later model change. |
+| Provider boundaries | The [native driver](../scripts/native-harness.mjs) and [26 team scenarios](../scripts/team-smoke.mjs) used Codex CLI 0.180.0 with loopback Responses and simulated Antigravity. A stopped mixed turn reopened with its prompt, partial reply and edit. Rewind reversed that edit. Separate tests used real Git repositories, SQLite databases, pseudoterminals and WebSockets. |
+| Installation and recovery | A [profile upgrade](../scripts/lifecycle.mjs) from 0.5.3 build `e7c5bae5a525` kept its login and pinned folder when started from `/`. Chrome also reopened a chat through the extracted archive. Its trusted folder, two messages, both replies, Astra Ultra choice and Markdown export survived a second restart. A [failed watcher](../scripts/test-recovery.py) recovered the transcript on the next scan. [Disposable updates](../scripts/update-lifecycle.mjs) exercised snapshot failure, safe retry, interrupted trial, terminal deferral, rollback and quarantine across SIGINT and SIGTERM. |
+| Isolation | Seven driver and 33 HTTP tests used an alternate Cargo output directory without invoking either host executable. Repeated attempts tests in directories with spaces preserved two pre-existing repositories. The Finder restart command refused seven simulated unsafe states. Login item tests used a simulated service manager and an actual locally signed executable. |
+| Packaging | Frozen web dependencies, optimized export and the locked release build passed. The arm64 bundle passed strict macOS signature verification. A patch applied to a clean copy of the audited commit reproduced all 533 source tree files and executable bits. |
+
+The bundle is signed locally with an ad hoc identity. Developer ID distribution, Apple notarization, a production login item change, real push delivery, a physical phone and hosted model requests were outside this run. The opt-in test that contacts live model services remained disabled. These observations cover local behavior with controlled responses. They do not establish the availability, cost or accuracy of any hosted model.
+
 ## 0.4.0 Neon orchestration and shared project memory
 
 Local Apple silicon build `80d13c9a791f` on 23 December 2026. The [package digests](SHA256SUMS) cover the new Finder app and CLI. All test profiles were disposable. No managed update was published.
@@ -24,7 +62,7 @@ For a new chat, leave team mode disabled or select **Use solo** to stop further 
 
 ## 0.3.1 Claude specialists through Antigravity
 
-Checked on December 22, 2026 on Apple silicon with Codex CLI 0.179.0 and Antigravity CLI 1.6.2. The [project bundle and CLI](SHA256SUMS) served web build `6aad50584cee` in isolated profiles. The live service remained on 0.2.0 throughout testing.
+Checked on December 22, 2026 on Apple silicon with Codex CLI 0.179.0 and Antigravity CLI 1.6.2. The project bundle and CLI served web build `6aad50584cee` in isolated profiles. The [archived CLI digest](research/neon-team/evidence/sources.sha256#L26) matches the [contemporaneous verification note](research/neon-team/evidence/verification.txt#L3). No separate 0.3.1 bundle digest is recorded here. The live service remained on 0.2.0 throughout testing.
 
 | Check | Observed result |
 |---|---|

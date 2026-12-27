@@ -33,6 +33,10 @@ async-trait.workspace = true
 toml_edit = {version = "0.25", features = ["serde"]}
 zstd = "0.13.3"
 tempfile = "3"
+# Validate the restricted JSON Schema used by MCP form elicitation.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "syntax", "unicode"] }
+time = { version = "0.3", features = ["parsing"] }
+url = "2"
 
 [dev-dependencies]
 cui-protocol.workspace = true

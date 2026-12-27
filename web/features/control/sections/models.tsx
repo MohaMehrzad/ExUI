@@ -4,20 +4,32 @@ import { ErrorBox, Notice, PageHeader, Row, Section, Segmented, Select, Skeleton
 import { Button } from "@/components/ui";
 import { effortsFor, modelFor } from "@/lib/codex";
 import { useModels } from "@/lib/control/queries";
-import { useSettingsEditor, useSyncedState, WriteTargetPicker, type SettingsEditor } from "@/features/control/common";
+import { useControlDraft } from "@/lib/control/draft";
+import { useSettingsEditor, WriteTargetPicker, type SettingsEditor } from "@/features/control/common";
 import type { SectionProps } from "@/features/control/shell";
 
+function activeValue(ed: SettingsEditor, value: string | undefined) {
+  return value ? `${ed.project ? "This project" : "Codex"} currently uses ${value}.` : "";
+}
+
 function ModelSettings({ ed, project }: { ed: SettingsEditor; project: string | null }) {
-  const { data, isLoading, error, refetch } = useModels(project);
-  const current = ed.get<string>(["model"]) ?? "";
+  const { data, isLoading, error, refetch } = useModels(ed.target === "project" ? project : null);
+  const current = ed.own<string>(["model"]) ?? "";
+  const effective = ed.get<string>(["model"]);
   const list = (data?.models ?? []).filter((m) => m.value && m.value !== "default");
-  const selected = modelFor(list, current || data?.configuredModel);
-  const effort = ed.get<string>(["model_reasoning_effort"]) ?? "";
+  const selected = modelFor(list, current || (ed.target === "project" && effective) || data?.configuredModel);
+  const effort = ed.own<string>(["model_reasoning_effort"]) ?? "";
+  const effectiveEffort = ed.get<string>(["model_reasoning_effort"]);
   const levels = effortsFor(selected);
+  const modelNote = effective && effective !== current
+    ? activeValue(ed, modelFor(list, effective)?.displayName ?? effective) : "";
+  const effortNote = effectiveEffort && effectiveEffort !== effort
+    ? activeValue(ed, levels.find((item) => item.value === effectiveEffort)?.label ?? effectiveEffort) : "";
   return (
     <Section title="Model">
       {error && <ErrorBox error={error} retry={() => refetch()} />}
-      <Row title="Default model" description={selected?.description ?? "Choose a model here or override it when you start a chat."} source={ed.chip(["model"])} htmlFor="set-model">
+      <Row title="Default model" description={modelNote || selected?.description || "You can also choose a different model when you start a chat."}
+        source={ed.chip(["model"])} htmlFor="set-model">
         {isLoading ? <SkeletonRows rows={1} /> : (
           <Select
             id="set-model"
@@ -38,14 +50,14 @@ function ModelSettings({ ed, project }: { ed: SettingsEditor; project: string | 
             }}
             className="sm:w-64"
           >
-            <option value="">Codex default</option>
+            <option value="">{ed.target === "project" ? "Inherit default" : "Codex default"}</option>
             {list.map((m) => <option key={m.value} value={m.value}>{m.displayName}</option>)}
             {current && !list.some((m) => m.value === current) && <option value={current}>{current}</option>}
           </Select>
         )}
       </Row>
       {levels.length > 1 && (
-        <Row stack={levels.length > 5} title="Effort" description="Higher reasoning effort can use more time and more of your plan." source={ed.chip(["model_reasoning_effort"])}>
+        <Row stack={levels.length > 5} title="Effort" description={effortNote || "Higher reasoning effort can use more time and more of your plan."} source={ed.chip(["model_reasoning_effort"])}>
           {isLoading ? <SkeletonRows rows={1} /> : (
             <Segmented
               label="Effort"
@@ -64,14 +76,34 @@ function ModelSettings({ ed, project }: { ed: SettingsEditor; project: string | 
 function Instructions({ ed }: { ed: SettingsEditor }) {
   const path = ["developer_instructions"];
   const own = ed.own<string>(path) ?? "";
-  const [text, setText] = useSyncedState(own);
+  const draft = useControlDraft(JSON.stringify(["instructions", ed.project, ed.target, ed.targetFile?.path]), own, ed.targetFile?.hash ?? "");
+  const { value: text, set: setText } = draft;
+  const save = () => draft.save((value, hash) => ed.ops(
+    [value.trim() ? { op: "set", path: "/developer_instructions", value } : { op: "remove", path: "/developer_instructions" }],
+    value.trim() ? "Instructions saved" : "Instructions reset", hash,
+  )).catch(() => { /* The mutation reports failures. */ });
   return (
     <Row title="Developer instructions" description="Set response style, language or other instructions for this scope. Clear this field to inherit the next available value." source={ed.chip(path)} stack>
       <TextArea aria-label="Developer instructions" value={text} onChange={(e) => setText(e.target.value)} disabled={ed.locked(path)} rows={4} />
-      {text !== own && (
+      {draft.changed && (
+        <div className="mt-2 space-y-2 text-sm">
+          {own === draft.original ? (
+            <p>Other settings changed. You can keep your draft and those updates.</p>
+          ) : (
+            <>
+              <p role="alert">Someone edited the same instructions. Review the saved text before choosing which to keep.</p>
+              <TextArea aria-label="Currently saved instructions" value={own} placeholder="Cleared" readOnly rows={4} />
+            </>
+          )}
+          <Button size="sm" disabled={ed.saving || ed.locked(path)} onClick={() => draft.rebase(text)}>
+            {own === draft.original ? "Keep both changes" : "Keep my draft for review"}
+          </Button>
+        </div>
+      )}
+      {draft.dirty && (
         <div className="mt-2 flex gap-2">
-          <Button size="sm" variant="primary" loading={ed.saving} onClick={() => text.trim() ? ed.set(path, text, "Instructions saved") : ed.remove(path, "Instructions reset")}>Save instructions</Button>
-          <Button size="sm" variant="ghost" onClick={() => setText(own)}>Discard</Button>
+          <Button size="sm" variant="primary" loading={draft.saving} disabled={draft.changed || ed.locked(path)} onClick={save}>Save instructions</Button>
+          <Button size="sm" variant="ghost" disabled={draft.saving} onClick={draft.discard}>Discard</Button>
         </div>
       )}
     </Row>
@@ -102,14 +134,18 @@ export default function Models({ project }: SectionProps) {
 
 export function SettingSelect({ ed, name, label, choices, description }: { ed: SettingsEditor; name: string; label: string; choices: Record<string, string>; description?: string }) {
   const path = [name];
-  const value = ed.get(path);
-  const current = typeof value === "string" ? value : value ? "custom" : "";
+  const value = ed.own(path);
+  const current = typeof value === "string" ? value : value == null ? "" : "custom";
+  const effective = ed.get(path);
+  const note = effective != null && effective !== value
+    ? activeValue(ed, typeof effective === "string" && Object.hasOwn(choices, effective) ? choices[effective] : "a custom setting")
+    : "";
   return (
-    <Row title={label} description={description} source={ed.chip(path)} htmlFor={name}>
+    <Row title={label} description={[description, note].filter(Boolean).join(" ")} source={ed.chip(path)} htmlFor={name}>
       <Select id={name} value={current} disabled={ed.locked(path) || ed.saving} onChange={(e) => e.target.value ? ed.set(path, e.target.value, `${label} saved`) : ed.remove(path, `${label} reset`)} className="sm:w-52">
-        <option value="">Use default</option>
+        <option value="">{ed.target === "project" ? "Inherit default" : "Use default"}</option>
         {Object.entries(choices).map(([key, title]) => <option key={key} value={key}>{title}</option>)}
-        {current && !(current in choices) && <option disabled value={current}>{current}</option>}
+        {current && !Object.hasOwn(choices, current) && <option disabled value={current}>{current}</option>}
       </Select>
     </Row>
   );

@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { useRef, useState, type RefObject } from "react";
 import { Button, Dialog } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
-import { plural, shortPath } from "@/lib/format";
+import { plural } from "@/lib/format";
 import { forgetSessions, useApp, useCan } from "@/lib/store";
 import { errorMessage, toast } from "@/lib/toast";
 import type { LiveStatus, PtyInfo, SessionItem } from "@/lib/types";
@@ -164,7 +164,7 @@ export function SelectionActions({ selection, selectButton }: {
           {review?.map((s) => (
             <li key={s.sessionId} className="py-2 text-[13px] [overflow-wrap:anywhere]">
               <div>{s.title || s.sessionId}</div>
-              <div className="mt-0.5 text-xs text-fg-muted">{shortPath(s.cwd) || "Unknown folder"}</div>
+              <div className="mt-0.5 text-xs wrap-anywhere text-fg-muted">{s.cwd || "Unknown folder"}</div>
             </li>
           ))}
         </ul>

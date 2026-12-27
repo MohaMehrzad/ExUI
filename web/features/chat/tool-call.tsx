@@ -36,7 +36,7 @@ const str = (v: unknown): string => (typeof v === "string" ? v : v === undefined
 export function relPath(path: string, cwd: string | null): string {
   if (!path) return "";
   if (cwd && path.startsWith(`${cwd}/`)) return path.slice(cwd.length + 1);
-  return path.replace(/^\/Users\/[^/]+/, "~");
+  return path;
 }
 
 export function resultText(r: ToolResultBlock | null): string {
@@ -124,7 +124,7 @@ function summarize(p: ToolPart, cwd: string | null): Summary {
 }
 
 export function StatusIcon({ status }: { status: ToolPart["status"] }) {
-  if (status === "running") return <Spinner className="size-3.5" />;
+  if (status === "running") return <span className="grid size-5 place-items-center"><Spinner className="size-3.5" label="In progress" /></span>;
   if (status === "done") return <Check className="size-3.5 text-fg-faint" aria-label="Done" />;
   if (status === "error") return <X className="size-3.5 text-danger" aria-label="Failed" />;
   return <CircleSlash className="size-3.5 text-fg-faint" aria-label="Didn't finish" />;
@@ -241,15 +241,18 @@ export const ToolCall = memo(function ToolCall({ p, cwd, steps }: { p: ToolPart;
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        aria-expanded={expanded}
-        className="flex min-h-8 w-full items-center gap-2 rounded-control px-2 py-[max(0.125rem,var(--row-py))] text-left text-[13px] transition-colors hover:bg-hover pointer-coarse:min-h-10"
+        aria-expanded={alwaysOpen ? undefined : expanded}
+        disabled={alwaysOpen}
+        className="flex min-h-9 w-full items-center gap-2 rounded-control px-1 py-[max(0.125rem,var(--row-py))] text-left text-[.83rem] transition-colors hover:bg-hover pointer-coarse:min-h-11"
       >
         <span className="flex size-4 shrink-0 items-center justify-center text-fg-faint [&>svg]:size-[15px]">{s.icon}</span>
-        <span className="shrink-0 font-medium text-fg">{s.verb}</span>
-        <span className="min-w-0 flex-1 truncate text-fg-muted">{p.inputStreaming && !s.target ? "…" : s.target}</span>
-        {steps ? <span className="shrink-0 text-[11px] tabular-nums text-fg-faint">{steps} steps</span> : null}
-        {s.meta}
-        {!(p.name === "TodoWrite" && p.status === "done") && <StatusIcon status={p.status} />}
+        <span className="max-w-[55%] shrink-0 truncate font-medium text-fg">{s.verb}{" "}</span>
+        <span className="min-w-0 flex-1 truncate text-fg-muted">{p.inputStreaming && !s.target ? "…" : s.target}{" "}</span>
+        <span className="flex shrink-0 items-center gap-2">
+          {steps ? <span className="text-[11px] tabular-nums text-fg-faint">{steps} steps</span> : null}
+          {s.meta}
+          {!(p.name === "TodoWrite" && p.status === "done") && <StatusIcon status={p.status} />}
+        </span>
         {!alwaysOpen && (
           <ChevronRight className={clsx("size-3.5 shrink-0 text-fg-faint transition-transform duration-150", expanded && "rotate-90")} aria-hidden />
         )}

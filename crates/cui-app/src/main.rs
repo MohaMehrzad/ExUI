@@ -8,7 +8,7 @@
 //!   exui doctor          check the setup
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 use cui_engine::Paths;
 use cui_server::control::{ControlCmd, request};
 
-const LABEL: &str = "local.exui.server";
+mod login_item;
 
 #[derive(Parser)]
 #[command(name = "exui", version, about = "A minimal web cockpit for Codex")]
@@ -56,7 +56,11 @@ enum Command {
     /// Show whether the server is running.
     Status,
     /// Stop the running server (lets running turns finish first).
-    Stop,
+    Stop {
+        /// Refuse to stop if any sessions, terminals, installations or writes remain.
+        #[arg(long)]
+        if_idle: bool,
+    },
     /// Start ExUI automatically at login.
     InstallAgent,
     /// Remove the login item.
@@ -131,6 +135,10 @@ fn main() -> Result<()> {
         }),
         Command::Status => rt.block_on(async {
             match request(&paths.control_socket(), &ControlCmd::Status).await {
+                Ok(r) if r["stopping"] == true => {
+                    println!("ExUI is shutting down.");
+                    Ok(())
+                }
                 Ok(r) => {
                     println!(
                         "ExUI {} is running on http://localhost:{} ({} live session(s), {} terminal(s)).",
@@ -139,6 +147,7 @@ fn main() -> Result<()> {
                         r["live"],
                         r["terminals"]
                     );
+                    if r["jobsRunning"] == true { println!("A background job is still running."); }
                     Ok(())
                 }
                 Err(_) => {
@@ -147,14 +156,15 @@ fn main() -> Result<()> {
                 }
             }
         }),
-        Command::Stop => rt.block_on(async {
-            let reply = request(&paths.control_socket(), &ControlCmd::Stop).await?;
+        Command::Stop { if_idle } => rt.block_on(async {
+            let cmd=if if_idle {ControlCmd::StopIfIdle} else { ControlCmd::Stop };
+            let reply = request(&paths.control_socket(), &cmd).await?;
             anyhow::ensure!(reply["ok"] == true, "{}", reply["error"].as_str().unwrap_or("Stop unavailable"));
             println!("Stopping (running turns get up to {}s to finish).", cui_server::SHUTDOWN_GRACE.as_secs());
             Ok(())
         }),
-        Command::InstallAgent => install_agent(&paths),
-        Command::UninstallAgent => uninstall_agent(),
+        Command::InstallAgent => rt.block_on(login_item::change(&paths,true,Path::new("/bin/launchctl"))),
+        Command::UninstallAgent => rt.block_on(login_item::change(&paths,false,Path::new("/bin/launchctl"))),
         Command::Doctor => rt.block_on(doctor(&paths)),
     }
 }
@@ -215,6 +225,11 @@ fn serve(
     rt: &tokio::runtime::Runtime,
 ) -> Result<bool> {
     let _lock = single_instance(&paths.lock_file())?;
+    if !cfg.managed_worker {
+        // The dev proxy writes the same app.db. Recover an interrupted trial
+        // under both locks before opening or migrating that database.
+        cui_server::updates::recover_interrupted(&paths)?;
+    }
     let _log = init_logging(&paths)?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), data = %paths.data_dir.display(), "starting ExUI");
     rt.block_on(async move {
@@ -225,13 +240,7 @@ fn serve(
     })
 }
 
-async fn ensure_running(paths: &Paths) -> Result<()> {
-    if request(&paths.control_socket(), &ControlCmd::Status)
-        .await
-        .is_ok()
-    {
-        return Ok(());
-    }
+fn start_detached(paths: &Paths) -> Result<std::process::Child> {
     let exe = std::env::current_exe()?;
     paths.ensure_dirs()?;
     let log = std::fs::OpenOptions::new()
@@ -251,33 +260,79 @@ async fn ensure_running(paths: &Paths) -> Result<()> {
             Ok(())
         });
     }
-    cmd.spawn().context("start the server")?;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        if request(&paths.control_socket(), &ControlCmd::Status)
-            .await
-            .is_ok()
-        {
-            return Ok(());
-        }
+    cmd.spawn().context("start the server")
+}
+
+/// Another launch may own the locks while no socket exists (a worker
+/// replacement or the last moments of graceful shutdown).
+fn lock_in_use(path: &Path) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    // SAFETY: this fd is live for the call and closing it releases the probe.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(false);
     }
-    bail!(
-        "the server didn't start; see {}",
-        paths.logs_dir.join("background.log").display()
-    )
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(true)
+    } else {
+        Err(error.into())
+    }
+}
+
+async fn login_url(paths: &Paths) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(75);
+    let mut launcher: Option<std::process::Child> = None;
+    loop {
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            cui_server::control::ready_login(&paths.control_socket()),
+        )
+        .await
+        {
+            Ok(Ok(reply)) if reply["ok"] == true => {
+                return Ok(reply["url"].as_str().context("no login URL")?.to_owned());
+            }
+            Ok(Ok(reply)) => {
+                anyhow::ensure!(
+                    reply["code"] == "updating" || reply["code"] == "shutting_down",
+                    "{}",
+                    reply["error"].as_str().unwrap_or("Could not open ExUI.")
+                );
+            }
+            Ok(Err(_))
+                if !lock_in_use(&paths.data_dir.join("updates/launcher.lock"))?
+                    && !lock_in_use(&paths.lock_file())? =>
+            {
+                if let Some(child) = &mut launcher {
+                    if let Some(status) = child.try_wait()? {
+                        bail!(
+                            "ExUI stopped during startup ({status}). See {}",
+                            paths.logs_dir.join("background.log").display()
+                        );
+                    }
+                } else {
+                    launcher = Some(start_detached(paths)?);
+                }
+            }
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "ExUI did not become ready. See {}",
+                paths.logs_dir.join("background.log").display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
 }
 
 async fn open(paths: &Paths, print: bool) -> Result<()> {
-    ensure_running(paths).await?;
-    let mut reply = request(&paths.control_socket(), &ControlCmd::LoginUrl).await?;
-    for _ in 0..50 {
-        if reply["code"] != "updating" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        reply = request(&paths.control_socket(), &ControlCmd::LoginUrl).await?;
-    }
-    let url = reply["url"].as_str().context("no login URL")?.to_owned();
+    let url = login_url(paths).await?;
     if print {
         println!("{url}");
     } else {
@@ -290,123 +345,6 @@ async fn open(paths: &Paths, print: bool) -> Result<()> {
         );
         println!("Opened ExUI in your browser.");
     }
-    Ok(())
-}
-
-fn launch_agent_path(paths: &Paths) -> PathBuf {
-    paths
-        .home
-        .join("Library/LaunchAgents")
-        .join(format!("{LABEL}.plist"))
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn install_agent(paths: &Paths) -> Result<()> {
-    paths.ensure_dirs()?;
-    let bin_dir = paths.data_dir.join("bin");
-    std::fs::create_dir_all(&bin_dir)?;
-    let target = bin_dir.join("exui");
-    let current = std::env::current_exe()?;
-    if current != target {
-        // Copy to a stable location so rebuilding the project doesn't break the login item.
-        let tmp = bin_dir.join("exui.new");
-        std::fs::copy(&current, &tmp)?;
-        std::fs::rename(&tmp, &target)?;
-    }
-    // A stable ad-hoc signature keeps macOS folder-access grants across updates.
-    let _ = std::process::Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-", "--identifier", LABEL])
-        .arg(&target)
-        .stderr(Stdio::null())
-        .status();
-    let uid = unsafe { libc::getuid() };
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{LABEL}</string>
-  <key>ProgramArguments</key><array><string>{bin}</string><string>serve</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>ThrottleInterval</key><integer>10</integer>
-  <key>ProcessType</key><string>Interactive</string>
-  <key>LimitLoadToSessionType</key><string>Aqua</string>
-  <key>ExitTimeOut</key><integer>30</integer>
-  <key>StandardOutPath</key><string>{log}/launchd.log</string>
-  <key>StandardErrorPath</key><string>{log}/launchd.log</string>
-</dict>
-</plist>
-"#,
-        bin = xml_escape(&target.display().to_string()),
-        log = xml_escape(&paths.logs_dir.display().to_string()),
-    );
-    let plist_path = launch_agent_path(paths);
-    std::fs::create_dir_all(plist_path.parent().unwrap_or(Path::new("/")))?;
-    std::fs::write(&plist_path, plist)?;
-    let domain = format!("gui/{uid}");
-    let service = format!("{domain}/{LABEL}");
-    let loaded = || {
-        std::process::Command::new("/bin/launchctl")
-            .args(["print", &service])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    if loaded() {
-        let _ = std::process::Command::new("/bin/launchctl")
-            .args(["bootout", &service])
-            .stderr(Stdio::null())
-            .status();
-        // bootout returns before the old instance has finished shutting down (running turns
-        // get time to finish), and bootstrapping too early fails with an I/O error.
-        for _ in 0..80 {
-            if !loaded() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-    let bootstrap = || {
-        std::process::Command::new("/bin/launchctl")
-            .args(["bootstrap", &domain])
-            .arg(&plist_path)
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    if !bootstrap() {
-        std::thread::sleep(Duration::from_secs(2));
-        if !bootstrap() {
-            bail!("launchctl bootstrap failed (is another ExUI running? try `exui stop`)");
-        }
-    }
-    // RunAtLoad starts it; kickstart (without -k) only starts it if it isn't running yet.
-    let _ = std::process::Command::new("/bin/launchctl")
-        .args(["kickstart", &service])
-        .status();
-    println!("ExUI now starts at login (binary: {}).", target.display());
-    println!("Run `exui open` to open it.");
-    Ok(())
-}
-
-fn uninstall_agent() -> Result<()> {
-    let paths = Paths::detect()?;
-    let uid = unsafe { libc::getuid() };
-    let _ = std::process::Command::new("/bin/launchctl")
-        .args(["bootout", &format!("gui/{uid}/{LABEL}")])
-        .status();
-    let plist = launch_agent_path(&paths);
-    if plist.exists() {
-        std::fs::remove_file(&plist)?;
-    }
-    println!("Removed the login item.");
     Ok(())
 }
 

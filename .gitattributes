@@ -1,0 +1,2 @@
+# ts-rs emits spaces before field documentation. Preserve its output verbatim.
+web/lib/types/generated/*.ts whitespace=-blank-at-eol

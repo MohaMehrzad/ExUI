@@ -17,21 +17,23 @@ function toBase64(buf: ArrayBuffer): string {
  * re-encoded to fit 2000 px and 5 MB.
  */
 export async function prepareImage(file: File): Promise<ImageInput> {
-  if (ACCEPTED.includes(file.type) && file.size <= MAX_BYTES) {
-    const bitmap = await createImageBitmap(file).catch(() => null);
-    const small = !bitmap || (bitmap.width <= MAX_SIDE && bitmap.height <= MAX_SIDE);
-    bitmap?.close();
-    if (small) return { mediaType: file.type, data: toBase64(await file.arrayBuffer()) };
-  }
   const bitmap = await createImageBitmap(file).catch(() => {
     throw new Error(`${file.name || "This image"} can't be read. Use PNG, JPEG, GIF or WebP.`);
   });
-  const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(bitmap.width * scale);
-  canvas.height = Math.round(bitmap.height * scale);
-  canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close();
+  try {
+    if (ACCEPTED.includes(file.type) && file.size <= MAX_BYTES && bitmap.width <= MAX_SIDE && bitmap.height <= MAX_SIDE) {
+      return { mediaType: file.type, data: toBase64(await file.arrayBuffer()) };
+    }
+    const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Unable to resize this image.");
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  } finally {
+    bitmap.close();
+  }
   for (const quality of [0.9, 0.8, 0.65, 0.5]) {
     const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", quality));
     if (blob && blob.size <= MAX_BYTES) return { mediaType: "image/jpeg", data: toBase64(await blob.arrayBuffer()) };

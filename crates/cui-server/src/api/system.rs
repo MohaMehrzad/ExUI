@@ -7,7 +7,6 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::Response;
-use cui_engine::claude::RunState;
 use cui_engine::doctor::DoctorReport;
 use cui_engine::pty::{PtyInfo, PtyKind, PtySpec};
 use cui_engine::workspaces::{DirListing, GitStatus, Workspace};
@@ -88,7 +87,6 @@ pub async fn patch_workspace(
 }
 
 fn expand(s: &AppState, p: &str) -> PathBuf {
-    let p = p.trim();
     if p == "~" {
         s.engine.paths.home.clone()
     } else if let Some(rest) = p.strip_prefix("~/") {
@@ -240,6 +238,7 @@ pub async fn doctor(State(s): State<AppState>) -> Json<DoctorReport> {
 
 pub async fn reload_env(State(s): State<AppState>) -> Json<serde_json::Value> {
     let env = s.engine.reload_env().await;
+    s.engine.notify_config("environment");
     Json(json!({"source": env.source}))
 }
 
@@ -266,6 +265,11 @@ pub async fn open_terminal(
     State(s): State<AppState>,
     Json(req): Json<OpenTerminal>,
 ) -> ApiResult<Json<PtyInfo>> {
+    let mut handoff = None;
+    let bin = match req.kind {
+        PtyKind::AgyLogin => s.engine.sessions.agy_bin(),
+        _ => s.engine.sessions.claude_bin(),
+    };
     let cwd: PathBuf = match (&req.kind, &req.cwd) {
         (
             PtyKind::Codex {
@@ -276,25 +280,11 @@ pub async fn open_terminal(
             if let Some(existing) = s.engine.ptys.for_session(id) {
                 return Ok(Json(existing.info()));
             }
-            // Hand the session over from the chat driver (only when it's idle). Its folder comes
-            // from the live session when there is one: a session started moments ago may not be
-            // in the history index yet.
-            let mut live_cwd = None;
-            if let Some(live) = s.engine.sessions.get(id) {
-                let snapshot = live.snapshot();
-                match snapshot.state {
-                    RunState::Running | RunState::AwaitingInput => {
-                        return Err(ApiError::conflict(
-                            "session_busy",
-                            "Codex is working in this session. Stop it first.",
-                        ));
-                    }
-                    _ => {
-                        live_cwd = Some(snapshot.cwd);
-                        live.stop().await;
-                    }
-                }
+            if let Some(reason) = s.engine.sessions.terminal_unavailable(id).await {
+                return Err(ApiError::conflict("terminal_unavailable", reason));
             }
+            handoff = s.engine.sessions.get(id);
+            let live_cwd = handoff.as_ref().map(|live| live.snapshot().cwd);
             if s.engine
                 .external_sessions()
                 .iter()
@@ -336,34 +326,61 @@ pub async fn open_terminal(
         .child_env()
         .into_iter()
         .collect();
-    let pty = s
+    let launch = s
         .engine
         .ptys
-        .spawn(
-            PtySpec {
-                kind: req.kind,
-                cwd,
-                cols: req.cols.unwrap_or(100),
-                rows: req.rows.unwrap_or(30),
-            },
-            s.engine.sessions.claude_bin(),
-            env,
-        )
+        .reserve(PtySpec {
+            kind: req.kind,
+            cwd,
+            cols: req.cols.unwrap_or(100),
+            rows: req.rows.unwrap_or(30),
+        })
         .map_err(|e| ApiError::conflict("terminal_failed", e.to_string()))?;
-    Ok(Json(pty.info()))
+    if let Some(live) = handoff
+        && !live.hand_off_to_terminal().await
+    {
+        return Err(ApiError::conflict(
+            "session_busy",
+            "The session has active work. Stop it before opening a terminal.",
+        ));
+    }
+    let pty = launch
+        .spawn(bin, env)
+        .map_err(|e| ApiError::conflict("terminal_failed", e.to_string()))?;
+    let info = pty.info();
+    if matches!(pty.kind, PtyKind::Login | PtyKind::AgyLogin) {
+        // The tab may disconnect or close the dialog before the CLI exits.
+        let engine = std::sync::Arc::downgrade(&s.engine);
+        tokio::spawn(async move {
+            pty.wait_for_exit().await;
+            if let Some(engine) = engine.upgrade() {
+                engine.control.probes.clear_account_usage();
+                engine.notify_config("account");
+            }
+        });
+    }
+    Ok(Json(info))
 }
 
 pub async fn terminals(State(s): State<AppState>) -> Json<Vec<PtyInfo>> {
     Json(s.engine.ptys.list())
 }
 
-pub async fn close_terminal(State(s): State<AppState>, Path(id): Path<String>) -> StatusCode {
-    s.engine.ptys.close(&id);
-    StatusCode::NO_CONTENT
+pub async fn close_terminal(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    s.engine
+        .ptys
+        .close(&id)
+        .await
+        .map_err(|e| ApiError::conflict("terminal_close_failed", e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn terminal_ws(
     State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
@@ -372,7 +389,23 @@ pub async fn terminal_ws(
         .ptys
         .get(&id)
         .ok_or_else(|| ApiError::not_found("No such terminal."))?;
-    Ok(ws.on_upgrade(move |socket| pump_terminal(socket, pty)))
+    let access = s
+        .auth
+        .socket_access(&caller.device.id, caller.remote)
+        .await?;
+    // Close the gap between the policy middleware and registering this connection.
+    if caller.remote
+        && crate::policy::remote_policy(&s).await == crate::policy::RemotePolicy::ViewOnly
+    {
+        return Err(ApiError::forbidden("Remote devices are set to View only."));
+    }
+    Ok(ws.on_upgrade(move |socket| async move {
+        tokio::select! {
+            biased;
+            _ = access.closed() => {},
+            _ = pump_terminal(socket, pty) => {},
+        }
+    }))
 }
 
 #[derive(Deserialize)]
@@ -392,40 +425,60 @@ async fn pump_terminal(socket: WebSocket, pty: std::sync::Arc<cui_engine::pty::P
         return;
     }
     let writer = pty.clone();
-    let reader_pty = pty;
+    let (fault, mut pause) = tokio::sync::mpsc::channel::<String>(1);
     let input = async move {
+        let mut accepting = true;
         while let Some(Ok(msg)) = rx.next().await {
-            match msg {
-                Message::Binary(b) => {
-                    let _ = writer.write(&b);
+            if !accepting {
+                if matches!(msg, Message::Close(_)) {
+                    break;
                 }
+                continue;
+            }
+            let result = match msg {
+                Message::Binary(b) => writer.write_wait(&b).await,
                 Message::Text(t) => match serde_json::from_str::<TermClientMsg>(t.as_str()) {
-                    Ok(TermClientMsg::Resize { cols, rows }) => {
-                        let _ = writer.resize(cols, rows);
-                    }
-                    Ok(TermClientMsg::Input { data }) => {
-                        let _ = writer.write(data.as_bytes());
-                    }
-                    Err(_) => {}
+                    Ok(TermClientMsg::Resize { cols, rows }) => writer.resize(cols, rows),
+                    Ok(TermClientMsg::Input { data }) => writer.write_wait(data.as_bytes()).await,
+                    Err(_) => continue,
                 },
                 Message::Close(_) => break,
-                _ => {}
+                _ => continue,
+            };
+            if let Err(e) = result {
+                accepting = false;
+                let _ = fault.send(e.to_string()).await;
             }
         }
     };
-    let output = async move {
-        let pty = reader_pty;
-        loop {
-            let current_exit = *exit.borrow_and_update();
-            if let Some(code) = current_exit {
-                let _ = tx
-                    .send(Message::Text(
-                        json!({"type":"exit","code":code}).to_string().into(),
-                    ))
-                    .await;
-                break;
+    tokio::pin!(input);
+    let failure = pty.input_failed();
+    tokio::pin!(failure);
+    let mut reading = true;
+    loop {
+        let code = *exit.borrow_and_update();
+        // No new chunks can be published after exit. Deliver the entire queue
+        // before telling the client to tear down its view.
+        if let Some(code) = code
+            && out.is_empty()
+        {
+            let _ = tx
+                .send(Message::Text(
+                    json!({"type":"exit","code":code}).to_string().into(),
+                ))
+                .await;
+            break;
+        }
+        tokio::select! {
+            _ = &mut input => break,
+            Some(error) = pause.recv(), if reading => {
+                reading = false;
+                if tx.send(Message::Text(json!({"type":"input_error","message":error}).to_string().into())).await.is_err() { break; }
             }
-            tokio::select! {
+            _ = &mut failure, if reading => {
+                reading = false;
+                if tx.send(Message::Text(json!({"type":"input_error","message":"The terminal could not accept all input."}).to_string().into())).await.is_err() { break; }
+            }
                 chunk = out.recv() => match chunk {
                     Ok(bytes) => if tx.send(Message::Binary(bytes)).await.is_err() { break },
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -439,13 +492,12 @@ async fn pump_terminal(socket: WebSocket, pty: std::sync::Arc<cui_engine::pty::P
                     }
                     Err(_) => break,
                 },
-                changed = exit.changed() => {
-                    if changed.is_err() { break }
-                }
+
+            changed = exit.changed() => {
+                if changed.is_err() { break; }
             }
         }
-    };
-    tokio::select! { _ = input => {}, _ = output => {} }
+    }
 }
 
 #[cfg(test)]

@@ -1,28 +1,32 @@
 "use client";
 
 import clsx from "clsx";
-import { Archive, ChevronRight, FolderOpen, LayoutGrid, ListChecks, PanelLeftClose, Plus, Search, Settings, SquarePen, TerminalSquare } from "lucide-react";
+import { Archive, BookOpen, ChevronRight, FolderOpen, LayoutGrid, ListChecks, PanelLeftClose, Plus, Search, Settings, TerminalSquare, X } from "lucide-react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useMemo, useRef, useState } from "react";
 import { useArchivedDialog } from "@/components/shell/archived-dialog";
 import { SelectionActions, useSidebarSelection } from "@/components/shell/sidebar-selection";
 import { IconButton, Kbd, StatusDot } from "@/components/ui";
+import { ButtonGlass } from "@/components/glass";
+import { Logo } from "@/components/logo";
 import { basename, relativeTime, useModKey } from "@/lib/format";
 import { useSessionsList, useWorkspaces } from "@/lib/queries";
-import { useApp } from "@/lib/store";
+import { useApp, useCan } from "@/lib/store";
 import { isApple, useKeyHints } from "@/components/shell/shortcuts";
 import { useClientValue } from "@/lib/client-values";
 import { COLLAPSED_COUNT, groupSessions, numberedSessions } from "@/lib/sidebar-groups";
 import type { SessionItem } from "@/lib/types";
 
-export function Sidebar({ onNavigate, onCollapse }: { onNavigate?(): void; onCollapse?(): void }) {
+export function Sidebar({ onNavigate, onCollapse, onGuide }: { onNavigate?(): void; onCollapse?(): void; onGuide(): void }) {
+  const pathname = usePathname();
   const router = useRouter();
   const params = useSearchParams();
   const activeId = params.get("id");
-  const { data: sessions, isLoading } = useSessionsList();
+  const { data: sessions, isLoading, error, refetch } = useSessionsList();
   const { data: workspaces } = useWorkspaces();
   const live = useApp((s) => s.live);
+  const canChat = useCan("chat");
   const setPalette = useApp((s) => s.setPalette);
   const connection = useApp((s) => s.connection);
   const modKey = useModKey();
@@ -59,7 +63,7 @@ export function Sidebar({ onNavigate, onCollapse }: { onNavigate?(): void; onCol
   return (
     <nav
       aria-label="Sessions"
-      className="flex h-full w-full flex-col"
+      className="flex h-full w-full flex-col overflow-y-auto pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]"
       onKeyDown={(event) => {
         if (event.key === "Escape" && selection.selecting && event.currentTarget.contains(event.target as Node)) {
           event.preventDefault();
@@ -68,48 +72,58 @@ export function Sidebar({ onNavigate, onCollapse }: { onNavigate?(): void; onCol
         }
       }}
     >
-      <div className="flex h-12 shrink-0 items-center gap-1 px-3">
-        <Link href="/" className="mr-auto flex items-center gap-2 rounded-md px-1 text-[14px] font-semibold tracking-tight" onClick={onNavigate}>
-          <Logo />
+      <div className="flex h-[66px] shrink-0 items-center gap-1 px-4 short:h-12">
+        <Link href="/" className="mr-auto flex items-center gap-2 rounded-lg text-[1.2rem] font-bold tracking-[-.045em]" onClick={onNavigate}>
+          <Logo className="size-[30px]" />
           ExUI
         </Link>
-        {onCollapse && (
-          <IconButton label="Collapse sidebar" size="sm" onClick={onCollapse}>
-            <PanelLeftClose className="size-4" />
+        {onCollapse ? (
+          <IconButton label="Collapse sidebar" onClick={onCollapse}>
+            <PanelLeftClose className="size-[18px]" />
+          </IconButton>
+        ) : (
+          <IconButton label="Close sessions" onClick={onNavigate}>
+            <X className="size-5" />
           </IconButton>
         )}
-        <IconButton label="Board: every session by what it needs" size="sm" onClick={() => go("/board")}>
-          <LayoutGrid className="size-4" />
-        </IconButton>
-        <IconButton label="New session" size="sm" onClick={() => go("/")}>
-          <SquarePen className="size-4" />
-        </IconButton>
       </div>
-      <div className="flex shrink-0 items-center gap-1.5 px-3 pb-2">
+      <div className="shrink-0 space-y-0.5 px-3">
+        {canChat && (
+          <button type="button" data-glass-host="" className="new-session mb-3 flex min-h-10 w-full items-center justify-center gap-2 rounded-full text-sm font-semibold short:mb-1 pointer-coarse:min-h-11" onClick={() => go("/")}>
+            <ButtonGlass />
+            <Plus className="size-[18px] text-accent" aria-hidden /> New session
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            onNavigate?.();
+            setPalette(true);
+          }}
+          className="nav-item"
+        >
+          <Search className="size-[17px]" aria-hidden />
+          Search
+          <Kbd className="ml-auto max-md:hidden">{modKey}K</Kbd>
+        </button>
+        <button type="button" aria-label="Board: every session by what it needs" className="nav-item" aria-current={pathname === "/board" ? "page" : undefined} onClick={() => go("/board")}>
+          <LayoutGrid className="size-[17px]" aria-hidden /> Board
+        </button>
+      </div>
+
+      <div className="mx-3 mt-3 flex min-h-12 shrink-0 flex-wrap items-center gap-1 pt-1 short:mt-1">
         {selection.selecting ? (
           <SelectionActions selection={selection} selectButton={selectButton} />
         ) : (
           <>
-            <button
-              type="button"
-              onClick={() => {
-                onNavigate?.();
-                setPalette(true);
-              }}
-              className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-control border border-edge bg-hover px-2.5 text-[13px] text-fg-faint transition-colors hover:border-edge-strong hover:text-fg-muted pointer-coarse:h-11"
-            >
-              <Search className="size-3.5" aria-hidden />
-              <span className="flex-1 text-left">Search</span>
-              <Kbd>{modKey}K</Kbd>
-            </button>
-            {selection.canDiscard && (
+            <h2 className="mr-auto pl-3 text-xs font-semibold tracking-normal text-fg-faint">Sessions</h2>
+            {selection.canDiscard && !!sessions?.length && (
               <button
                 ref={selectButton}
                 type="button"
                 aria-label="Select sessions"
-                disabled={!sessions?.length}
                 onClick={selection.start}
-                className="flex h-8 items-center gap-1.5 rounded-control px-2 text-[13px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg active:bg-press disabled:opacity-50 pointer-coarse:h-11"
+                className="flex h-8 items-center gap-1.5 rounded-full px-2 text-xs font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg pointer-coarse:h-11"
               >
                 <ListChecks className="size-4" aria-hidden /> Select
               </button>
@@ -117,8 +131,12 @@ export function Sidebar({ onNavigate, onCollapse }: { onNavigate?(): void; onCol
           </>
         )}
       </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+      <div className="min-h-24 flex-1 overflow-y-auto px-3 pb-4 short:min-h-40">
+        {error && !sessions && (
+          <div role="status" className="px-3 text-[13px] text-fg-muted">
+            Couldn’t load your sessions. <button type="button" className="py-2 font-semibold underline" onClick={() => void refetch()}>Try again</button>
+          </div>
+        )}
         {liveItems.length > 0 && (
           <Section title="Active">
             {liveItems.map((s) => renderSession(s, true))}
@@ -134,10 +152,7 @@ export function Sidebar({ onNavigate, onCollapse }: { onNavigate?(): void; onCol
         )}
 
         {sessions && groups.length === 0 && liveItems.length === 0 && (
-          <div className="px-3 py-8 text-center text-[13px] text-fg-muted">
-            <FolderOpen className="mx-auto mb-2 size-5 text-fg-faint" aria-hidden />
-            Your sessions will appear here.
-          </div>
+          <p className="px-3 py-1 text-[13px] leading-relaxed text-fg-faint">Your sessions will appear here, grouped by folder.</p>
         )}
 
         {groups.map((g) => {
@@ -150,27 +165,28 @@ export function Sidebar({ onNavigate, onCollapse }: { onNavigate?(): void; onCol
             if (active) visible.push(active);
           }
           return (
-            <div key={g.cwd} className="mt-3">
-              <div className="group flex h-7 items-center gap-1 rounded-md pl-1 pr-1 text-[12px] font-medium text-fg-muted">
+            <div key={g.cwd} className="mb-3">
+              <div className="group flex min-h-8 items-center gap-1 rounded-control px-1 text-[13px] font-semibold">
                 <button
                   type="button"
-                  className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-0.5 text-left hover:text-fg"
+                  className="flex min-h-8 min-w-0 flex-1 items-center gap-1.5 rounded-control px-1 text-left hover:bg-hover pointer-coarse:min-h-11"
                   onClick={() => setCollapsed((c) => ({ ...c, [g.cwd]: !isCollapsed }))}
                   aria-expanded={!isCollapsed}
                   title={g.cwd}
                 >
                   <ChevronRight className={clsx("size-3.5 shrink-0 transition-transform duration-150", !isCollapsed && "rotate-90")} aria-hidden />
+                  <FolderOpen className="size-4 shrink-0 text-fg-muted" aria-hidden />
                   <span className="truncate">{g.name}</span>
                 </button>
                 {selection.selecting ? (
                   <span className="pr-1 tabular-nums text-accent">
                     {g.sessions.filter((s) => selection.ids?.has(s.sessionId)).length || null}
                   </span>
-                ) : (
+                ) : canChat && (
                   <IconButton
                     label={`New session in ${g.name}`}
                     size="sm"
-                    className="size-6 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 max-md:opacity-100"
+                    className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100 max-md:opacity-100"
                     onClick={() => go(`/?cwd=${encodeURIComponent(g.cwd)}`)}
                   >
                     <Plus className="size-3.5" />
@@ -196,13 +212,17 @@ export function Sidebar({ onNavigate, onCollapse }: { onNavigate?(): void; onCol
         })}
       </div>
 
-      <div className="flex h-12 shrink-0 items-center gap-1 border-t border-edge px-3">
+      <div className="mx-3 flex shrink-0 flex-wrap items-center gap-0.5 py-2">
+        <button type="button" className="nav-item" onClick={() => { onNavigate?.(); onGuide(); }}>
+          <BookOpen className="size-[17px]" aria-hidden /> Getting started
+        </button>
         <Link
           href="/control"
           onClick={onNavigate}
-          className="flex h-8 flex-1 items-center gap-2 rounded-control px-2 text-[13px] text-fg-muted hover:bg-hover hover:text-fg pointer-coarse:h-10"
+          className="nav-item flex-1"
+          aria-current={pathname === "/control" ? "page" : undefined}
         >
-          <Settings className="size-4" aria-hidden /> Control Center
+          <Settings className="size-[17px]" aria-hidden /> Control Center
         </Link>
         <IconButton
           label="Archived sessions"
@@ -274,8 +294,8 @@ function SessionRow({ s, active, onClick, showFolder, number, selection }: {
       onClick={onClick}
       aria-current={active ? "page" : undefined}
       className={clsx(
-        "group flex h-8 w-full items-center gap-2 rounded-control pl-6 pr-2 text-left text-[13px] transition-colors pointer-coarse:h-10",
-        active ? "bg-press text-fg" : "text-fg-muted hover:bg-hover hover:text-fg",
+        "group flex min-h-9 w-full items-center gap-2 rounded-full pl-7 pr-2 text-left text-[13px] transition-colors pointer-coarse:min-h-11",
+        active ? "session-selected font-semibold text-fg" : "text-fg-muted hover:bg-hover hover:text-fg",
         showFolder && "pl-2",
       )}
       title={s.title}
@@ -294,14 +314,5 @@ function SessionRow({ s, active, onClick, showFolder, number, selection }: {
         <span className="shrink-0 text-[11px] tabular-nums text-fg-faint">{relativeTime(s.updatedAt)}</span>
       )}
     </button>
-  );
-}
-
-export function Logo({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" className={clsx("size-5", className)} aria-hidden>
-      <rect x="1.5" y="1.5" width="21" height="21" rx="6.5" className="fill-fg" />
-      <path d="M8 9.2 11.2 12 8 14.8M12.6 15.2h3.6" className="stroke-field" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" fill="none" />
-    </svg>
   );
 }

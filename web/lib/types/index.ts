@@ -72,10 +72,12 @@ export type ContentBlock = TextBlock | ThinkingBlock | ToolUseBlock | ImageBlock
 
 /** A transcript record (from the JSONL) or a live CLI message: both share this shape. */
 export interface ChatRecord {
+  planOutcome?: "approved" | "rejected";
   team?: import("./generated/TeamRun").TeamRun;
   type: "user" | "assistant" | "system" | string;
   uuid: string;
   clientUuid?: string;
+  entrypoint?: string;
   turnId?: string;
   parentUuid?: string | null;
   timestamp?: string;
@@ -94,6 +96,8 @@ export interface ChatRecord {
   };
   /** Client-side: sent by this tab, not yet echoed by the CLI. */
   optimistic?: boolean;
+  /** A prior visit's live tail, pending verification by a new transcript page. */
+  stale?: boolean;
 }
 
 export interface CommandInfo {

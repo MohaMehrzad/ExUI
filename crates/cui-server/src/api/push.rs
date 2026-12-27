@@ -19,15 +19,19 @@ pub struct PushInfo {
     pub public_key: String,
     /// This device gets push notifications.
     pub subscribed: bool,
+    // Compare against this browser without exposing the push endpoint.
+    pub endpoint_hash: Option<String>,
 }
 
 pub async fn info(
     State(s): State<AppState>,
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
 ) -> ApiResult<Json<PushInfo>> {
+    let endpoint_hash = s.push.endpoint_hash(&device.id).await?;
     Ok(Json(PushInfo {
         public_key: s.push.public_key().to_owned(),
-        subscribed: s.push.is_subscribed(&device.id).await?,
+        subscribed: endpoint_hash.is_some(),
+        endpoint_hash,
     }))
 }
 

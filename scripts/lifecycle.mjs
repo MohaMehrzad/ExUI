@@ -1,10 +1,13 @@
-// Run after make release. Exercise a same-build replacement with a disposable profile.
+// Run after make release. Pass --previous=/path/to/older/exui to exercise
+// an upgrade before testing a same-build replacement in a disposable profile.
 // A foreground server on an OS-assigned port keeps the test independent of live instances.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -12,6 +15,8 @@ const release = new URL(
   process.argv.includes("--signed") ? "../ExUI.app/Contents/MacOS/ExUI" : "../target/release/exui",
   import.meta.url,
 );
+const previous = process.argv.find((arg) => arg.startsWith("--previous="))?.slice("--previous=".length);
+if (previous !== undefined) assert(previous.startsWith("/"), "Expected an absolute path to the previous executable");
 const home = mkdtempSync("/private/tmp/exui-lifecycle-");
 const executable = join(home, "exui");
 const project = join(home, "test workspace");
@@ -22,6 +27,7 @@ const env = {
   PATH: "/usr/bin:/bin",
   CODEX_HOME: join(home, "codex"),
   EXUI_CODEX_BIN: "/usr/bin/false",
+  EXUI_AGY_BIN: "",
   EXUI_DATA_DIR: join(home, "data"),
   EXUI_LOG_DIR: join(home, "logs"),
 };
@@ -34,10 +40,10 @@ function cli(...args) {
   return result.stdout.trim();
 }
 
-async function run(check) {
-  copyFileSync(release, executable + ".new");
+async function run(check, source = release, cwd = project) {
+  copyFileSync(source, executable + ".new");
   renameSync(executable + ".new", executable);
-  const child = spawn(executable, ["serve", "--port", "0"], { ...options, stdio: "ignore" });
+  const child = spawn(executable, ["serve", "--port", "0"], { ...options, cwd, stdio: "ignore" });
   const closed = once(child, "close");
   const cleanup = () => child.kill("SIGKILL");
   process.on("exit", cleanup);
@@ -67,6 +73,7 @@ async function run(check) {
 
     const health = await (await request("/api/health", 200)).json();
     assert.equal(health.ok, true);
+    assert.equal(cli("--version"), "exui " + health.version);
     assert.match(health.buildId, /^[0-9a-f]{12}$/);
     assert.match(await (await request("/", 200)).text(), /\/_next\/static\//);
     await request("/api/workspaces", 401);
@@ -110,6 +117,63 @@ async function verifyWorkspace(request, headers) {
   assert.equal(rows[0].trusted, false);
 }
 
+async function openDuringReplacement() {
+  const socket = join(env.EXUI_DATA_DIR, "control.sock");
+  let attempts = 0;
+  let pid = 100;
+  // A legacy worker can still answer login_url as its HTTP listener
+  // drains. Another replacement can even reuse the same port.
+  const web = createHttpServer((req, res) => {
+    assert.equal(req.url, "/api/health");
+    if (attempts === 3) {
+      res.writeHead(503).end();
+      return;
+    }
+    if (attempts === 4) pid++;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ ok: true, version: "0.5.3", buildId: "0123456789ab" }));
+  });
+  web.listen(0, "127.0.0.1");
+  await once(web, "listening");
+  const { port } = web.address();
+  const prefix = "http://localhost:" + port + "/login#t=";
+  const control = createServer(client => {
+    let line = "";
+    client.setEncoding("utf8");
+    client.on("data", chunk => {
+      line += chunk;
+      if (!line.includes("\n")) return;
+      const { cmd } = JSON.parse(line);
+      let reply = { ok: true, port, pid, version: "0.5.3", live: 0, terminals: 0 };
+      if (cmd === "login_url") {
+        attempts++;
+        if (attempts === 1) reply = { ok: false, code: "shutting_down" };
+        else if (attempts === 2) reply = { ok: false, code: "updating" };
+        else reply = { ok: true, url: prefix + (attempts === 5 ? "ready" : "stale") };
+      } else assert.equal(cmd, "status");
+      client.end(JSON.stringify(reply) + "\n");
+    });
+  });
+  rmSync(socket, { force: true });
+  control.listen(socket);
+  await once(control, "listening");
+  try {
+    const child = spawn(executable, ["open", "--print"], { ...options, timeout: 8000 });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", part => { output += part; });
+    child.stderr.resume();
+    const [code] = await once(child, "close");
+    assert.equal(code, 0);
+    assert.equal(attempts, 5);
+    assert(output.trim() === prefix + "ready", "Open returned a stale login");
+  } finally {
+    control.close();
+    web.close();
+    await Promise.all([once(control, "close"), once(web, "close")]);
+  }
+  console.log("PASS open retried drain, update, legacy HTTP failure and PID replacement on the same port");
+}
+
 // Optional cold start of the signed Finder executable with a private profile on
 // its default port. Never open a browser or issue commands to a real control socket.
 async function coldStart(expectedBuild) {
@@ -136,16 +200,30 @@ try {
   mkdirSync(project);
   mkdirSync(join(env.CODEX_HOME, "sessions"), { recursive: true });
   let headers;
-  const first = await run(async (request, port) => {
+  const initial = await run(async (request, port) => {
+    if (previous) {
+      const candidate = spawnSync(fileURLToPath(release), ["open", "--print"], { ...options, encoding: "utf8", timeout: 5000 });
+      assert(candidate.status === 0 && candidate.stdout.startsWith(`http://localhost:${port}/login#t=`), "New opener failed against previous worker");
+      const token = candidate.stdout.trim().split("#t=")[1];
+      await request("/api/auth/exchange", 204, { method: "POST", body: { token, deviceName: "Mixed opener" } });
+    }
     headers = await signIn(request, port);
     const body = { path: project };
     await request("/api/workspaces", 403, { method: "POST", headers: { cookie: headers.cookie }, body });
     await request("/api/workspaces", 200, { method: "POST", headers, body });
     await request("/api/workspaces", 204, { method: "PATCH", headers, body: { ...body, pinned: true } });
     await verifyWorkspace(request, headers);
-  });
+  }, previous ?? release, previous ? "/" : project);
+  // A login item starts without an implicit project working directory.
+  const first = await run(request => verifyWorkspace(request, headers), release, "/");
+  if (previous) {
+    console.log(`PASS upgrade ${initial} → ${first} from the service working directory, original login and pin retained`);
+  } else {
+    assert.equal(first, initial);
+  }
   const second = await run(request => verifyWorkspace(request, headers));
   assert.equal(second, first);
+  await openDuringReplacement();
   if (process.argv.includes("--bundle")) await coldStart(first);
   console.log(`PASS ${first} · health, embedded web, CLI login, replay and CSRF rejection, workspace and login persistence across replacement, graceful stop`);
 } finally {

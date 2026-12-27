@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { forecastUsage, latestUsage, usageWindows, type UsageWindow } from "@/lib/usage";
+import { forecastUsage, historyWindow, latestUsage, usageWindows, type UsageWindow } from "@/lib/usage";
 
 const hour = 3_600_000;
 const now = Date.parse("2026-12-19T07:30:00Z");
@@ -8,6 +8,11 @@ const short: UsageWindow = {
 };
 const weekly = { utilization: 11, windowDurationMins: 10080, resets_at: now / 1000 + 6 * 86400 };
 const account = { rate_limits_available: true, observedAt: now, rate_limits: { primary: weekly, secondary: null } };
+
+it("uses 30 inclusive UTC dates across midnight and leap day", () => {
+  expect(historyWindow(Date.parse("2024-03-29T23:59:59Z"))).toEqual({ since: "2024-02-29", through: "2024-03-29" });
+  expect(historyWindow(Date.parse("2024-03-29T17:00:00-07:00"))).toEqual({ since: "2024-03-01", through: "2024-03-30" });
+});
 
 describe("account limits", () => {
   it("labels a single weekly primary and derives the exact remaining percentage", () => {

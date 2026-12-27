@@ -13,16 +13,39 @@ const STATIC = "exui-static-v1";
 /** Build assets kept at most (older builds' files are dropped first). */
 const STATIC_MAX = 400;
 
-self.addEventListener("install", () => self.skipWaiting());
+// A one-time login can navigate to Home before this worker controls the page.
+// Keep a standalone recovery screen ready even if no Next.js assets are cached.
+const OFFLINE = "/offline.html";
+
+async function openCache(name) {
+  try {
+    return await caches.open(name);
+  } catch {
+    // Storage may be unavailable even when service workers are supported.
+    return null;
+  }
+}
+
+self.addEventListener("install", (event) => {
+  event.waitUntil((async () => {
+    const cache = await openCache(PAGES);
+    if (cache) await cache.add(new Request(OFFLINE, { cache: "reload" })).catch(() => {});
+    await self.skipWaiting();
+  })());
+});
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      for (const name of await caches.keys()) {
-        if (name.startsWith("exui-") && name !== PAGES && name !== STATIC) await caches.delete(name);
-      }
-      await trim(STATIC, STATIC_MAX);
       await self.clients.claim();
+      try {
+        for (const name of await caches.keys()) {
+          if (name.startsWith("exui-") && name !== PAGES && name !== STATIC) await caches.delete(name);
+        }
+        await trim(STATIC, STATIC_MAX);
+      } catch {
+        // Cache maintenance must not interrupt online use in a private browser.
+      }
     })(),
   );
 });
@@ -38,16 +61,17 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (req.mode === "navigate" && !url.pathname.startsWith("/api/")) {
+  if (req.mode === "navigate" && url.pathname !== "/api" && !url.pathname.startsWith("/api/")) {
     event.respondWith(page(req, url));
   } else if (url.pathname.startsWith("/_next/static/")) {
     event.respondWith(asset(req));
   }
 });
 
-/** Network first; when the Mac can't be reached, the last copy of this page (or of the home page). */
+/** Prefer the exact page. A cached Home at a different route can fail hydration. */
 async function page(req, url) {
-  const cache = await caches.open(PAGES);
+  const cache = await openCache(PAGES);
+  if (!cache) return fetch(req);
   // One copy per page: /s?id=a and /s?id=b are the same page.
   const key = url.origin + url.pathname;
   try {
@@ -57,7 +81,7 @@ async function page(req, url) {
     }
     return res;
   } catch (err) {
-    const saved = (await cache.match(key)) ?? (await cache.match(url.origin + "/"));
+    const saved = (await cache.match(key)) ?? (await cache.match(OFFLINE)) ?? (await cache.match(url.origin + "/"));
     if (saved) return saved;
     throw err;
   }
@@ -65,8 +89,9 @@ async function page(req, url) {
 
 /** Content-hashed files never change: the cached copy is the file. */
 async function asset(req) {
-  const cache = await caches.open(STATIC);
-  const hit = await cache.match(req);
+  const cache = await openCache(STATIC);
+  if (!cache) return fetch(req);
+  const hit = await cache.match(req).catch(() => null);
   if (hit) return hit;
   const res = await fetch(req);
   if (res.ok && res.type === "basic") await cache.put(req, res.clone()).catch(() => {});

@@ -17,25 +17,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 /// A Tailscale-style name: requests with this Host count as coming from another device.
 const REMOTE_HOST: &str = "mac.example.ts.net";
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-/// Builds fake-claude once per test binary (parallel rebuilds would race with spawning it).
-fn fake_claude() -> PathBuf {
-    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        let root = workspace_root();
-        let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "--locked", "-q", "-p", "fake-claude"])
-            .current_dir(&root)
-            .status()
-            .expect("cargo build fake-claude");
-        assert!(status.success());
-        root.join("target/debug/fake-claude")
-    })
-    .clone()
-}
+#[path = "../../../tools/fake-claude/test_binary.rs"]
+mod fixture;
+use fixture::fake_claude;
 
 struct Harness {
     _tmp: tempfile::TempDir,
@@ -48,6 +32,7 @@ struct Harness {
     cookie: String,
     csrf: String,
     server: cui_server::RunningServer,
+    engine: std::sync::Arc<Engine>,
 }
 
 async fn start() -> Harness {
@@ -75,6 +60,11 @@ async fn start_with_env(extra: &[(&str, &str)]) -> Harness {
     let mut vars = BTreeMap::new();
     vars.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
     vars.insert("HOME".into(), root.display().to_string());
+    vars.insert(
+        "EXUI_CODEX_BIN".into(),
+        bin.join("codex").display().to_string(),
+    );
+    vars.insert("EXUI_AGY_BIN".into(), String::new());
     vars.insert("SHELL".into(), "/bin/sh".into());
     vars.insert("CODEX_HOME".into(), claude_dir.display().to_string());
     for (k, v) in extra {
@@ -95,7 +85,7 @@ async fn start_with_env(extra: &[(&str, &str)]) -> Harness {
     .await
     .unwrap();
     let server = cui_server::start(
-        engine,
+        engine.clone(),
         cui_server::ServerConfig {
             port: 0,
             extra_hosts: vec![REMOTE_HOST.into()],
@@ -116,6 +106,7 @@ async fn start_with_env(extra: &[(&str, &str)]) -> Harness {
         cookie: String::new(),
         csrf: String::new(),
         server,
+        engine,
     }
 }
 
@@ -200,7 +191,11 @@ impl Harness {
     }
 
     async fn ws(&self) -> Ws {
-        let mut req = format!("ws://127.0.0.1:{}/api/ws", self.port)
+        self.ws_path("/api/ws", false).await
+    }
+
+    async fn ws_path(&self, path: &str, remote: bool) -> Ws {
+        let mut req = format!("ws://127.0.0.1:{}{path}", self.port)
             .into_client_request()
             .unwrap();
         req.headers_mut()
@@ -209,6 +204,12 @@ impl Harness {
             .insert("origin", self.origin.parse().unwrap());
         req.headers_mut()
             .insert("cookie", self.cookie.parse().unwrap());
+        if remote {
+            req.headers_mut()
+                .insert("host", REMOTE_HOST.parse().unwrap());
+            req.headers_mut()
+                .insert("origin", format!("https://{REMOTE_HOST}").parse().unwrap());
+        }
         let (socket, _) = tokio_tungstenite::connect_async(req).await.unwrap();
         Ws {
             socket,
@@ -225,6 +226,18 @@ struct Ws {
 }
 
 impl Ws {
+    async fn expect_disconnect(&mut self) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(m)) = self.socket.next().await {
+                if m.is_close() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("existing connection was not closed");
+    }
+
     async fn send(&mut self, v: Value) {
         self.socket
             .send(Message::Text(v.to_string().into()))
@@ -269,6 +282,147 @@ async fn wait_for(what: &str, mut check: impl AsyncFnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
     panic!("timed out: {what}");
+}
+
+async fn stopped_chat(h: &Harness, text: &str) -> String {
+    use reqwest::Method;
+    let (status, body) = h
+        .call(
+            Method::POST,
+            "/api/sessions",
+            json!({
+                "cwd": h.project, "trustFolder":true, "text":text,
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let id = body["sessionId"].as_str().unwrap().to_owned();
+    let path = format!("/api/sessions/{id}");
+    wait_for("first turn", async || {
+        h.get_json(&path).await["snapshot"]["state"] == "idle"
+    })
+    .await;
+    assert_eq!(
+        h.call(Method::POST, &format!("{path}/stop"), json!({}))
+            .await
+            .0,
+        204
+    );
+    wait_for("stopped chat in index", async || {
+        let detail = h.get_json(&path).await;
+        detail["snapshot"].is_null() && detail["summary"]["sessionId"] == id
+    })
+    .await;
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_titles_obey_archive_cursor_and_limit_before_pagination() {
+    use reqwest::Method;
+    let mut h = start().await;
+    h.login().await;
+    let first = stopped_chat(&h, "cobaltneedle active").await;
+    let second = stopped_chat(&h, "other").await;
+    let path = format!("/api/sessions/{second}");
+    let (status, body) = h
+        .call(
+            Method::PATCH,
+            &path,
+            json!({"title":"cobaltneedle archived","archived":true}),
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let query = "/api/sessions?q=cobaltneedle&limit=1";
+    let active = h.get_json(query).await;
+    assert_eq!(active[0]["sessionId"], first, "{active}");
+    let archived = h.get_json(&format!("{query}&archived=true")).await;
+    assert_eq!(archived[0]["sessionId"], second);
+    assert_eq!(
+        h.call(Method::PATCH, &path, json!({"archived":false}))
+            .await
+            .0,
+        204
+    );
+    assert_eq!(
+        h.get_json(&format!("{query}&before=2000-01-01")).await,
+        json!([])
+    );
+    let page1 = h.get_json(query).await;
+    let cursor = page1[0]["cursor"].as_str().unwrap();
+    let page2 = h
+        .get_json(&format!("{query}&before={}", cursor.replace('|', "%7C")))
+        .await;
+    assert!(page2[0]["sessionId"].is_string());
+    assert_ne!(page1[0]["sessionId"], page2[0]["sessionId"]);
+    let (status, body) = h
+        .call(
+            Method::POST,
+            &format!("{path}/fork"),
+            json!({"text":"é".repeat(200_001),"options":{},"trustFolder":true}),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(h.engine.sessions.statuses().is_empty());
+    assert_eq!(
+        h.get_json("/api/sessions").await.as_array().unwrap().len(),
+        2
+    );
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_batch_rechecks_a_pin_committed_after_preview() {
+    use reqwest::Method;
+    use tokio::sync::OwnedMutexGuard;
+    let mut h = start().await;
+    h.login().await;
+    stopped_chat(&h, "one").await;
+    stopped_chat(&h, "two").await;
+    let path = "/api/control/cli/purge";
+    let (st, preview) = h
+        .call(
+            Method::POST,
+            path,
+            json!({"project":h.project,"dryRun":true}),
+        )
+        .await;
+    assert_eq!(st, 200, "{preview}");
+    let rows = preview["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{preview}");
+    let first = rows[0]["id"].as_str().unwrap();
+    let second = rows[1]["id"].as_str().unwrap();
+    // Pause the first item only after the server has accepted the complete preview.
+    let guard = h.engine.locks.metadata(first).await;
+    let apply = h.post(
+        path,
+        json!({"project":h.project,"dryRun":false,"ids":[first,second]}),
+    );
+    let batch = tokio::spawn(apply.send());
+    wait_for("archive waiting for first lock", async || {
+        std::sync::Arc::strong_count(OwnedMutexGuard::mutex(&guard)) >= 2
+    })
+    .await;
+    let (st, body) = h
+        .call(
+            Method::PATCH,
+            &format!("/api/sessions/{second}"),
+            json!({"pinned":true}),
+        )
+        .await;
+    assert_eq!(st, 204, "{body}");
+    drop(guard);
+    let response = batch.await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result["archived"], json!([first]));
+    assert_eq!(result["failed"], json!([second]));
+    let active = h.get_json("/api/sessions").await;
+    assert_eq!(active[0]["sessionId"], second);
+    assert_eq!(active[0]["pinned"], true);
+    assert_eq!(active[0]["archived"], false);
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -669,6 +823,66 @@ async fn session_lifecycle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn policy_and_revocation_close_existing_connections() {
+    use reqwest::Method;
+    let mut h = start().await;
+    h.login().await;
+    let mut events = h.ws().await;
+    events.until("hello", |v| v["type"] == "hello").await;
+    let (st, term) = h
+        .call(Method::POST, "/api/terminals", json!({"kind":"shell"}))
+        .await;
+    assert_eq!(st, 200, "{term}");
+    let id = term["id"].as_str().unwrap();
+    let path = format!("/api/terminals/{id}/ws");
+    let mut remote = h.ws_path(&path, true).await;
+    let mut local = h.ws_path(&path, false).await;
+    assert_eq!(
+        h.call(
+            Method::PUT,
+            "/api/control/remote-policy",
+            json!({"policy":"view"})
+        )
+        .await
+        .0,
+        204
+    );
+    remote.expect_disconnect().await;
+    events.send(json!({"type":"ping"})).await;
+    events.until("pong", |v| v["type"] == "pong").await;
+    local
+        .send(json!({"type":"input","data":"echo local-$((7 * 6))\n"}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut bytes = Vec::new();
+        while let Some(Ok(m)) = local.socket.next().await {
+            if let Message::Binary(b) = m {
+                bytes.extend_from_slice(&b);
+            }
+            if String::from_utf8_lossy(&bytes).contains("local-42") {
+                return;
+            }
+        }
+        panic!("local terminal closed on remote policy change");
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        h.call(Method::POST, "/api/auth/logout", json!({})).await.0,
+        204
+    );
+    tokio::join!(events.expect_disconnect(), local.expect_disconnect());
+    assert_eq!(h.get("/api/auth/me").send().await.unwrap().status(), 401);
+    h.login().await;
+    assert_eq!(
+        h.call(Method::DELETE, &format!("/api/terminals/{id}"), Value::Null)
+            .await
+            .0,
+        204
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn terminal_round_trip() {
     let mut h = start().await;
     h.login().await;
@@ -733,6 +947,381 @@ async fn terminal_round_trip() {
     let _ = tokio::time::timeout(Duration::from_secs(30), h.server.handle).await;
 }
 
+fn make_executable(dir: &Path, name: &str, text: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = dir.join(name);
+    std::fs::write(&exe, text).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    exe.display().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_parent_keeps_a_read_only_prefix_and_resets_expired_cursors() {
+    let mut h = start().await;
+    h.login().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = h.engine.sessions.agy_sessions_dir().join("exui");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}.jsonl"));
+    let mut bytes = String::new();
+    for (role, key, parent, text) in [
+        ("user", "u1", None, "keep request"),
+        ("assistant", "a1", Some("u1"), "keep answer"),
+        ("assistant", "a2", Some("u2"), "orphan answer"),
+    ] {
+        let row = json!({"type":role,"uuid":key,"sessionId":id,"parentUuid":parent,"cwd":h.project,"entrypoint":"antigravity","message":{"role":role,"content":[{"type":"text","text":text}]}});
+        bytes += &format!("{row}\n");
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    h.engine.indexer.update(path.clone()).await.unwrap();
+    assert!(cui_engine::history::transcript::load_page(&path, None, 100).is_err());
+    let base = format!("/api/sessions/{id}");
+    let recent = h.get_json(&format!("{base}/messages?limit=1")).await;
+    assert_eq!(recent["total"], 2);
+    assert_eq!(recent["records"][0]["uuid"], "a1");
+    assert!(recent["warning"].as_str().unwrap().contains("missing"));
+    let earlier = h.get_json(&format!("{base}/messages?before=a1")).await;
+    assert_eq!(earlier["records"][0]["uuid"], "u1");
+    assert_eq!(earlier["warning"], recent["warning"]);
+    let expired = h.get_json(&format!("{base}/messages?before=a2")).await;
+    assert_eq!(expired["cursorReset"], true);
+    let export = h.get_json(&format!("{base}/export")).await;
+    let md = export["markdown"].as_str().unwrap();
+    assert!(
+        md.contains("keep request") && md.contains("keep answer") && !md.contains("orphan answer")
+    );
+    assert!(md.contains(recent["warning"].as_str().unwrap()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_standalone_fork_waits_for_active_and_unsaved_parent() {
+    let bin = tempfile::tempdir().unwrap();
+    let agy = make_executable(
+        bin.path(),
+        "only-agy",
+        include_str!("../../../tools/fake-claude/agy.py"),
+    );
+    let mut h = start_with_env(&[("EXUI_CODEX_BIN", ""), ("EXUI_AGY_BIN", &agy)]).await;
+    h.login().await;
+    let hold = h.project.join("hold-before-reply");
+    std::fs::write(&hold, "").unwrap();
+    let (st,start)=h.call(reqwest::Method::POST,"/api/sessions",json!({"cwd":h.project,"text":"wait for my reply","trustFolder":true,"options":{"model":"gemini-4-neon-xhigh"}})).await;
+    assert_eq!(st, 200, "{start}");
+    let id = start["sessionId"].as_str().unwrap();
+    let base = format!("/api/sessions/{id}");
+    let fork = format!("{base}/fork");
+    let req = json!({"options":{},"trustFolder":true});
+    let file = h
+        .engine
+        .sessions
+        .agy_sessions_dir()
+        .join("exui")
+        .join(format!("{id}.jsonl"));
+    wait_for("saved prompt", async || {
+        std::fs::read_to_string(&file).is_ok_and(|s| s.contains("wait for my reply"))
+    })
+    .await;
+    let (st, body) = h.call(reqwest::Method::POST, &fork, req.clone()).await;
+    assert_eq!(st, 409, "{body}");
+    assert_eq!(body["error"]["code"], "parent_busy");
+    let locked = std::fs::File::open(&file).unwrap();
+    locked.try_lock().unwrap();
+    std::fs::remove_file(&hold).unwrap();
+    wait_for("delayed history save", async || {
+        h.get_json(&base).await["snapshot"]["state"] == "idle"
+    })
+    .await;
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("agy-ok"));
+    let (st, body) = h.call(reqwest::Method::POST, &fork, req.clone()).await;
+    assert_eq!(st, 409, "{body}");
+    assert_eq!(body["error"]["code"], "parent_busy");
+    locked.unlock().unwrap();
+    wait_for("retried reply", async || {
+        std::fs::read_to_string(&file).unwrap().contains("agy-ok")
+    })
+    .await;
+    let (st, child) = h.call(reqwest::Method::POST, &fork, req).await;
+    assert_eq!(st, 200, "{child}");
+    let copied = h
+        .get_json(&format!(
+            "/api/sessions/{}/messages",
+            child["sessionId"].as_str().unwrap()
+        ))
+        .await;
+    assert!(copied["records"].to_string().contains("agy-ok"));
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_chat_rejects_terminal_handoff_without_stopping() {
+    let bin = tempfile::tempdir().unwrap();
+    let agy = make_executable(
+        bin.path(),
+        "only-agy",
+        include_str!("../../../tools/fake-claude/agy.py"),
+    );
+    let mut h = start_with_env(&[("EXUI_CODEX_BIN", ""), ("EXUI_AGY_BIN", &agy)]).await;
+    h.login().await;
+    let (st,started) = h.call(reqwest::Method::POST,"/api/sessions",json!({
+        "cwd":h.project,"text":"hello","trustFolder":true,"options":{"model":"gemini-4-neon-xhigh"}
+    })).await;
+    assert_eq!(st, 200, "{started}");
+    let id = started["sessionId"].as_str().unwrap();
+    let path = format!("/api/sessions/{id}");
+    wait_for("standalone turn", async || {
+        h.get_json(&path).await["snapshot"]["state"] == "idle"
+    })
+    .await;
+    let detail = h.get_json(&path).await;
+    let epoch = detail["snapshot"]["startedAt"].clone();
+    assert!(epoch.is_number());
+    assert!(
+        detail["terminalUnavailable"]
+            .as_str()
+            .unwrap()
+            .contains("Antigravity")
+    );
+    let (st, body) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/terminals",
+            json!({"kind":"codex","session_id":id}),
+        )
+        .await;
+    assert_eq!(st, 409, "{body}");
+    assert_eq!(body["error"]["code"], "terminal_unavailable");
+    let after = h.get_json(&path).await;
+    assert_eq!(after["snapshot"]["startedAt"], epoch);
+    assert_eq!(after["snapshot"]["state"], "idle");
+    assert!(
+        h.get_json("/api/terminals")
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    h.call(reqwest::Method::POST, &format!("{path}/stop"), json!({}))
+        .await;
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_delivers_final_output_before_exit_to_slow_browser() {
+    let mut h = start().await;
+    h.login().await;
+    let (st, term) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/terminals",
+            json!({"kind":"shell"}),
+        )
+        .await;
+    assert_eq!(st, 200);
+    let id = term["id"].as_str().unwrap();
+    let mut ws = h.ws_path(&format!("/api/terminals/{id}/ws"), false).await;
+    ws.send(json!({"type":"input","data":"stty -echo; /usr/bin/yes terminal-output | head -n 31000; printf 'FINAL_%s\\n' LINE; exit 7\n"})).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(frame)) = ws.socket.next().await {
+            match frame {
+                Message::Binary(chunk) => bytes.extend_from_slice(&chunk),
+                Message::Text(text) => {
+                    let message: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(message["type"], "exit");
+                    assert_eq!(message["code"], 7);
+                    assert!(bytes.len() >= 31000 * 15);
+                    assert!(String::from_utf8_lossy(&bytes).contains("FINAL_LINE"));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("exit frame missing");
+    })
+    .await
+    .unwrap();
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_reports_a_blocked_write_instead_of_dropping_input() {
+    let bin = tempfile::tempdir().unwrap();
+    let shell = make_executable(
+        bin.path(),
+        "blocked",
+        "#!/bin/sh\nstty raw -echo\nprintf READY\nexec /bin/sleep 30\n",
+    );
+    let mut h = start_with_env(&[("SHELL", &shell)]).await;
+    h.login().await;
+    let (st, term) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/terminals",
+            json!({"kind":"shell"}),
+        )
+        .await;
+    assert_eq!(st, 200);
+    let id = term["id"].as_str().unwrap();
+    let mut ws = h.ws_path(&format!("/api/terminals/{id}/ws"), false).await;
+    let frame = tokio::time::timeout(Duration::from_secs(4), ws.socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame,Message::Binary(ref bytes) if bytes.as_ref()==b"READY"));
+    ws.socket
+        .send(Message::Binary(vec![b'x'; 128 * 1024].into()))
+        .await
+        .unwrap();
+    for _ in 0..1050 {
+        ws.socket
+            .send(Message::Binary(vec![b'y'].into()))
+            .await
+            .unwrap();
+    }
+    let frame = ws
+        .until("input refused", |v| v["type"] == "input_error")
+        .await;
+    assert!(frame["message"].as_str().unwrap().contains("not reading"));
+    assert_eq!(
+        h.call(
+            reqwest::Method::DELETE,
+            &format!("/api/terminals/{id}"),
+            Value::Null
+        )
+        .await
+        .0,
+        204
+    );
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agy_only_doctor_and_login_terminal_share_provider_and_refresh_account() {
+    let bin = tempfile::tempdir().unwrap();
+    let agy = make_executable(
+        bin.path(),
+        "agy",
+        r#"#!/bin/sh
+case "$*" in
+  "--version") echo "Antigravity 1.6.4" ;;
+  "login --status") test -f "$HOME/signed-in" ;;
+  "login --no-browser") echo OK > "$HOME/signed-in" ;;
+  *) exit 22 ;;
+esac
+"#,
+    );
+    let mut h = start_with_env(&[("EXUI_CODEX_BIN", ""), ("EXUI_AGY_BIN", &agy)]).await;
+    h.login().await;
+    let doctor = h.get_json("/api/system/doctor").await;
+    assert_eq!(doctor["cli"]["found"], false);
+    assert!(
+        doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "auth" && c["fix"] == "agy-login")
+    );
+    let mut ws = h.ws().await;
+    ws.until("connected", |v| v["type"] == "hello").await;
+    let (status, term) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/terminals",
+            json!({"kind":"agy_login"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{term}");
+    assert_eq!(term["kind"], "agy_login");
+    ws.until("account refresh", |v| {
+        v["type"] == "config_changed" && v["topic"] == "account"
+    })
+    .await;
+    let doctor = h.get_json("/api/system/doctor").await;
+    assert!(
+        !doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "auth" && c["ok"] == false)
+    );
+    let status = request(&h.control, &ControlCmd::Status).await.unwrap();
+    assert_eq!(status["terminals"], 0);
+    assert_eq!(h.get_json("/api/terminals").await[0]["exitCode"], 0);
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_terminal_capacity_preserves_live_chat() {
+    use cui_engine::pty::{PtyKind, PtySpec};
+    let mut h = start().await;
+    h.login().await;
+    let (st, started) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/sessions",
+            json!({
+                "cwd":h.project,"text":"hello","trustFolder":true
+            }),
+        )
+        .await;
+    assert_eq!(st, 200, "{started}");
+    let id = started["sessionId"].as_str().unwrap();
+    let path = format!("/api/sessions/{id}");
+    wait_for("Codex turn", async || {
+        h.get_json(&path).await["snapshot"]["state"] == "idle"
+    })
+    .await;
+    let epoch = h.get_json(&path).await["snapshot"]["startedAt"].clone();
+    assert!(epoch.is_number());
+    let mut slots = Vec::new();
+    for _ in 0..16 {
+        slots.push(
+            h.engine
+                .ptys
+                .reserve(PtySpec {
+                    kind: PtyKind::Shell,
+                    cwd: h.project.clone(),
+                    cols: 80,
+                    rows: 24,
+                })
+                .unwrap(),
+        );
+    }
+    let (status, body) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/terminals",
+            json!({"kind":"codex","session_id":id}),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("Too many open terminals"));
+    let after = h.get_json(&path).await;
+    assert_eq!(after["snapshot"]["startedAt"], epoch);
+    assert_eq!(after["snapshot"]["state"], "idle");
+    drop(slots);
+    let (status, body) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/terminals",
+            json!({"kind":"codex","session_id":id}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
 /// "Open in terminal" right after a turn: the session's folder comes from the live session,
 /// because the history index may not have read the brand-new transcript yet.
 #[tokio::test(flavor = "multi_thread")]
@@ -790,6 +1379,550 @@ async fn claude_terminal_right_after_a_turn() {
     );
     h.server.shutdown.notify_waiters();
     let _ = tokio::time::timeout(Duration::from_secs(30), h.server.handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finder_restart_requires_no_active_installer() {
+    let mut h = start_with_env(&[("FAKE_INSTALL_DELAY_MS", "1200")]).await;
+    h.login().await;
+    let (st, started) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/control/plugins/install",
+            json!({"id":"formatter@fake-market"}),
+        )
+        .await;
+    assert_eq!(st, 200, "{started}");
+    let status = request(&h.control, &ControlCmd::Status).await.unwrap();
+    assert_eq!(status["live"], 0);
+    assert_eq!(status["terminals"], 0);
+    assert_eq!(status["jobsRunning"], true);
+    let reply = request(&h.control, &ControlCmd::StopIfIdle).await.unwrap();
+    assert_eq!(reply["code"], "busy", "{reply}");
+    assert!(!h.server.shutdown.started());
+    wait_for("installer", async || {
+        request(&h.control, &ControlCmd::Status).await.unwrap()["jobsRunning"] == false
+    })
+    .await;
+    let jobs = h.get_json("/api/control/jobs").await;
+    assert_eq!(jobs["jobs"][0]["status"], "succeeded", "{jobs}");
+    let reply = request(&h.control, &ControlCmd::StopIfIdle).await.unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    tokio::time::timeout(Duration::from_secs(6), h.server.handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!h.control.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_rejects_login_links_during_terminal_drain() {
+    let mut h = start().await;
+    h.login().await;
+    assert_eq!(
+        h.call(
+            reqwest::Method::POST,
+            "/api/terminals",
+            json!({"kind":"shell"})
+        )
+        .await
+        .0,
+        200
+    );
+    let stop = request(&h.control, &ControlCmd::Stop).await.unwrap();
+    assert_eq!(stop["ok"], true);
+    let reply = request(&h.control, &ControlCmd::LoginUrl).await.unwrap();
+    assert_eq!(reply["code"], "shutting_down");
+    assert!(reply.get("url").is_none());
+    let status = request(&h.control, &ControlCmd::Status).await.unwrap();
+    assert_eq!(status["stopping"], true);
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_login_rechecks_settings_before_receipt_and_after_general_edits() {
+    use cui_engine::procutil::is_alive;
+    use reqwest::Method;
+    let mut h = start().await;
+    h.login().await;
+    let open = async |name: &str| {
+        let (status, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/control/mcp/{name}/login"),
+                json!({"requireReceipt":true}),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let child = body["authUrl"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        (body["loginHandle"].as_str().unwrap().to_owned(), child)
+    };
+    let confirm = async |name: &str, handle: &str| {
+        let (status, receipt) = h
+            .call(
+                Method::POST,
+                &format!("/api/control/mcp/{name}/confirm-login"),
+                json!({"loginHandle":handle}),
+            )
+            .await;
+        assert_eq!(status, 200, "{receipt}");
+        receipt["active"].as_bool().unwrap()
+    };
+    let settings = "/api/control/settings/user";
+    let config = |host: &str| {
+        format!(
+            "[mcp_servers.provider]\nurl = \"https://{host}.invalid\"\n[mcp_servers.unrelated]\nurl = \"https://unchanged.invalid\"\n"
+        )
+    };
+    let file = h._tmp.path().join("codex/config.toml");
+    std::fs::write(&file, config("initial")).unwrap();
+    let (other, other_pid) = open("unrelated").await;
+    assert!(confirm("unrelated", &other).await);
+    let (first, first_pid) = open("provider").await;
+    let (code, saved) = h.call(Method::PUT, settings,
+        json!({"baseHash":cui_engine::control::settings::hash_content(&std::fs::read(&file).unwrap()),"content":config("new")})).await;
+    assert_eq!(code, 200, "{saved}");
+    assert!(!confirm("provider", &first).await);
+    wait_for("old raw-editor sign-in closed", async || {
+        !is_alive(first_pid)
+    })
+    .await;
+    let (second, second_pid) = open("provider").await;
+    assert!(confirm("provider", &second).await);
+    let (code, saved) = h
+        .call(
+            Method::PATCH,
+            settings,
+            json!({"baseHash":saved["file"]["hash"],
+        "ops":[{"op":"remove","path":"/mcp_servers/provider"}]}),
+        )
+        .await;
+    assert_eq!(code, 200, "{saved}");
+    wait_for("confirmed login closed on settings patch", async || {
+        !is_alive(second_pid)
+    })
+    .await;
+    assert!(!confirm("provider", &second).await);
+    std::fs::write(&file, config("another")).unwrap();
+    let (third, third_pid) = open("provider").await;
+    std::fs::write(&file, config("external")).unwrap();
+    assert!(!confirm("provider", &third).await);
+    wait_for("sign-in changed before receipt", async || {
+        !is_alive(third_pid)
+    })
+    .await;
+    let (fourth, fourth_pid) = open("provider").await;
+    assert!(confirm("provider", &fourth).await);
+    std::fs::write(&file, config("after-confirm")).unwrap();
+    wait_for("external edit while awaiting callback", async || {
+        !is_alive(fourth_pid)
+    })
+    .await;
+    assert!(confirm("unrelated", &other).await);
+    assert!(is_alive(other_pid));
+    h.engine.control.probes.shutdown().await;
+    assert!(!is_alive(other_pid));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_login_follows_registration_and_device_access() {
+    use reqwest::Method;
+    let mut h = start().await;
+    h.login().await;
+    let path = "/api/control/mcp/provider/login";
+    let open = async || {
+        let (status, body) = h
+            .call(Method::POST, path, json!({"requireReceipt":true}))
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let (status, receipt) = h
+            .call(
+                Method::POST,
+                "/api/control/mcp/provider/confirm-login",
+                json!({"loginHandle":body["loginHandle"]}),
+            )
+            .await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["active"], true);
+        body["authUrl"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse::<i32>()
+            .unwrap()
+    };
+    let file = h._tmp.path().join("codex/config.toml");
+    let change = |host: &str| {
+        std::fs::write(
+            &file,
+            format!("[mcp_servers.provider]\nurl = \"https://{host}.invalid\"\n"),
+        )
+        .unwrap()
+    };
+    change("first");
+    let a = open().await;
+    change("second");
+    let b = open().await;
+    assert_ne!(a, b);
+    wait_for("old sign-in after file change", async || {
+        !cui_engine::procutil::is_alive(a)
+    })
+    .await;
+    let list = h.get_json("/api/control/mcp").await;
+    let revision = &list["servers"][0]["revision"];
+    let (status, body) = h
+        .call(
+            Method::POST,
+            "/api/control/mcp/provider/toggle",
+            json!({"enabled":false,"scope":"user","revision":revision}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    wait_for("sign-in after disable", async || {
+        !cui_engine::procutil::is_alive(b)
+    })
+    .await;
+    change("third");
+    let local = open().await;
+    let response: Value = h
+        .remote(Method::POST, path, json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remote = response["authUrl"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    assert_ne!(local, remote);
+    assert_eq!(
+        h.call(
+            Method::PUT,
+            "/api/control/remote-policy",
+            json!({"policy":"view"})
+        )
+        .await
+        .0,
+        204
+    );
+    wait_for("remote callback after access downgrade", async || {
+        !cui_engine::procutil::is_alive(remote)
+    })
+    .await;
+    assert!(cui_engine::procutil::is_alive(local));
+    assert_eq!(
+        h.call(Method::POST, "/api/auth/logout", json!({})).await.0,
+        204
+    );
+    wait_for("local callback after logout", async || {
+        !cui_engine::procutil::is_alive(local) && !h.engine.control.probes.login_pending()
+    })
+    .await;
+    h.server.shutdown.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(30), h.server.handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_login_capacity_includes_closing_children_until_reaped() {
+    use reqwest::Method;
+    let mut h = start().await;
+    h.login().await;
+    let open = async |i: usize| {
+        let (st, b) = h
+            .call(
+                Method::POST,
+                &format!("/api/control/mcp/slow-{i}/login"),
+                json!({}),
+            )
+            .await;
+        assert_eq!(st, 200, "{b}");
+        (
+            b["authUrl"]
+                .as_str()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .parse::<i32>()
+                .unwrap(),
+            b["loginHandle"].clone(),
+        )
+    };
+    let mut old = Vec::new();
+    for i in 0..4 {
+        old.push(open(i).await);
+    }
+    for (i, (_, token)) in old.iter().enumerate() {
+        assert_eq!(
+            h.call(
+                Method::POST,
+                &format!("/api/control/mcp/slow-{i}/close-login"),
+                json!({"loginHandle":token})
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    let probes = &h.engine.control.probes;
+    assert!(probes.login_pending());
+    let mut next = Vec::new();
+    for i in 0..4 {
+        next.push(open(i).await.0);
+        let remaining = old
+            .iter()
+            .filter(|(pid, _)| cui_engine::procutil::is_alive(*pid))
+            .count();
+        assert!(remaining + next.len() <= 4);
+    }
+    probes.shutdown().await;
+    assert!(!probes.login_pending());
+    assert!(
+        next.into_iter()
+            .all(|pid| !cui_engine::procutil::is_alive(pid))
+    );
+    h.server.shutdown.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(30), h.server.handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn isolated_mcp_logins_share_callbacks_and_leave_normal_probes_available() {
+    use reqwest::Method;
+    let mut h = start().await;
+    h.login().await;
+    let start = async |name: &str| {
+        let (code, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/control/mcp/{name}/login"),
+                json!({}),
+            )
+            .await;
+        assert_eq!(code, 200, "{body}");
+        (
+            body["authUrl"].as_str().unwrap().to_owned(),
+            body["loginHandle"].as_str().unwrap().to_owned(),
+        )
+    };
+    let close = async |name: &str, handle: &str| {
+        let (code, body) = h
+            .call(
+                Method::POST,
+                &format!("/api/control/mcp/{name}/close-login"),
+                json!({"loginHandle":handle,"project":"/missing/revoked-workspace"}),
+            )
+            .await;
+        assert_eq!(code, 200, "{body}");
+    };
+    let probes = &h.engine.control.probes;
+    let refused = h
+        .call(
+            Method::POST,
+            "/api/control/mcp/invalid-link/login",
+            json!({}),
+        )
+        .await;
+    assert_eq!(refused.0, 400);
+    assert!(!probes.login_pending());
+    let ((url, a), (same, b)) = tokio::join!(start("one"), start("one"));
+    assert_eq!(
+        url, same,
+        "duplicate requests must share the same provider process"
+    );
+    assert_ne!(a, b);
+    let pid = url.rsplit('/').next().unwrap().parse::<i32>().unwrap();
+    let (_, two) = start("two").await;
+    let (_, three) = start("three").await;
+    let (_, four) = start("four").await;
+    assert!(probes.login_pending());
+    assert_eq!(
+        request(&h.control, &ControlCmd::StopIfIdle).await.unwrap()["code"],
+        "busy"
+    );
+    // Releasing a different tab, server or device cannot kill this callback.
+    probes.close_login("another-device", "one", &b).unwrap();
+    close("two", &b).await;
+    close("one", &a).await;
+    close("one", &a).await;
+    let (code, _) = h
+        .call(Method::POST, "/api/control/mcp/five/login", json!({}))
+        .await;
+    assert_eq!(code, 400);
+    let account = tokio::time::timeout(
+        Duration::from_secs(5),
+        probes.rpc(
+            probes.neutral_cwd(),
+            "account/read",
+            json!({"refreshToken":false}),
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(account["requiresOpenaiAuth"], true);
+    assert!(cui_engine::procutil::is_alive(pid));
+    close("one", &b).await;
+    wait_for("callback process exit", async || {
+        !cui_engine::procutil::is_alive(pid)
+    })
+    .await;
+    let (_, five) = start("five").await;
+    for (name, handle) in [
+        ("two", two),
+        ("three", three),
+        ("four", four),
+        ("five", five),
+    ] {
+        close(name, &handle).await;
+    }
+    wait_for("final callback closed", async || !probes.login_pending()).await;
+    let _ = start("early").await;
+    wait_for("callback preceding the login reply", async || {
+        !probes.login_pending()
+    })
+    .await;
+    let _ = start("completed").await;
+    wait_for("completed callback release", async || {
+        !probes.login_pending()
+    })
+    .await;
+    let _ = start("legacy").await;
+    wait_for("older callback release", async || !probes.login_pending()).await;
+    let (url, _) = start("shutdown").await;
+    let child = url.rsplit('/').next().unwrap().parse::<i32>().unwrap();
+    probes.shutdown().await;
+    wait_for("shutdown callback process exit", async || {
+        !probes.login_pending() && !cui_engine::procutil::is_alive(child)
+    })
+    .await;
+    let (code, _) = h
+        .call(Method::POST, "/api/control/mcp/closed/login", json!({}))
+        .await;
+    assert_ne!(code, 200);
+    assert!(!probes.login_pending());
+    h.server.shutdown.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(30), h.server.handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_registration_rejects_stale_updates_removals_tests_and_reveals() {
+    use reqwest::Method;
+    let mut h = start().await;
+    h.login().await;
+    let post = "/api/control/mcp";
+    // The server name may also be the connection-test route.
+    let path = "/api/control/mcp/test";
+    let config = json!({"type":"stdio","command":"/bin/cat","args":["-e","a,b","-e","last"],"env":{"FIRST":"fixture"}});
+    let request = json!({"name":"test","scope":"user","config":config});
+    assert_eq!(h.call(Method::POST, post, request.clone()).await.0, 204);
+    let registration = |list: Value| {
+        list["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "test")
+            .cloned()
+    };
+    let original = registration(h.get_json(post).await).unwrap();
+    let old = original["revision"].as_str().unwrap();
+    assert_eq!(original["config"]["args"], config["args"]);
+    assert_eq!(h.call(Method::PUT, path, request.clone()).await.0, 409);
+    let mut first = request.clone();
+    first["revision"] = json!(old);
+    first["config"]["env"] = json!({"FIRST":"••••••","SECOND":"second sample"});
+    assert_eq!(h.call(Method::PUT, path, first.clone()).await.0, 204);
+    let file = h._tmp.path().join("codex/config.toml");
+    let protected = std::fs::read(&file).unwrap();
+    let mut stale = request.clone();
+    stale["revision"] = json!(old);
+    stale["config"]["command"] = json!("/bin/echo");
+    for (method, url, body) in [
+        (Method::PUT, path.to_owned(), stale.clone()),
+        (
+            Method::DELETE,
+            format!("{path}?scope=user&revision={old}"),
+            Value::Null,
+        ),
+        (Method::DELETE, format!("{path}?scope=user"), Value::Null),
+        (Method::POST, format!("{post}/test"), stale.clone()),
+        (
+            Method::POST,
+            format!("{path}/toggle"),
+            json!({"scope":"user","revision":old,"enabled":false}),
+        ),
+        (
+            Method::GET,
+            format!("{path}/secret?field=env&key=FIRST&scope=user&revision={old}"),
+            Value::Null,
+        ),
+    ] {
+        let resp = h.send(method.clone(), &url, body).send().await.unwrap();
+        assert_eq!(resp.status(), 409, "{method} {url}");
+        assert_eq!(std::fs::read(&file).unwrap(), protected);
+    }
+    let current = registration(h.get_json(post).await).unwrap();
+    let revision = &current["revision"];
+    assert_ne!(revision, old);
+    let mut fresh = first;
+    fresh["revision"] = revision.clone();
+    fresh["config"]["command"] = json!("/bin/echo");
+    fresh["config"]["env"]["SECOND"] = json!("••••••");
+    assert_eq!(h.call(Method::PUT, path, fresh).await.0, 204);
+    let toml = cui_engine::control::settings::parse_toml(&std::fs::read_to_string(&file).unwrap())
+        .unwrap();
+    assert_eq!(
+        toml["mcp_servers"]["test"]["env"],
+        json!({"FIRST":"fixture","SECOND":"second sample"})
+    );
+    assert_eq!(toml["mcp_servers"]["test"]["command"], "/bin/echo");
+    assert_eq!(
+        h.call(Method::POST, "/api/control/mcp/other", request)
+            .await
+            .0,
+        404
+    );
+    let latest = registration(h.get_json(post).await).unwrap();
+    let revision = latest["revision"].as_str().unwrap();
+    assert_eq!(
+        h.call(
+            Method::DELETE,
+            &format!("{path}?scope=user&revision={revision}"),
+            Value::Null
+        )
+        .await
+        .0,
+        204
+    );
+    assert!(registration(h.get_json(post).await).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -997,9 +2130,10 @@ async fn control_center() {
         .await;
     assert_eq!(st, 200, "{reply}");
     assert_eq!(reply["reloaded"], 1);
+    let revision = echo["revision"].as_str().unwrap();
     let secret = h
         .get_json(&format!(
-            "/api/control/mcp/echo/secret?{q}&field=env&key=API_TOKEN"
+            "/api/control/mcp/echo/secret?{q}&scope=user&revision={revision}&field=env&key=API_TOKEN"
         ))
         .await;
     assert_eq!(secret["value"], "s3cret");
@@ -1007,20 +2141,39 @@ async fn control_center() {
         .call(
             Method::POST,
             "/api/control/mcp/echo/toggle",
-            json!({"enabled": false}),
+            json!({"enabled": false,"scope":"user","revision":revision}),
         )
         .await;
     assert_eq!(st, 200, "toggle changes the registered user scope");
+    let fresh = h.get_json(&format!("/api/control/mcp?{q}")).await;
+    let next = &fresh["servers"][0]["revision"];
+    assert_ne!(revision, next.as_str().unwrap());
+    assert_eq!(
+        h.call(
+            Method::POST,
+            "/api/control/mcp/echo/toggle",
+            json!({"scope":"user","revision":revision,"enabled":true})
+        )
+        .await
+        .0,
+        409
+    );
     let (st, _) = h
         .call(
             Method::POST,
             "/api/control/mcp/echo/toggle",
-            json!({"project": project, "enabled": false}),
+            json!({"project": project, "enabled": false,"scope":"user","revision":next}),
         )
         .await;
     assert_eq!(st, 200);
     let list = h.get_json(&format!("/api/control/mcp?{q}")).await;
     assert_eq!(list["servers"][0]["status"], "disabled");
+    let (code, checked) = h.call(Method::POST, "/api/control/mcp/test",
+        json!({"project":project,"name":"echo","scope":"user","revision":list["servers"][0]["revision"],"config":echo["config"]})).await;
+    assert_eq!(code, 200, "{checked}");
+    assert_eq!(checked["server"]["status"], "connected");
+    let after = h.get_json(&format!("/api/control/mcp?{q}")).await;
+    assert_eq!(list, after);
     let (st, tested) = h
         .call(
             Method::POST,
@@ -1042,7 +2195,10 @@ async fn control_center() {
     let (st, _) = h
         .call(
             Method::DELETE,
-            "/api/control/mcp/echo?scope=user",
+            &format!(
+                "/api/control/mcp/echo?scope=user&revision={}",
+                list["servers"][0]["revision"].as_str().unwrap()
+            ),
             Value::Null,
         )
         .await;
@@ -1051,14 +2207,18 @@ async fn control_center() {
     // ---- plugins: install runs as a job ----
     let plugins = h.get_json("/api/control/plugins?available=true").await;
     assert_eq!(plugins["available"].as_array().unwrap().len(), 2);
+    let token = uuid::Uuid::new_v4().to_string();
+    let install = json!({"id":"formatter@fake-market","requestId":token});
     let (st, started) = h
         .call(
             Method::POST,
             "/api/control/plugins/install",
-            json!({"id": "formatter@fake-market"}),
+            install.clone(),
         )
         .await;
     assert_eq!(st, 200, "{started}");
+    assert_eq!(started["job"]["requestId"], token);
+    assert_eq!(started["job"]["pluginId"], "formatter@fake-market");
     let job_id = started["job"]["id"].as_str().unwrap().to_owned();
     wait_for("plugin install job", async || {
         let jobs = h.get_json("/api/control/jobs").await;
@@ -1069,6 +2229,21 @@ async fn control_center() {
             .any(|j| j["id"] == job_id && j["status"] == "succeeded")
     })
     .await;
+    let (st, again) = h
+        .call(Method::POST, "/api/control/plugins/install", install)
+        .await;
+    assert_eq!(st, 200, "{again}");
+    assert_eq!(again["job"]["id"], job_id);
+    assert_eq!(again["job"]["status"], "succeeded");
+    assert_eq!(
+        h.get_json("/api/control/jobs").await["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|j| j["pluginId"] == "formatter@fake-market")
+            .count(),
+        1
+    );
     let plugins = h.get_json("/api/control/plugins").await;
     assert_eq!(plugins["installed"][0]["id"], "formatter@fake-market");
     let (st, bad) = h
@@ -1118,7 +2293,57 @@ async fn control_center() {
             json!({"path": format!("{project}/AGENTS.md"), "baseHash": "", "content": "# Rules"}),
         )
         .await;
-    assert_eq!(st, 200, "memory files of known projects are editable");
+    assert_eq!(st, 403, "a user-scope editor cannot write a project file");
+    let other = h._tmp.path().join("second-project");
+    std::fs::create_dir_all(&other).unwrap();
+    assert_eq!(
+        h.call(Method::POST, "/api/workspaces", json!({"path":other}))
+            .await
+            .0,
+        200
+    );
+    let instructions = format!("{project}/AGENTS.md");
+    let (st, saved) = h
+        .call(
+            Method::PUT,
+            "/api/control/resources/item",
+            json!({"path":instructions,"project":project,"baseHash":"","content":"# Rules"}),
+        )
+        .await;
+    assert_eq!(st, 200, "project-scoped save: {saved}");
+    let hash = saved["hash"].as_str().unwrap();
+    let (st, _) = h
+        .call(
+            Method::PUT,
+            "/api/control/resources/item",
+            json!({"path":instructions,"project":other,"baseHash":hash,"content":"# Changed"}),
+        )
+        .await;
+    assert_eq!(st, 403, "a known sibling project cannot write the file");
+    let delete = |project: &str, base: &str| {
+        format!(
+            "/api/control/resources/item?path={}&project={}&baseHash={base}",
+            urlencode(&instructions),
+            urlencode(project)
+        )
+    };
+    assert_eq!(
+        h.call(
+            Method::DELETE,
+            &delete(other.to_str().unwrap(), hash),
+            Value::Null
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        h.call(Method::DELETE, &delete(&project, "stale"), Value::Null)
+            .await
+            .0,
+        409
+    );
+    assert_eq!(std::fs::read_to_string(&instructions).unwrap(), "# Rules");
 
     // ---- remote devices: View only blocks every write, and only the Mac may change it ----
     let resp = h
@@ -1528,6 +2753,50 @@ async fn compat_check(h: &Harness) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn doctor_rechecks_the_same_version_after_a_transient_rejection_and_legacy_failure() {
+    let version = "2.1.997";
+    let mut h = start_with_env(&[
+        ("FAKE_CLAUDE_VERSION", version),
+        ("FAKE_CLAUDE_BREAK", "temporary-account"),
+    ])
+    .await;
+    h.login().await;
+    let legacy =
+        json!({"version":version, "compatible":false, "problems":["Account"], "checkedAt":1});
+    h.engine
+        .app_db
+        .kv_set(&format!("cli.compat.{version}"), &legacy.to_string())
+        .await
+        .unwrap();
+    let first = compat_check(&h).await;
+    assert_eq!(first["ok"], false, "{first}");
+    assert_eq!(first["title"], "Compatibility not checked yet");
+    assert!(first["detail"].as_str().unwrap().contains("account/read"));
+    assert!(h.engine.control.compat.cached(version).await.is_none());
+    let marker = h._tmp.path().join("codex/recovered");
+    std::fs::write(&marker, "ok").unwrap();
+    let second = compat_check(&h).await;
+    assert_eq!(second["ok"], true, "{second}");
+    assert!(
+        h.engine
+            .control
+            .compat
+            .cached(version)
+            .await
+            .unwrap()
+            .compatible
+    );
+    std::fs::remove_file(marker).unwrap();
+    assert_eq!(compat_check(&h).await, second);
+    h.server.shutdown.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(30), h.server.handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn new_cli_versions_are_checked_automatically() {
     // A newer version that still answers like the recorded one: no warning.
     let mut h = start_with_env(&[("FAKE_CLAUDE_VERSION", "2.1.999")]).await;
@@ -1547,6 +2816,24 @@ async fn new_cli_versions_are_checked_automatically() {
     assert!(started.elapsed() < Duration::from_secs(5));
     h.server.shutdown.notify_waiters();
     let _ = tokio::time::timeout(Duration::from_secs(30), h.server.handle).await;
+
+    let mut h = start_with_env(&[
+        ("FAKE_CLAUDE_VERSION", "2.1.996"),
+        ("FAKE_CLAUDE_BREAK", "models"),
+    ])
+    .await;
+    h.login().await;
+    let check = compat_check(&h).await;
+    assert_eq!(check["ok"], false, "{check}");
+    assert_eq!(check["title"], "Some pages may not work");
+    assert!(check["detail"].as_str().unwrap().contains("Model list"));
+    assert!(h.engine.control.compat.cached("2.1.996").await.is_none());
+    h.server.shutdown.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(30), h.server.handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     // A version whose hooks listing changed: named, so the user knows which page is affected.
     let mut h = start_with_env(&[
@@ -1609,6 +2896,10 @@ async fn push_subscriptions() {
         .await;
     assert_eq!(st, 204);
     assert_eq!(h.get_json("/api/push").await["subscribed"], true);
+    let id = h.get_json("/api/auth/me").await["device"]["id"].clone();
+    h.login().await;
+    assert_eq!(h.get_json("/api/auth/me").await["device"]["id"], id);
+    assert_eq!(h.get_json("/api/push").await["subscribed"], true);
     let (st, _) = h
         .call(reqwest::Method::DELETE, "/api/push/subscription", json!({}))
         .await;
@@ -1624,14 +2915,23 @@ async fn try_several_ways() {
     h.login().await;
     let project = h.project.clone();
     let git = |args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", project.parent().unwrap())
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("-C")
             .arg(&project)
             .args(args)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "git {args:?}");
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
     };
     let start = |count: usize| json!({"cwd": project.display().to_string(), "text": "please write it", "count": count, "trustFolder": true});
 
@@ -1644,7 +2944,12 @@ async fn try_several_ways() {
     );
     git(&["init", "-q"]);
     std::fs::write(project.join("README.md"), "hi\n").unwrap();
-    git(&["add", "."]);
+    std::fs::create_dir(project.join("source")).unwrap();
+    for file in ["existing", "source/existing"] {
+        std::fs::write(project.join(file), "unchanged\n").unwrap();
+    }
+    git(&["config", "diff.noprefix", "true"]);
+    git(&["add", "--", "README.md", "existing", "source/existing"]);
     git(&[
         "-c",
         "user.name=t",
@@ -1673,7 +2978,13 @@ async fn try_several_ways() {
             .all(|a| a["files"][0]["path"] == "fake-output.txt")
     })
     .await;
+    let worktree = Path::new(group["attempts"][1]["worktree"].as_str().unwrap());
+    std::fs::write(worktree.join("source/existing"), "updated\n").unwrap();
+    std::fs::write(worktree.join("source/created"), "created\n").unwrap();
+    std::fs::write(worktree.join("source/binary name"), [0, 1, 2]).unwrap();
+    let original_index = std::fs::read(project.join(".git/index")).unwrap();
     let diff = h.get_json(&format!("/api/attempts/{id}/2/diff")).await;
+    let revision = diff["revision"].as_str().unwrap().to_string();
     let diff = diff["diff"].as_str().unwrap();
     assert!(diff.contains("+Prefer the smallest change"), "{diff}");
     assert!(
@@ -1681,17 +2992,54 @@ async fn try_several_ways() {
         "your tree is untouched until you keep one"
     );
 
+    let second =
+        Path::new(group["attempts"][1]["worktree"].as_str().unwrap()).join("fake-output.txt");
+    let reviewed = std::fs::read_to_string(&second).unwrap();
+    std::fs::write(&second, reviewed.replace("smallest", "unseen")).unwrap();
+    for payload in [json!({}), json!({"revision":revision})] {
+        let (st, _) = h
+            .call(Method::POST, &format!("/api/attempts/{id}/2/keep"), payload)
+            .await;
+        assert_eq!(st, 409);
+        assert!(!project.join("fake-output.txt").exists());
+        assert!(second.is_file());
+    }
+    let changed = h.get_json(&format!("/api/attempts/{id}")).await;
+    assert_ne!(changed["attempts"][1]["revision"], revision);
+    std::fs::write(&second, reviewed).unwrap();
+
     // Keep the second one once it's done: applied to the working tree, uncommitted.
     wait_for("attempt 2 to be kept", async || {
         h.call(
             Method::POST,
             &format!("/api/attempts/{id}/2/keep"),
-            json!({}),
+            json!({"revision":revision}),
         )
         .await
         .0 == 204
     })
     .await;
+    assert_eq!(
+        std::fs::read_to_string(project.join("existing")).unwrap(),
+        "unchanged\n"
+    );
+    assert!(!project.join("created").exists());
+    assert_eq!(
+        std::fs::read_to_string(project.join("source/existing")).unwrap(),
+        "updated\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("source/created")).unwrap(),
+        "created\n"
+    );
+    assert_eq!(
+        std::fs::read(project.join("source/binary name")).unwrap(),
+        [0, 1, 2]
+    );
+    assert_eq!(
+        std::fs::read(project.join(".git/index")).unwrap(),
+        original_index
+    );
     let kept = std::fs::read_to_string(project.join("fake-output.txt")).unwrap();
     assert!(kept.contains("Prefer the smallest change"), "{kept}");
     let g = h.get_json(&format!("/api/attempts/{id}")).await;
@@ -1703,13 +3051,7 @@ async fn try_several_ways() {
             "{a}"
         );
     }
-    let branches = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&project)
-        .args(["branch", "--list", "exui/*"])
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
+    assert!(git(&["branch", "--list", "exui/*"]).is_empty());
     // Their sessions leave the sidebar (archived), since their folders are gone.
     let attempt_ids: Vec<String> = g["attempts"]
         .as_array()
@@ -1774,6 +3116,7 @@ async fn codex_quota_requires_login_and_clears_connected_tabs_on_logout() {
     h.login().await;
     let mut ws = h.ws().await;
     ws.until("hello", |v| v["type"] == "hello").await;
+    assert_eq!(h.get_json("/api/control/account").await["loggedIn"], true);
     let usage = h.get_json(path).await;
     assert_eq!(usage["rate_limits"]["primary"]["utilization"], 42);
     assert_eq!(usage, h.get_json(path).await);
@@ -1787,6 +3130,8 @@ async fn codex_quota_requires_login_and_clears_connected_tabs_on_logout() {
     );
     let cleared = ws.until("global usage", |v| v["type"] == "usage").await;
     assert_eq!(cleared["usage"]["rate_limits_available"], false);
+    assert_eq!(h.get_json("/api/control/account").await["loggedIn"], false);
+    assert_eq!(h.get_json(path).await["rate_limits_available"], false);
     assert!(cleared["usage"]["observedAt"].as_i64() > usage["observedAt"].as_i64());
     drop(ws);
     h.server.shutdown.notify_waiters();
@@ -1923,4 +3268,316 @@ async fn project_team_memory_enforces_trust_consent_and_revision() {
     assert_eq!(h.get(&path).send().await.unwrap().status(), 409);
     h.server.shutdown.notify_waiters();
     let _ = tokio::time::timeout(Duration::from_secs(30), h.server.handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_permission_pipe_failure_and_queued_denial_reach_http_and_audit() {
+    const POST: reqwest::Method = reqwest::Method::POST;
+    for broken in [false, true] {
+        let bin = tempfile::tempdir().unwrap();
+        let agy = make_executable(
+            bin.path(),
+            "only-agy",
+            include_str!("../../../tools/fake-claude/agy.py"),
+        );
+        let mut h = start_with_env(&[("EXUI_CODEX_BIN", ""), ("EXUI_AGY_BIN", &agy)]).await;
+        h.login().await;
+        if broken {
+            std::fs::write(h.project.join("broken-answer-pipe"), "").unwrap();
+        }
+        let (st,started)=h.call(POST,"/api/sessions",json!({
+            "cwd":h.project,"text":"ASK_PERMISSION","trustFolder":true,"options":{"model":"gemini-4-neon-xhigh"}
+        })).await;
+        assert_eq!(st, 200, "{started}");
+        let path = format!("/api/sessions/{}", started["sessionId"].as_str().unwrap());
+        wait_for("permission", async || {
+            h.get_json(&path).await["snapshot"]["pending"][0]["id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("agy:"))
+        })
+        .await;
+        let card = h.get_json(&path).await["snapshot"]["pending"][0].clone();
+        assert_eq!(card["allowOnce"], broken);
+        assert_eq!(card["suggestions"], json!([{"type":"agyAlways"}]));
+        let url = format!("{path}/answer");
+        let allow = json!({"inputId":card["id"],"response":{"behavior":"allow"}});
+        let (st, body) = h.call(POST, &url, allow).await;
+        if broken {
+            assert_eq!(st, 409, "{body}");
+            assert_eq!(body["error"]["code"], "cli_error");
+            assert!(body.to_string().contains("write to Antigravity"), "{body}");
+        } else {
+            assert_eq!(st, 400, "{body}");
+            let (st,_)=h.call(POST,&url,json!({"inputId":card["id"],"response":{"behavior":"allow","updatedPermissions":[{"type":"addRules"}]}})).await;
+            assert_eq!(st, 400);
+            assert_eq!(h.get_json(&path).await["snapshot"]["pending"][0], card);
+            let (st,body)=h.call(POST,&url,json!({"inputId":card["id"],"response":{"behavior":"deny","message":"Use a different folder."}})).await;
+            assert_eq!(st, 204, "{body}");
+            let prompts = h.engine.paths.home.join("agy-prompts.jsonl");
+            wait_for("queued correction", async || {
+                std::fs::read_to_string(&prompts).is_ok_and(|s| s.lines().count() == 2)
+            })
+            .await;
+            let sent: Vec<Value> = std::fs::read_to_string(prompts)
+                .unwrap()
+                .lines()
+                .map(|v| serde_json::from_str(v).unwrap())
+                .collect();
+            assert_eq!(sent[1]["text"], "Use a different folder.");
+            assert_eq!(sent[0]["pid"], sent[1]["pid"]);
+            let decision: Value =
+                serde_json::from_slice(&std::fs::read(h.project.join("decision.json")).unwrap())
+                    .unwrap();
+            assert_eq!(decision["optionId"], "no");
+        }
+        wait_for("permission settled", async || {
+            h.get_json(&path).await["snapshot"]["pending"] == json!([])
+        })
+        .await;
+        let count: i64 = h
+            .engine
+            .app_db
+            .call(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action='permission.answer'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, if broken { 0 } else { 1 });
+        h.call(POST, &format!("{path}/stop"), json!({})).await;
+        h.server.shutdown.notify_waiters();
+        h.server.handle.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_stale_answer_and_cancelled_correction_do_not_reach_the_next_request() {
+    use reqwest::Method;
+    let bin = tempfile::tempdir().unwrap();
+    let agy = make_executable(
+        bin.path(),
+        "only-agy",
+        include_str!("../../../tools/fake-claude/agy.py"),
+    );
+    let mut h = start_with_env(&[("EXUI_CODEX_BIN", ""), ("EXUI_AGY_BIN", &agy)]).await;
+    h.login().await;
+    let gate = h.project.join("hold-after-decision");
+    std::fs::write(&gate, "").unwrap();
+    let (status,started)=h.call(Method::POST,"/api/sessions",json!({
+        "cwd":h.project,"text":"ASK_PERMISSION","trustFolder":true,"options":{"model":"gemini-4-neon-xhigh"}
+    })).await;
+    assert_eq!(status, 200, "{started}");
+    let path = format!("/api/sessions/{}", started["sessionId"].as_str().unwrap());
+    let url = format!("{path}/answer");
+    let ready = async || h.get_json(&path).await["snapshot"]["pending"][0]["id"].is_string();
+    wait_for("first request", ready).await;
+    let first = h.get_json(&path).await["snapshot"]["pending"][0]["id"].clone();
+    let (st, _) = h
+        .call(
+            Method::POST,
+            &url,
+            json!({"inputId":first,"response":{"behavior":"deny","message":"Do not submit this."}}),
+        )
+        .await;
+    assert_eq!(st, 204);
+    let queued = h.get_json(&path).await["snapshot"]["queue"][0].clone();
+    assert_eq!(queued["preview"], "Do not submit this.");
+    assert_eq!(queued["state"], "queued");
+    let (st, v) = h
+        .call(
+            Method::POST,
+            &format!("{path}/control"),
+            json!({"subtype":"cancel_async_message","body":{"message_uuid":queued["uuid"]}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(h.get_json(&path).await["snapshot"]["queue"], json!([]));
+    std::fs::remove_file(gate).unwrap();
+    wait_for("completed first request", async || {
+        h.get_json(&path).await["snapshot"]["state"] == "idle"
+    })
+    .await;
+    let (st, v) = h
+        .call(
+            Method::POST,
+            &format!("{path}/messages"),
+            json!({"text":"ASK_PERMISSION"}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    wait_for("second request", ready).await;
+    let next = h.get_json(&path).await["snapshot"]["pending"][0]["id"].clone();
+    assert_ne!(next, first);
+    let (st, _) = h
+        .call(
+            Method::POST,
+            &url,
+            json!({"inputId":first,"response":{"behavior":"deny"}}),
+        )
+        .await;
+    assert_eq!(st, 409);
+    assert_eq!(
+        h.get_json(&path).await["snapshot"]["pending"][0]["id"],
+        next
+    );
+    let (st, _) = h
+        .call(
+            Method::POST,
+            &url,
+            json!({"inputId":next,"response":{"behavior":"deny"}}),
+        )
+        .await;
+    assert_eq!(st, 204);
+    wait_for("second idle", async || {
+        h.get_json(&path).await["snapshot"]["state"] == "idle"
+    })
+    .await;
+    let prompts = std::fs::read_to_string(h.engine.paths.home.join("agy-prompts.jsonl")).unwrap();
+    assert_eq!(prompts.lines().count(), 2);
+    assert!(!prompts.contains("Do not submit this."));
+    h.call(Method::POST, &format!("{path}/stop"), json!({}))
+        .await;
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_permission_barrier_protects_sends_waiting_on_a_rejected_switch() {
+    use reqwest::Method;
+    let bin = tempfile::tempdir().unwrap();
+    let agy = make_executable(
+        bin.path(),
+        "only-agy",
+        include_str!("../../../tools/fake-claude/agy.py"),
+    );
+    let mut h = start_with_env(&[("EXUI_CODEX_BIN", ""), ("EXUI_AGY_BIN", &agy)]).await;
+    h.login().await;
+    let (st,started)=h.call(Method::POST,"/api/sessions",json!({
+        "cwd":h.project,"text":"ready","trustFolder":true,"options":{"model":"gemini-4-neon-xhigh","permissionMode":"bypassPermissions"}
+    })).await;
+    assert_eq!(st, 200, "{started}");
+    let path = format!("/api/sessions/{}", started["sessionId"].as_str().unwrap());
+    wait_for("first turn complete", async || {
+        let snap = &h.get_json(&path).await["snapshot"];
+        snap["state"] == "idle" && snap["lastResult"].is_object()
+    })
+    .await;
+    assert_eq!(
+        h.get_json(&path).await["snapshot"]["permissionMode"],
+        "bypassPermissions"
+    );
+    let change = format!("{path}/control");
+    let payload = json!({"subtype":"set_permission_mode","body":{"mode":"default"}});
+    std::fs::write(h.project.join("gate-mode"), "").unwrap();
+    std::fs::write(h.project.join("deny-mode-change"), "").unwrap();
+    let blocked = async {
+        wait_for("switch underway", async || {
+            h.project.join("handshake_pending").exists()
+        })
+        .await;
+        h.call(
+            Method::POST,
+            &format!("{path}/messages"),
+            json!({"text":"ASK_PERMISSION"}),
+        )
+        .await
+    };
+    {
+        let switch = h.call(Method::POST, &change, payload.clone());
+        tokio::pin!(switch);
+        let (send, reason) = tokio::select! {
+            result = &mut switch => panic!("switch finished before release: {result:?}"),
+            result = blocked => result,
+        };
+        std::fs::write(h.project.join("continue_handshake"), "").unwrap();
+        let (st, body) = switch.await;
+        assert_eq!(st, 409, "{body}");
+        assert_eq!(send, 409, "{reason}");
+        assert!(reason.to_string().contains("permission change"));
+    }
+    let prompts = std::fs::read_to_string(h.engine.paths.home.join("agy-prompts.jsonl")).unwrap();
+    assert_eq!(prompts.lines().count(), 1);
+    assert!(!prompts.contains("ASK_PERMISSION"));
+    std::fs::remove_file(h.project.join("deny-mode-change")).unwrap();
+    let (st, body) = h.call(Method::POST, &change, payload).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(
+        h.get_json(&path).await["snapshot"]["permissionMode"],
+        "default"
+    );
+    let count: i64 = h
+        .engine
+        .app_db
+        .call(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action='session.mode'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    h.call(Method::POST, &format!("{path}/stop"), json!({}))
+        .await;
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_only_team_reaches_the_approved_workspace_and_final_review() {
+    let bin = tempfile::tempdir().unwrap();
+    let agy = make_executable(
+        bin.path(),
+        "only-agy",
+        include_str!("../../../tools/fake-claude/agy.py"),
+    );
+    let mut h = start_with_env(&[("EXUI_CODEX_BIN", ""), ("EXUI_AGY_BIN", &agy)]).await;
+    h.login().await;
+    assert_eq!(h.get_json("/api/control/models").await["models"], json!([]));
+    assert_eq!(
+        h.get_json("/api/control/agent-team").await["google"]["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (st, started) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/sessions",
+            json!({
+                "cwd":h.project,"text":"Implement and validate the example","trustFolder":true,
+                "options":{"permissionMode":"dontAsk"},
+                "team":{"lead":"neon","limit":3,"shareMentions":false,"workers":[],
+                    "workspace":{"model":"gemini-4-neon-xhigh","effort":null}}
+            }),
+        )
+        .await;
+    assert_eq!(st, 200, "{started}");
+    let path = format!("/api/sessions/{}", started["sessionId"].as_str().unwrap());
+    wait_for("team complete", async || {
+        h.get_json(&path).await["snapshot"]["team"]["finishedAt"].is_number()
+    })
+    .await;
+    let detail = h.get_json(&path).await;
+    let team = &detail["snapshot"]["team"];
+    assert_eq!(team["phase"], "complete", "{team}");
+    assert_eq!(team["agents"][0]["model"], "claude-opus-5-5-high");
+    assert_eq!(team["agents"][0]["used"], true);
+    assert_eq!(team["answer"], "Neon reviewed the workspace result");
+    assert_eq!(detail["snapshot"]["permissionMode"], "dontAsk");
+    assert!(
+        h.get_json(&format!("{path}/messages"))
+            .await
+            .to_string()
+            .contains("Neon reviewed the workspace result")
+    );
+    h.call(reqwest::Method::POST, &format!("{path}/stop"), json!({}))
+        .await;
+    h.server.shutdown.notify_waiters();
+    h.server.handle.await.unwrap().unwrap();
 }

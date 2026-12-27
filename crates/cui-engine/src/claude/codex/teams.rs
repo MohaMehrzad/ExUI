@@ -17,6 +17,7 @@ pub(super) struct Turn {
     pub(super) cancelled: bool,
     pub(super) steered: bool,
     pub(super) agy_turn: bool,
+    pub(super) solo: bool,
     job: Option<Job>,
     writer: Option<team::Writer>,
     original: Option<Value>,
@@ -24,6 +25,7 @@ pub(super) struct Turn {
     prompt: String,
     images: Vec<ImageAttachment>,
     catalog: Option<team::Catalog>,
+    pack: Option<team::memory::Pack>,
     review_input: Value,
     response: Option<Value>,
     pub(super) changes: Value,
@@ -81,25 +83,6 @@ pub(in crate::claude) async fn next_team(bridge: &mut Option<Bridge>) -> Update 
     }
 }
 
-pub(super) fn brief(run: &TeamRun) -> Option<Value> {
-    if run.options.direct_chat == Some(true)
-        || run.memory.as_ref().is_some_and(|ids| !ids.is_empty())
-        || run.options.share_changes == Some(true)
-        || run.bypass.is_some()
-        || run.phase != TeamPhase::Complete
-        || run.handoff.is_empty()
-        || ![&run.prompt, &run.plan, &run.handoff]
-            .iter()
-            .all(|s| team::memory::safe_text(s))
-    {
-        return None;
-    }
-    Some(
-        json!({"request":run.prompt,"lead":run.options.lead.model(),"plan":run.plan,
-        "answer":run.handoff}),
-    )
-}
-
 fn progress(run: &TeamRun) -> Effect {
     Effect::Team(Box::new(run.clone()))
 }
@@ -147,10 +130,7 @@ impl Bridge {
         run.client_uuid = id.clone();
         self.starting = true;
         self.stop_requested = false;
-        let previous = self
-            .previous_team
-            .clone()
-            .or_else(|| self.ledger.build_handoff_for_team(&self.cwd));
+        let previous = self.previous_team.clone();
         let job = Job::prepare(
             self.providers.clone(),
             self.db.clone(),
@@ -163,10 +143,11 @@ impl Bridge {
         );
         let out = vec![lifecycle(&id, "started"), progress(&run)];
         self.team = Some(Turn {
-            run,
             cancelled: false,
             steered: false,
             agy_turn: false,
+            solo: run.options.direct_chat == Some(true) || message["soloOrigin"] == true,
+            run,
             job: Some(job),
             writer: None,
             original: Some(message),
@@ -174,6 +155,7 @@ impl Bridge {
             prompt,
             images,
             catalog: None,
+            pack: None,
             review_input: Value::Null,
             response: None,
             changes: json!({"exits":[]}),
@@ -232,6 +214,19 @@ impl Bridge {
         }
     }
 
+    pub(in crate::claude) async fn finish_agy_for_stop(&mut self) -> Option<Vec<Effect>> {
+        if !self.agy_active {
+            return None;
+        }
+        self.cancel_team_job();
+        let events = self.agy.as_mut()?.finish_for_stop().await;
+        let mut out = Vec::new();
+        for event in events {
+            out.extend(self.agy_event(event).await);
+        }
+        Some(out)
+    }
+
     pub(in crate::claude) async fn team_exit(&mut self, stopping: bool) -> Vec<Effect> {
         let mut out = vec![];
         if let Some(rt) = self.agy.take() {
@@ -268,25 +263,6 @@ impl Bridge {
         }
     }
 
-    async fn hydrate_ledger_if_needed(&mut self) {
-        if !self.ledger.entries.is_empty() {
-            return;
-        }
-        let Some(path) = self.rollout_path.clone() else {
-            return;
-        };
-        let default_model = self.settings.model.clone();
-        if let Ok(Ok(page)) = tokio::task::spawn_blocking(move || {
-            crate::history::transcript::load_page(&path, None, 120)
-        })
-        .await
-        {
-            self.ledger
-                .hydrate_from_records(&page.records, &default_model);
-            let _ = self.ledger.save(&self.db, &self.id).await;
-        }
-    }
-
     async fn connect_agy(&mut self, model: &str) -> Result<()> {
         let bin = self
             .providers
@@ -314,7 +290,6 @@ impl Bridge {
     }
 
     async fn start_agy_workspace_turn(&mut self, out: &mut Vec<Effect>) -> Result<()> {
-        self.hydrate_ledger_if_needed().await;
         let (target_model, client_uuid, prompt, images, content, team_preamble) = {
             let t = self.team.as_mut().context("Missing active team turn")?;
             let orig = t.original.take().context("Missing original user message")?;
@@ -335,7 +310,8 @@ impl Bridge {
             )
         };
 
-        if self.agy.is_none() {
+        if self.agy.as_mut().is_none_or(|rt| rt.disconnected()) {
+            self.agy = None;
             self.connect_agy(&target_model).await?;
         }
 
@@ -357,8 +333,23 @@ impl Bridge {
 
         let turn_id = uuid::Uuid::new_v4().to_string();
         let preamble = build_preamble(&self.ledger);
-        let first_try = self
-            .agy
+        self.agy
+            .as_mut()
+            .unwrap()
+            .prepare_prompt(&target_model, &self.settings.mode)
+            .await?;
+        let t = self.team.as_mut().context("Missing active team turn")?;
+        team::authorize_workspace(
+            &self.providers,
+            &self.db,
+            &self.id,
+            &mut t.run,
+            &t.review_input,
+            t.pack.as_ref(),
+            t.writer.as_ref(),
+        )
+        .await?;
+        self.agy
             .as_mut()
             .unwrap()
             .start_prompt(
@@ -369,27 +360,7 @@ impl Bridge {
                 &prompt,
                 &images,
             )
-            .await;
-
-        if first_try.is_err() {
-            // The persistent `agy` process may have gone idle/exited between turns.
-            // Respawn cleanly once and re-evaluate continuity against the new session.
-            self.agy = None;
-            self.connect_agy(&target_model).await?;
-            let retry_preamble = build_preamble(&self.ledger);
-            self.agy
-                .as_mut()
-                .unwrap()
-                .start_prompt(
-                    turn_id.clone(),
-                    &target_model,
-                    &self.settings.mode,
-                    retry_preamble,
-                    &prompt,
-                    &images,
-                )
-                .await?;
-        }
+            .await?;
 
         self.active = Some(turn_id.clone());
         self.agy_active = true;
@@ -431,6 +402,20 @@ impl Bridge {
     pub(in crate::claude) async fn agy_event(&mut self, event: AgyEvent) -> Vec<Effect> {
         match event {
             AgyEvent::Ui(msg) => vec![Ui(msg)],
+            AgyEvent::Tools {
+                turn,
+                records,
+                edits,
+            } => {
+                let mut out = vec![];
+                if let Some(edits) = edits
+                    && let Err(e) = edits.save(&self.db, &self.id, &turn).await
+                {
+                    out.push(Error(format!("Cannot save file changes for Rewind. ExUI will retry at the end of the turn. {e}")));
+                }
+                out.extend(records.into_iter().map(Ui));
+                out
+            }
             AgyEvent::UsageUpdated(usage) => {
                 self.usage = usage;
                 if self
@@ -471,7 +456,7 @@ impl Bridge {
         }
     }
 
-    async fn on_agy_turn_completed(&mut self, outcome: AgyTurnOutcome) -> Vec<Effect> {
+    async fn on_agy_turn_completed(&mut self, mut outcome: AgyTurnOutcome) -> Vec<Effect> {
         let mut out = Vec::new();
         self.agy_active = false;
 
@@ -498,41 +483,24 @@ impl Bridge {
         if let Some(err) = &outcome.error {
             out.push(Error(err.clone()));
         }
-        if !outcome.file_change_items.is_empty()
-            && self
-                .db
-                .kv_set(
-                    &format!("team:edits:{}:{}", self.id, outcome.turn_id),
-                    &json!(outcome.file_change_items).to_string(),
-                )
-                .await
-                .is_err()
+        if let Err(e) = outcome
+            .workspace
+            .save(&self.db, &self.id, &outcome.turn_id)
+            .await
         {
-            out.push(Error(
-                "Could not save the workspace edit history. Check the project files.".into(),
-            ));
+            outcome.failed = true;
+            out.push(Error(format!("Cannot save file changes for Rewind: {e}")));
         }
 
         if t.run.options.share_changes == Some(true) {
             t.changes["exits"] = json!(outcome.command_exits);
-            if let Some(diff) = &outcome.unified_diff {
+            if let Some(diff) = outcome.workspace.patch() {
                 if diff.len() <= 64 * 1024 && team::memory::safe_text(diff) {
-                    t.changes["diff"] = Value::String(diff.clone());
+                    t.changes["diff"] = Value::String(diff.to_owned());
                 } else {
                     t.run.warnings.push("Workspace patch exceeded the sharing limit or appeared sensitive. It was withheld.".into());
                 }
             }
-        }
-
-        if let Err(e) = rewind::record(
-            &self.db,
-            &self.id,
-            &outcome.turn_id,
-            outcome.unified_diff.clone(),
-        )
-        .await
-        {
-            out.push(Error(format!("Cannot save rewind checkpoint: {e}")));
         }
 
         if let Some(msg) = &outcome.final_message {
@@ -544,6 +512,7 @@ impl Bridge {
         let stopped = outcome.stopped || t.cancelled;
         if !outcome.failed
             && !stopped
+            && !t.steered
             && self.settings.mode == "plan"
             && !outcome.answer_text.trim().is_empty()
         {
@@ -564,6 +533,7 @@ impl Bridge {
             files_changed: outcome.edits.clone(),
             commands_run: outcome.commands.clone(),
             assistant_answer: outcome.answer_text.clone(),
+            incomplete: outcome.failed || stopped,
             team_plan: (!t.run.plan.is_empty()).then(|| t.run.plan.clone()),
             team_findings: team::findings(&t.run)
                 .into_iter()
@@ -590,14 +560,6 @@ impl Bridge {
             "id": format!("msg_exui_u_{}_{}", outcome.turn_id, t.run.executor),
             "content": user_content
         })];
-        for note in &outcome.denial_notes {
-            items.push(json!({
-                "type": "message",
-                "role": "user",
-                "id": format!("msg_exui_note_{}", uuid::Uuid::new_v4()),
-                "content": [{"type": "input_text", "text": note}]
-            }));
-        }
         if let Some(msg) = &t.response {
             items.push(json!({
                 "type": "message",
@@ -614,8 +576,29 @@ impl Bridge {
         out.push(self.rpc(
             "thread/inject_items",
             json!({"threadId": self.id, "items": items}),
-            Request::WorkspaceSave(turn_stub),
+            Request::WorkspaceSave(
+                turn_stub,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            ),
         ));
+        out
+    }
+
+    pub(in crate::claude) async fn expire_workspace_save(&mut self, stop: bool) -> Vec<Effect> {
+        let key = self.requests.iter().find_map(|(key, r)| match r {
+            Request::WorkspaceSave(_, until) if stop || tokio::time::Instant::now() >= *until => {
+                Some(key.clone())
+            }
+            _ => None,
+        });
+        let Some(Request::WorkspaceSave(mut turn, _)) = key.and_then(|k| self.requests.remove(&k))
+        else {
+            return vec![];
+        };
+        turn["status"] = json!(if stop { "interrupted" } else { "failed" });
+        turn["error"] = json!({"message":"Saving this Antigravity turn to Codex was not confirmed. Check the conversation and files before retrying."});
+        let mut out = vec![];
+        self.complete_agy_saved(&turn, &mut out).await;
         out
     }
 
@@ -643,7 +626,7 @@ impl Bridge {
             let followup = self.team.as_ref().map(|t| t.run.options.direct_followup());
             self.pending.insert(
                 key.clone(),
-                json!({"method":"plan","toolId":plan,"followup":followup,"planText":self.changes.get(&plan)}),
+                json!({"method":"plan","toolId":plan,"followup":followup,"planText":self.changes.get(&plan),"soloOrigin":self.team.as_ref().is_some_and(|t|t.solo)}),
             );
             out.push(Ui(json!({
                 "type": "control_request",
@@ -699,16 +682,17 @@ impl Bridge {
                         mut run,
                         input,
                         catalog,
+                        pack,
                     } = result?;
                     if catalog.is_some() {
                         t.catalog = catalog;
                     }
                     let mut use_agy = false;
                     if t.original.is_some() {
-                        // Only multi-agent Team turns hold a directory-tree writer lease and
-                        // team recovery marker. Solo direct chats (Antigravity or Astra)
-                        // run freely alongside other sessions just like solo Codex chats.
-                        if run.bypass.is_none() {
+                        t.pack = pack.map(|p| *p);
+                        // A team still owns its workspace when it skips advisors.
+                        // The private flag comes from the originating solo plan.
+                        if !t.solo {
                             t.writer = Some(team::Writer::acquire(
                                 &self.cwd,
                                 &self.settings.roots,
@@ -717,22 +701,15 @@ impl Bridge {
                             if team::interrupted(&self.db, &self.id).await? {
                                 run.warnings.push("An earlier team turn was interrupted. Its work was not replayed. Check the native transcript for any changes.".into());
                             }
-                            team::begin_workspace(&self.db, &self.id).await?;
-                        }
-                        self.providers.check_workspace().await?;
-                        if run.memory.is_some() {
-                            let pack = team::memory::pack(&self.db, &self.cwd, &t.prompt).await?;
-                            ensure!(
-                                pack.data == input["projectMemory"],
-                                "Project sharing changed before the workspace could start."
-                            );
-                            pack.recheck().await?;
                         }
                         use_agy = run
                             .options
                             .workspace
                             .as_ref()
                             .is_some_and(team::WorkspaceExecutor::is_antigravity);
+                        if !use_agy {
+                            team::authorize_workspace(&self.providers,&self.db,&self.id,&mut run,&input,t.pack.as_ref(),t.writer.as_ref()).await?;
+                        }
                     }
                     Ok::<_, anyhow::Error>((run, input, use_agy))
                 }
@@ -832,14 +809,7 @@ impl Bridge {
         {
             self.starting = true;
             t.run.phase = TeamPhase::Reviewing;
-            let mut checkpoint = t.run.clone();
-            checkpoint.finish(TeamPhase::Partial);
-            checkpoint.warnings.push("The native response was saved before final review. If the process stopped, its actions were not replayed.".into());
-            if team::save(&self.db, &self.id, &checkpoint).await.is_err() {
-                t.run
-                    .warnings
-                    .push("The recovery checkpoint could not be saved.".into());
-            }
+            team::checkpoint_review(&self.db, &self.id, &mut t.run).await;
             t.job = Some(Job::review(
                 self.providers.clone(),
                 t.run.clone(),
@@ -851,6 +821,7 @@ impl Bridge {
                     models: self.models.clone(),
                     changes: t.changes.take(),
                     catalog: t.catalog.take(),
+                    pack: t.pack.take(),
                     images: t.images.clone(),
                 },
             ));
@@ -893,20 +864,9 @@ impl Bridge {
             out.push(lifecycle(&t.run.client_uuid, "cancelled"));
         }
         if !t.steered
-            && phase == TeamPhase::Complete
-            && t.run.bypass.is_none()
-            && t.run.memory.is_none()
-            && t.run.options.share_changes != Some(true)
             && let Some(msg) = &t.response
         {
-            let answer = if t.run.answer.is_empty() {
-                plain(msg)
-            } else {
-                t.run.answer.clone()
-            };
-            if team::memory::safe_text(&answer) && team::memory::safe_text(&plain(msg)) {
-                t.run.handoff = team::clipped(&answer, 8000);
-            }
+            t.run.capture_brief(&plain(msg));
         }
         match team::save(&self.db, &self.id, &t.run).await {
             Ok(saved) => t.run = saved,
@@ -916,7 +876,7 @@ impl Bridge {
             msg["team"] = json!(t.run);
             out.push(Ui(msg));
         }
-        self.previous_team = brief(&t.run);
+        self.previous_team = t.run.brief();
         out.push(progress(&t.run));
         out.push(Ui(json!({"type":"result","subtype":match phase{
             TeamPhase::Stopped=>"interrupted",TeamPhase::Failed=>"error",TeamPhase::Partial=>"partial",_=>"success"},

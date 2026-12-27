@@ -2,6 +2,6 @@
 
 export type Check = { id: string, ok: boolean, title: string, detail: string, 
 /**
- * What the UI offers to fix it: login | install | privacy | reload-env | tailscale
+ * What the UI offers to fix it: login | agy-login | install | privacy | reload-env | tailscale
  */
 fix: string | null, };

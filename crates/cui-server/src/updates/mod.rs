@@ -2,7 +2,7 @@
 //! Network checks never run inside an HTTP request or block normal chat traffic.
 mod feed;
 mod supervisor;
-pub use supervisor::supervise;
+pub use supervisor::{recover_interrupted, supervise};
 
 use std::fs;
 use std::io::Write;
@@ -26,6 +26,7 @@ use crate::state::AppState;
 
 const PUBLIC_KEY: &[u8; 32] = include_bytes!("release.pub");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const DEFER_CHECK: &str = "EXUI_UPDATE_PREPARE_FAILED";
 const CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 const POLL: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_secs(10);
@@ -180,13 +181,6 @@ impl Updates {
             Err(e) => return Err(e),
         };
         let v = &release.version;
-        if install.failed.as_ref() == Some(v) {
-            self.status().set(
-                Phase::RolledBack,
-                Some("This release failed its startup checks. ExUI will wait for a newer release."),
-            );
-            return Ok(());
-        }
         if version(v)? <= version(CURRENT)? {
             let mut state = self.status();
             if version(v)? < version(CURRENT)? {
@@ -202,6 +196,13 @@ impl Updates {
             } else {
                 state.set(Phase::Current, None);
             }
+            return Ok(());
+        }
+        if install.quarantined(v) {
+            self.status().set(
+                Phase::RolledBack,
+                Some("This release failed its startup checks. ExUI will wait for a newer release."),
+            );
             return Ok(());
         }
         if self.status().enabled {
@@ -257,15 +258,32 @@ impl Updates {
         self.restarting
             .store(true, std::sync::atomic::Ordering::Release);
         guard.commit();
-        app.shutdown.notify_one();
+        app.shutdown.notify_waiters();
         Ok(())
     }
 
     async fn run(&self, app: &AppState) {
-        let mut next = Instant::now();
+        // A preflight error (e.g. out of disk space) must not cause a
+        // restart loop. A manual check or a changed feed can still retry now.
+        let defer = std::env::var_os(DEFER_CHECK).is_some();
+        let mut next = Instant::now()
+            + if defer {
+                CHECK_INTERVAL
+            } else {
+                Duration::ZERO
+            };
+        if defer {
+            let mut state = self.status();
+            if state.enabled && state.status == Phase::Idle {
+                state.set(Phase::Failed,Some("Couldn’t prepare the update. Check free space and try again. ExUI will also retry automatically."));
+            }
+        }
         let mut modified = self.feed_time();
         let mut quiet = None;
         loop {
+            if app.shutdown.started() {
+                return;
+            }
             let observed = self.feed_time();
             let check = {
                 let mut state = self.status();
@@ -305,6 +323,7 @@ impl Updates {
                 return;
             }
             tokio::select! {
+                _ = app.shutdown.notified() => return,
                 _ = self.wake.notified() => {},
                 _ = tokio::time::sleep(POLL) => {},
             }
@@ -335,7 +354,7 @@ pub(crate) fn start(app: AppState, trial: bool) -> Result<()> {
                 let _ = tx.send(());
                 let _ = pipe.read_exact(&mut byte);
             }
-            shutdown.notify_one();
+            shutdown.notify_waiters();
         })?;
     tokio::spawn(async move {
         if rx.await.is_ok() {

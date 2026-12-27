@@ -1,9 +1,13 @@
 "use client";
 
-import { useStoredValue } from "@/lib/client-values";
-import { DISPLAY_PREFS, displayPref, type DisplayPref, type DisplayPrefValue } from "@/lib/display-prefs";
+import { useSyncExternalStore } from "react";
+import { DISPLAY_PREFS, readDisplayPref, type DisplayPref, type DisplayPrefValue } from "@/lib/display-prefs";
 
-/** The current value of a display preference; re-renders when it changes in this or another tab. */
+function subscribe(update: () => void) {
+  window.addEventListener("exui-storage", update);
+  return () => window.removeEventListener("exui-storage", update);
+}
+
 export function useDisplayPref<P extends DisplayPref>(pref: P): DisplayPrefValue<P> {
-  return displayPref(pref, useStoredValue(DISPLAY_PREFS[pref].key));
+  return useSyncExternalStore(subscribe, () => readDisplayPref(pref), () => DISPLAY_PREFS[pref].fallback);
 }

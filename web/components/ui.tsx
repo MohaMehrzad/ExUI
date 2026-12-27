@@ -1,5 +1,7 @@
 "use client";
 
+import { rememberOpener, restoreDialogFocus } from "@/lib/dialog-focus";
+
 // Small, consistent primitives. Every interactive element has a visible focus state, a label,
 // and a pressed/disabled state.
 
@@ -7,6 +9,7 @@ import clsx from "clsx";
 import { Dialog as RDialog, DropdownMenu, Tooltip as RTooltip } from "radix-ui";
 import { Check, Loader2, X } from "lucide-react";
 import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { ButtonGlass, PopupGlass } from "@/components/glass";
 import type { RunState } from "@/lib/types";
 
 type Variant = "primary" | "secondary" | "ghost" | "danger";
@@ -16,13 +19,18 @@ export const Button = forwardRef<
   HTMLButtonElement,
   ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: Size; loading?: boolean }
 >(function Button({ variant = "secondary", size = "md", loading, className, children, disabled, ...rest }, ref) {
+  const glass = variant !== "ghost" && size === "md" && !disabled && !loading;
   return (
     <button
       ref={ref}
+      data-glass-host={glass ? "" : undefined}
+      data-size={size}
+      data-variant={variant}
+      aria-busy={loading || undefined}
       disabled={disabled || loading}
       className={clsx(
-        "inline-flex select-none items-center justify-center gap-1.5 rounded-control font-medium transition-[background,color,box-shadow,opacity] duration-150 disabled:opacity-50",
-        size === "sm" ? "h-7 px-2.5 text-[13px]" : "h-9 px-3.5 text-sm",
+        "action inline-flex select-none items-center justify-center gap-1.5 font-semibold disabled:opacity-50",
+        size === "sm" ? "text-[.8125rem]" : "text-sm",
         // Primary is ink on the field: the one solid, high-contrast action in view.
         variant === "primary" && "bg-fg text-field hover:opacity-90 active:opacity-80",
         variant === "secondary" && "glass-raised border border-edge text-fg hover:bg-float active:bg-press",
@@ -33,6 +41,7 @@ export const Button = forwardRef<
       )}
       {...rest}
     >
+      {glass && <ButtonGlass tinted={variant !== "secondary"} pull={false} />}
       {loading && <Loader2 className="size-3.5 animate-spin" aria-hidden />}
       {children}
     </button>
@@ -49,9 +58,9 @@ export const IconButton = forwardRef<
       aria-label={label}
       title={label}
       className={clsx(
-        "inline-flex shrink-0 items-center justify-center rounded-control text-fg-muted transition-colors duration-150 hover:bg-hover hover:text-fg active:bg-press disabled:opacity-40",
+        "tap icon-button inline-flex shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover hover:text-fg active:bg-press disabled:opacity-40",
         // Bigger targets for fingers.
-        size === "sm" ? "size-7 pointer-coarse:size-9" : "size-8 pointer-coarse:size-10",
+        size === "sm" ? "size-8" : "size-9",
         active && "bg-hover text-fg",
         className,
       )}
@@ -70,8 +79,8 @@ export function Kbd({ children, className }: { children: ReactNode; className?: 
   );
 }
 
-export function Spinner({ className }: { className?: string }) {
-  return <Loader2 className={clsx("size-4 animate-spin text-fg-faint", className)} aria-label="Loading" />;
+export function Spinner({ className, label = "Loading" }: { className?: string; label?: string }) {
+  return <Loader2 className={clsx("size-4 animate-spin text-fg-faint", className)} aria-label={label} />;
 }
 
 /** Status dot; colour is never the only signal (pair with text or an aria-label). */
@@ -95,7 +104,7 @@ export function Tooltip({ content, children, side = "top" }: { content: ReactNod
     <RTooltip.Root delayDuration={350}>
       <RTooltip.Trigger asChild>{children}</RTooltip.Trigger>
       <RTooltip.Portal>
-        <RTooltip.Content side={side} sideOffset={6} className="z-50 rounded-md bg-fg px-2 py-1 text-xs text-field shadow-float">
+        <RTooltip.Content side={side} sideOffset={6} collisionPadding={8} className="z-50 max-w-[min(21rem,calc(100vw-1rem))] rounded-xl bg-fg px-3 py-1.5 text-xs wrap-anywhere text-field shadow-float">
           {content}
         </RTooltip.Content>
       </RTooltip.Portal>
@@ -109,6 +118,7 @@ export function Dialog({
   title,
   description,
   children,
+  footer,
   className,
   hideClose,
   nested,
@@ -119,6 +129,7 @@ export function Dialog({
   title: ReactNode;
   description?: ReactNode;
   children: ReactNode;
+  footer?: ReactNode;
   className?: string;
   hideClose?: boolean;
   /** Place both the scrim and the content above an existing dialog. */
@@ -132,19 +143,21 @@ export function Dialog({
       <RDialog.Portal>
         {/* A plain scrim: blurring the whole page would cost a full-screen repaint for little. */}
         <RDialog.Overlay className={clsx("fixed inset-0 bg-(--scrim) data-[state=open]:animate-in", nested ? "z-[55]" : "z-40")} />
-        <RDialog.Content
+        <RDialog.Content onCloseAutoFocus={restoreDialogFocus}
           className={clsx(
-            "glass-float fixed left-1/2 flex w-[calc(100vw-24px)] max-w-lg -translate-x-1/2 flex-col rounded-pane border border-edge outline-none animate-in",
+            "glass-float glass-sheet fixed left-1/2 flex w-[calc(100vw-24px)] max-w-lg -translate-x-1/2 flex-col rounded-pane border border-edge outline-none animate-in",
             nested ? "z-[56]" : "z-50",
+            footer && "dialog-with-actions",
             size === "fill" ? "top-(--dialog-inset) h-(--dialog-fill-h)" : "top-(--dialog-top) max-h-(--dialog-max-h)",
             className,
           )}
         >
-          <div className="flex items-start justify-between gap-4 px-5 pb-2 pt-4">
+          {size === "auto" && <PopupGlass />}
+          <div className="flex shrink-0 items-start justify-between gap-3 px-5 pb-3 pt-5 short:py-2.5">
             <div className="min-w-0">
-              <RDialog.Title className="text-[15px] font-semibold tracking-[-0.005em]">{title}</RDialog.Title>
+              <RDialog.Title className="text-[1.125rem] font-semibold tracking-[-0.032em] wrap-anywhere">{title}</RDialog.Title>
               {description ? (
-                <RDialog.Description className="mt-1 text-[13px] leading-relaxed text-fg-muted">{description}</RDialog.Description>
+                <RDialog.Description className="mt-1 text-[.84rem] leading-relaxed wrap-anywhere text-fg-muted">{description}</RDialog.Description>
               ) : (
                 <RDialog.Description className="sr-only">{typeof title === "string" ? title : "Dialog"}</RDialog.Description>
               )}
@@ -157,11 +170,35 @@ export function Dialog({
               </RDialog.Close>
             )}
           </div>
-          <div className={clsx("min-h-0 flex-1 px-5 pb-5", size === "fill" ? "flex flex-col" : "overflow-y-auto")}>{children}</div>
+          <div className={clsx("dialog-body min-h-0 flex-1 px-5 pb-5", size === "fill" ? "flex flex-col" : "overflow-y-auto")}>{children}</div>
+          {footer && <div className="shrink-0 border-t border-edge px-5 py-3.5">{footer}</div>}
         </RDialog.Content>
       </RDialog.Portal>
     </RDialog.Root>
   );
+}
+
+// Radix moves a modal menu into a portal and marks its background aria-hidden.
+// Match that boundary for keyboard navigation until the portal unmounts.
+function isolateMenu(menu: HTMLDivElement | null) {
+  if (!menu) return;
+  // Pointer activation opens a Radix menu without necessarily focusing the
+  // trigger. Remember it in case one of the items opens a dialog.
+  const trigger = document.getElementById(menu.getAttribute("aria-labelledby") ?? "");
+  if (trigger) rememberOpener(trigger);
+  const background: HTMLElement[] = [];
+  const frame = requestAnimationFrame(() => {
+    if (!menu.isConnected) return;
+    for (const el of document.querySelectorAll<HTMLElement>('[data-aria-hidden="true"][aria-hidden="true"]:not([inert])')) {
+      if (el.contains(menu) || el.hasAttribute("data-radix-focus-guard")) continue;
+      el.inert = true;
+      background.push(el);
+    }
+  });
+  return () => {
+    cancelAnimationFrame(frame);
+    for (const el of background) el.inert = false;
+  };
 }
 
 export const Menu = {
@@ -171,10 +208,18 @@ export const Menu = {
     return (
       <DropdownMenu.Portal>
         <DropdownMenu.Content
+          ref={isolateMenu}
+          onCloseAutoFocus={(event) => {
+            // Radix schedules this after unmount. Don't steal focus from a new
+            // dialog or a field the user has already returned to.
+            if (document.activeElement && document.activeElement !== document.body) event.preventDefault();
+          }}
           align={align}
-          sideOffset={6}
-          className={clsx("glass-float z-50 min-w-48 rounded-well border border-edge p-1 text-[13px] outline-none animate-in", className)}
+          sideOffset={7}
+          collisionPadding={8}
+          className={clsx("glass-float relative isolate z-50 max-h-(--radix-dropdown-menu-content-available-height) min-w-48 max-w-(--radix-dropdown-menu-content-available-width) overflow-y-auto overscroll-contain rounded-well border border-edge p-1.5 text-[.84rem] outline-none animate-in", className)}
         >
+          <PopupGlass />
           {children}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
@@ -200,13 +245,13 @@ export const Menu = {
         disabled={disabled}
         onSelect={onSelect}
         className={clsx(
-          "flex h-8 cursor-default select-none items-center gap-2 rounded-control px-2 outline-none pointer-coarse:h-10 data-[disabled]:opacity-40 data-[highlighted]:bg-hover",
+          "flex min-h-9 cursor-pointer select-none items-center gap-2.5 rounded-control px-2.5 py-1.5 outline-none pointer-coarse:min-h-11 data-[disabled]:opacity-40 data-[highlighted]:bg-hover",
           danger ? "text-danger" : "text-fg",
         )}
       >
-        {icon && <span className="flex size-4 items-center justify-center text-fg-muted [&>svg]:size-4">{icon}</span>}
-        <span className="flex-1">{children}</span>
-        {hint && <span className="text-xs text-fg-faint">{hint}</span>}
+        {icon && <span className="flex size-4 shrink-0 items-center justify-center text-fg-muted [&>svg]:size-4">{icon}</span>}
+        <span className="min-w-0 flex-1 wrap-anywhere">{children}</span>
+        {hint && <span className="shrink-0 text-xs text-fg-faint">{hint === "✓" ? <Check className="size-4 text-accent" aria-label="Selected" /> : hint}</span>}
       </DropdownMenu.Item>
     );
   },
@@ -219,14 +264,14 @@ export const Menu = {
     return (
       <DropdownMenu.RadioItem
         value={value}
-        className="flex h-8 cursor-default select-none items-center gap-2 rounded-control px-2 text-fg outline-none pointer-coarse:h-10 data-[highlighted]:bg-hover"
+        className="flex min-h-9 cursor-pointer select-none items-center gap-2 rounded-control px-2 py-1.5 text-fg outline-none pointer-coarse:min-h-11 data-[highlighted]:bg-hover"
       >
         <span className="flex size-4 items-center justify-center text-accent">
           <DropdownMenu.ItemIndicator>
             <Check className="size-3.5" aria-hidden />
           </DropdownMenu.ItemIndicator>
         </span>
-        <span className="flex-1">{children}</span>
+        <span className="min-w-0 flex-1 wrap-anywhere">{children}</span>
       </DropdownMenu.RadioItem>
     );
   },

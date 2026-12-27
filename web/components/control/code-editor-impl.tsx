@@ -9,7 +9,7 @@ import { markdown } from "@codemirror/lang-markdown";
 import { yaml } from "@codemirror/lang-yaml";
 import { bracketMatching, HighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { linter, lintGutter } from "@codemirror/lint";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, Transaction, type Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers, placeholder as cmPlaceholder } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
@@ -107,7 +107,7 @@ export default function CodeEditorImpl({ value, onChange, language, readOnly, ar
         readOnlyCompartment.current.of([EditorState.readOnly.of(!!readOnly), EditorView.editable.of(!readOnly)]),
         placeholder ? cmPlaceholder(placeholder) : [],
         EditorView.updateListener.of((u) => {
-          if (u.docChanged) callbacks.current.onChange?.(u.state.doc.toString());
+          if (u.transactions.some((tr) => tr.docChanged && !tr.annotation(Transaction.remote))) callbacks.current.onChange?.(u.state.doc.toString());
         }),
         ...languageExtensions(language),
       ],
@@ -125,7 +125,10 @@ export default function CodeEditorImpl({ value, onChange, language, readOnly, ar
   useEffect(() => {
     const v = view.current;
     if (v && v.state.doc.toString() !== value) {
-      v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: value } });
+      v.dispatch({
+        changes: { from: 0, to: v.state.doc.length, insert: value },
+        annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
+      });
     }
   }, [value]);
 

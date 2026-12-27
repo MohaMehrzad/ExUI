@@ -4,12 +4,13 @@
 // events once per animation frame, and exposes the actions the UI needs.
 
 import { useEffect } from "react";
-import { ApiError, api, qs } from "@/lib/api";
+import { ApiError, api, qs, uncertainWrite } from "@/lib/api";
 import {
   addOptimistic,
   applyEvents,
   applySnapshot,
   mergePage,
+  posted,
   removeOptimistic,
   setNotLive,
   withNotice,
@@ -22,150 +23,206 @@ import { errorMessage } from "@/lib/toast";
 import { socket } from "@/lib/ws";
 
 const PAGE = 150;
-/** Sessions with at most this many events are replayed from the start when opened. */
-const REPLAY_FROM_START_MAX = 3000;
+interface Visit {
+  reload(): Promise<void>;
+  refresh(delay?: number): void;
+  lifetime: AbortController;
+  generation: number;
+}
+
+const visits = new Map<string, Visit>();
 
 function update(id: string, fn: (s: SessionState) => SessionState) {
   useSessions.getState().update(id, fn);
 }
 
-async function loadLatest(id: string) {
-  const page = await api.get<TranscriptPage>(`/api/sessions/${id}/messages${qs({ limit: PAGE })}`);
-  update(id, (s) => mergePage(s, page, false));
-}
-
-const refetchTimers = new Map<string, ReturnType<typeof setTimeout>>();
-/** The CLI writes its transcript shortly after streaming; reconcile once things settle. */
-function scheduleRefetch(id: string, delay = 400) {
-  clearTimeout(refetchTimers.get(id));
-  refetchTimers.set(
-    id,
-    setTimeout(() => {
-      refetchTimers.delete(id);
-      loadLatest(id).catch(() => {});
-    }, delay),
-  );
-}
-
 export function useSessionController(id: string | null) {
   useEffect(() => {
     if (!id) return;
-    let cancelled = false;
+    let request: AbortController | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | null = null;
+    let pendingRefresh = false;
     let queue: SeqEvent[] = [];
     let frame = 0;
+    const lifetime = new AbortController();
+    const current = () => visits.get(id) === visit && !lifetime.signal.aborted;
+
+    const refresh = (delay = 400) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!current()) return;
+        if (request) pendingRefresh = true;
+        else void read(!!getSession(id).error);
+      }, delay);
+    };
+
     const flush = () => {
       frame = 0;
       const events = queue;
       queue = [];
+      if (!current()) return;
       update(id, (s) => applyEvents(s, events));
-      if (events.some(({ event }) => event.type === "turn_result" || event.type === "exited")) scheduleRefetch(id);
+      if (events.some(({ event }) => event.type === "turn_result" || event.type === "exited")) refresh();
     };
-
-    // Apply older events before an authoritative snapshot or disconnect.
     const flushPending = () => {
       if (frame) cancelAnimationFrame(frame);
       if (queue.length) flush();
       frame = 0;
     };
 
-    const subscribe = (since: number | null, epoch: number | null) =>
-      socket.subscribe(
-        id,
-        {
-          onEvent: (seq, event, epoch) => {
-            queue.push({ epoch, seq, event });
-            if (!frame) frame = requestAnimationFrame(flush);
-          },
-          // A snapshot instead of a replay means events were missed (the tab slept, the socket
-          // dropped, Codex restarted): the finished messages are in the transcript, so reload it.
-          onSnapshot: (snap) => {
-            flushPending();
-            update(id, (s) => applySnapshot(s, snap));
-            if (isLoaded(id)) scheduleRefetch(id, 0);
-          },
-          onNotLive: () => {
-            flushPending();
-            update(id, setNotLive);
-            if (isLoaded(id)) scheduleRefetch(id, 0);
-          },
+    const attach = (detail?: SessionDetail) => {
+      const generation = visit.generation;
+      const active = () => current() && visit.generation === generation;
+      const snap = detail?.snapshot;
+      unsubscribe = socket.subscribe(id, {
+        onEvent: (seq, event, epoch) => {
+          if (!active()) return;
+          queue.push({ epoch, seq, event });
+          if (!frame) frame = requestAnimationFrame(flush);
         },
-        since,
-        epoch,
-      );
+        onSnapshot: (snapshot) => {
+          if (!active()) return;
+          flushPending();
+          update(id, (s) => applySnapshot(s, snapshot));
+          if (!getSession(id).error) refresh(0);
+        },
+        onNotLive: () => {
+          if (!active()) return;
+          flushPending();
+          const wasLive = getSession(id).live;
+          update(id, setNotLive);
+          if (wasLive && !getSession(id).error) refresh(0);
+        },
+      }, snap?.lastSeq ?? null, snap?.startedAt ?? null);
+    };
 
-    // Live tail: a session Codex runs elsewhere (your terminal) isn't streamed to this page,
-    // but its transcript file changes; the index says so and the page reloads the latest messages.
+    // Guard all writes, including failures and subscriptions. A transport
+    // may complete an earlier request even after its AbortSignal fired.
+    const read = async (full: boolean) => {
+      if (!current()) return;
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
+      const active = () => current() && request === controller;
+      let detail: SessionDetail | undefined;
+      if (full) {
+        flushPending();
+        unsubscribe?.();
+        unsubscribe = null;
+        visit.generation++;
+        clearTimeout(timer);
+      }
+      try {
+        if (full) {
+          detail = await api.get<SessionDetail>(`/api/sessions/${id}`, controller.signal);
+          if (!active()) return;
+          const fresh = detail;
+          update(id, (s) => {
+            const next = fresh.snapshot ? applySnapshot(s, fresh.snapshot) : setNotLive(s);
+            return { ...next, title: fresh.summary?.title ?? next.title };
+          });
+        }
+        const messages = `/api/sessions/${id}/messages`;
+        let page = await api.get<TranscriptPage>(messages + qs({ limit: PAGE }), controller.signal);
+        if (!active()) return;
+        // A long running turn can fill the latest page. Read back to a known
+        // persisted ID before retaining earlier pages. The number of
+        // potentially missing records is bounded by the observed live tail.
+        const cached = getSession(id);
+        const first = page.cursor ? cached.order.indexOf(page.cursor) : -1;
+        const lastSaved = cached.order.findLastIndex((key) => cached.persisted.has(key));
+        if (lastSaved >= 0 && first > lastSaved && page.hasMore) {
+          let remaining = first - lastSaved;
+          const pages: TranscriptPage[] = [page];
+          while (remaining > 0 && page.hasMore && page.cursor && !cached.persisted.has(page.cursor)) {
+            const before: string = page.cursor;
+            const earlier: TranscriptPage = await api.get<TranscriptPage>(messages + qs({ before, limit: Math.min(1000, Math.max(PAGE, remaining)) }), controller.signal);
+            if (!active()) return;
+            if (earlier.cursorReset) {
+              pages.length = 0;
+              pages.push(earlier);
+              break;
+            }
+            if (!earlier.records.length || earlier.cursor === before) break;
+            pages.push(earlier);
+            remaining -= earlier.records.length;
+            page = earlier;
+          }
+          const latest = pages[0]!;
+          const oldest = pages[pages.length - 1]!;
+          page = { ...latest, hasMore: oldest.hasMore, cursor: oldest.cursor,
+            records: pages.reverse().flatMap((p) => p.records) };
+        }
+        update(id, (s) => mergePage(s, page, false));
+      } catch (e) {
+        if (active()) update(id, (s) => ({ ...s, loaded: true, error: errorMessage(e) }));
+      } finally {
+        if (active()) {
+          request = null;
+          if (full) attach(detail);
+          if (pendingRefresh) {
+            pendingRefresh = false;
+            refresh(0);
+          }
+        }
+      }
+    };
+
+    const visit: Visit = { lifetime, generation: 0, reload: () => read(true), refresh };
+    visits.set(id, visit);
     const onChanged = (ids: string[]) => {
-      // An empty list means "something changed" (the periodic reconcile): check this one too.
-      if (ids.length > 0 && !ids.includes(id)) return;
+      if (ids.length && !ids.includes(id)) return;
       const s = getSession(id);
-      if (!s.live && s.loaded && !s.error) scheduleRefetch(id, 0);
+      if (s.error || !s.live || s.runState === "idle") refresh(0);
+    };
+    const onReconnect = () => {
+      const s = getSession(id);
+      if (s.error || (!s.live && s.loaded)) refresh(0);
     };
     socket.changedListeners.add(onChanged);
-
-    let unsubscribe: (() => void) | null = null;
-    (async () => {
-      try {
-        const detail = await loadDetail(id);
-        if (cancelled) return;
-        await loadLatest(id);
-        if (cancelled) return;
-        // Replay a young session from its first event (cheap, and covers the first prompt and
-        // output that happened before this page loaded); attach long sessions at the snapshot.
-        // Events this view already applied are skipped (`applyEvents`).
-        const snap = detail.snapshot;
-        if (!snap) unsubscribe = subscribe(null, null);
-        else if (snap.lastSeq <= REPLAY_FROM_START_MAX) unsubscribe = subscribe(0, null);
-        else unsubscribe = subscribe(snap.lastSeq, snap.startedAt);
-      } catch (e) {
-        if (cancelled) return;
-        update(id, (s) => ({ ...s, loaded: true, error: errorMessage(e) }));
-        unsubscribe = subscribe(null, null);
-      }
-    })();
+    socket.helloListeners.add(onReconnect);
+    void visit.reload();
     return () => {
-      cancelled = true;
+      lifetime.abort();
+      request?.abort();
+      if (visits.get(id) === visit) visits.delete(id);
+      clearTimeout(timer);
       if (frame) cancelAnimationFrame(frame);
       socket.changedListeners.delete(onChanged);
+      socket.helloListeners.delete(onReconnect);
       unsubscribe?.();
     };
   }, [id]);
 }
 
-/** The first load worked: later resyncs can top it up (before that, the first load covers them). */
-function isLoaded(id: string): boolean {
-  const s = getSession(id);
-  return s.loaded && !s.error;
-}
-
-async function loadDetail(id: string) {
-  const detail = await api.get<SessionDetail>(`/api/sessions/${id}`);
-  update(id, (s) => {
-    let next: SessionState = { ...s, title: detail.summary?.title ?? detail.snapshot?.title ?? s.title };
-    if (detail.snapshot) next = applySnapshot(next, detail.snapshot);
-    return next;
-  });
-  return detail;
-}
-
-/** Loads a session again after its first load failed (the transcript's Retry button). */
 export async function retryLoad(id: string) {
-  update(id, (s) => ({ ...s, error: null, loaded: false }));
-  try {
-    await loadDetail(id);
-    await loadLatest(id);
-    // It may have become live meanwhile: attach from its first event (already-applied ones are skipped).
-    socket.resubscribe(id);
-  } catch (e) {
-    update(id, (s) => ({ ...s, loaded: true, error: errorMessage(e) }));
-  }
+  await visits.get(id)?.reload();
 }
 
-export async function loadOlder(id: string) {
-  const s = getSession(id);
-  if (!s.hasMore || !s.cursor) return;
-  const page = await api.get<TranscriptPage>(`/api/sessions/${id}/messages${qs({ before: s.cursor, limit: PAGE })}`);
-  update(id, (st) => mergePage(st, page, true));
+/** True only when this visit advanced its cursor. A bulk load must stop otherwise. */
+export async function loadOlder(id: string, signal?: AbortSignal): Promise<boolean> {
+  const { hasMore, cursor } = getSession(id);
+  const owner = visits.get(id);
+  if (!owner || !hasMore || !cursor || signal?.aborted) return false;
+  const generation = owner.generation;
+  const active = () => !signal?.aborted && visits.get(id) === owner && generation === owner.generation && getSession(id).cursor === cursor && getSession(id).hasMore;
+  const lifetime = owner.lifetime.signal;
+  const cancel = signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, lifetime]) : lifetime;
+  try {
+    const page = await api.get<TranscriptPage>(`/api/sessions/${id}/messages${qs({ before: cursor, limit: PAGE })}`, cancel);
+    if (!active()) return false;
+    if (page.cursorReset) {
+      update(id, (s) => mergePage(s, page, false));
+      await owner.reload();
+      return false;
+    }
+    update(id, (s) => mergePage(s, page, true));
+    return page.cursor !== cursor;
+  } catch (error) {
+    if (active()) throw error;
+    return false;
+  }
 }
 
 export interface Outgoing {
@@ -184,7 +241,7 @@ export async function sendMessage(id: string, msg: Outgoing, opts: { now?: boole
   const uuid = crypto.randomUUID();
   const s = getSession(id);
   const busy = s.runState === "running" || s.runState === "awaiting_input";
-  if (!busy) update(id, (st) => addOptimistic(st, uuid, msg.text, msg.images.map((i) => ({ mediaType: i.mediaType, data: i.data }))));
+  update(id, (st) => addOptimistic(st, uuid, msg.text, msg.images, busy ? "queued" : "posting"));
   try {
     await api.post<StartedSession>(`/api/sessions/${id}/messages`, {
       text: msg.text,
@@ -195,8 +252,16 @@ export async function sendMessage(id: string, msg: Outgoing, opts: { now?: boole
       team: opts.team,
       trustFolder: opts.trustFolder ?? false,
     });
-    if (!s.live) socket.resubscribe(id);
+    update(id, (st) => posted(st, uuid));
+    if (!getSession(id).live) socket.resubscribe(id);
   } catch (e) {
+    if (uncertainWrite(e)) {
+      const failure = new Error("ExUI couldn’t confirm delivery. Check this chat and its queue before retrying.", { cause: e });
+      update(id, (st) => withNotice(removeOptimistic(st, uuid), "error", failure.message));
+      socket.resubscribe(id);
+      visits.get(id)?.refresh();
+      throw failure;
+    }
     // The trust prompt explains an untrusted folder; any other failure becomes a notice.
     update(id, (st) => (isUntrustedFolder(e) ? removeOptimistic(st, uuid) : withNotice(removeOptimistic(st, uuid), "error", errorMessage(e))));
     throw e;
@@ -206,8 +271,10 @@ export async function sendMessage(id: string, msg: Outgoing, opts: { now?: boole
 export async function answer(id: string, inputId: string, response: Record<string, unknown>, thenMode?: string) {
   try {
     await api.post(`/api/sessions/${id}/answer`, { inputId, response, thenMode: thenMode ?? null });
+    return true;
   } catch (e) {
     update(id, (st) => withNotice(st, "error", errorMessage(e)));
+    return false;
   }
 }
 
@@ -241,9 +308,9 @@ export async function setModel(id: string, model: string) {
   await control(id, "set_model", { model });
 }
 
-export async function setEffort(id: string, effort: string | null) {
+export async function setEffort(id: string, effort: string | null, model?: string) {
   if (!getSession(id).live) {
-    update(id, (st) => ({ ...st, effort }));
+    update(id, (st) => ({ ...st, model: model ?? st.model, effort }));
     return;
   }
   await control(id, "set_effort", { effort });
@@ -251,6 +318,11 @@ export async function setEffort(id: string, effort: string | null) {
 
 export async function cancelQueued(id: string, uuid: string) {
   await control(id, "cancel_async_message", { message_uuid: uuid });
+  forgetDelivery(id, uuid);
+}
+
+export function forgetDelivery(id: string, uuid: string) {
+  update(id, (s) => removeOptimistic(s, uuid));
 }
 
 export function dismiss(id: string, noticeId: number) {

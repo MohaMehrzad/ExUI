@@ -310,14 +310,13 @@ impl Graph<'_> {
     pub async fn run_with_deadline(
         &self,
         run: &mut TeamRun,
-        deadline: Option<std::time::Duration>,
+        deadline_at: Option<tokio::time::Instant>,
     ) -> Result<bool> {
         ensure!(
             run.agents.len() <= MAX_TASKS,
             "Too many planned assignments."
         );
         let schema = schema();
-        let deadline_at = deadline.map(|d| tokio::time::Instant::now() + d);
         let mut transport_retries = BTreeMap::<usize, u8>::new();
         let mut format_retries = BTreeSet::new();
         let mut consulted = BTreeSet::new();

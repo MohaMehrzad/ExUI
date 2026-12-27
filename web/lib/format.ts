@@ -4,12 +4,6 @@ export function basename(path: string | null | undefined): string {
   return parts[parts.length - 1] || "/";
 }
 
-/** `/Users/me/Projects/x` → `~/Projects/x` (home is detected from the path shape). */
-export function shortPath(path: string | null | undefined): string {
-  if (!path) return "";
-  return path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~");
-}
-
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
@@ -85,11 +79,11 @@ export const MODE_LABELS: Record<string, string> = {
 };
 
 export const MODE_HELP: Record<string, string> = {
-  default: "Write in the workspace. Ask to go beyond it.",
-  acceptEdits: "Write in the workspace. Deny escalation.",
+  default: "Edit project files. Ask before going beyond the workspace.",
+  acceptEdits: "Edit project files. Block actions that need extra permission.",
   plan: "Discuss the task and propose a plan.",
-  dontAsk: "Inspect files. Deny writes and escalation.",
-  bypassPermissions: "No sandbox or approval checks.",
+  dontAsk: "Inspect files. Block edits and requests for extra permission.",
+  bypassPermissions: "Run commands without a sandbox or approval checks.",
 };
 
 /** Shift+Tab never grants unsandboxed access. */

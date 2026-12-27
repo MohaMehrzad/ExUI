@@ -65,6 +65,7 @@ export function useControlNav() {
   const setProject = useCallback(
     (p: string | null) => {
       const next = new URLSearchParams(params.toString());
+      if (p !== (params.get("project") || null)) next.delete("item");
       if (p) next.set("project", p);
       else next.delete("project");
       router.replace(`/control?${next.toString()}`);

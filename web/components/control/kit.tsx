@@ -1,13 +1,16 @@
 "use client";
 
+import { restoreDialogFocus } from "@/lib/dialog-focus";
+
 // Control Center building blocks. Built on the app's tokens (globals.css) and primitives
 // (components/ui.tsx). Every control has a label, a visible focus state and a disabled state;
 // status colours always come with text.
 
 import clsx from "clsx";
-import { AlertDialog, Switch } from "radix-ui";
+import { AlertDialog, RadioGroup, Switch } from "radix-ui";
 import { CircleAlert, Lock, Plus, RotateCw, X } from "lucide-react";
-import { useId, useState, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
+import { useId, useRef, useState, type InputHTMLAttributes, type KeyboardEvent, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
+import { OptionGlass, SwitchLens } from "@/components/glass";
 import { Button } from "@/components/ui";
 import { errorMessage } from "@/lib/toast";
 
@@ -15,12 +18,12 @@ import { errorMessage } from "@/lib/toast";
 
 export function PageHeader({ title, description, actions }: { title: string; description?: ReactNode; actions?: ReactNode }) {
   return (
-    <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+    <div className="mb-7 flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0">
-        <h1 className="text-[24px] font-semibold tracking-[-0.015em]">{title}</h1>
-        {description && <p className="mt-1 max-w-2xl text-[13.5px] leading-relaxed text-fg-muted">{description}</p>}
+        <h1 className="text-[clamp(1.8rem,4.5cqi,2.25rem)] leading-tight font-[640] tracking-[-.045em] wrap-anywhere">{title}</h1>
+        {description && <p className="mt-2 max-w-2xl text-[.91rem] leading-relaxed wrap-anywhere text-fg-muted">{description}</p>}
       </div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div>}
     </div>
   );
 }
@@ -43,17 +46,17 @@ export function Section({
   flush?: boolean;
 }) {
   return (
-    <section className={clsx("mb-6", className)}>
+    <section className={clsx("@container/group mb-7", className)}>
       {(title || actions) && (
-        <div className="mb-2 flex items-end justify-between gap-3 px-1">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div className="min-w-0">
-            {title && <h2 className="text-[13px] font-semibold">{title}</h2>}
-            {description && <p className="mt-0.5 text-[12.5px] leading-relaxed text-fg-muted">{description}</p>}
+            {title && <h2 className="text-[1.065rem] font-semibold tracking-[-.026em] wrap-anywhere">{title}</h2>}
+            {description && <p className="mt-1 text-[.835rem] leading-relaxed wrap-anywhere text-fg-muted">{description}</p>}
           </div>
-          {actions && <div className="flex shrink-0 items-center gap-1.5">{actions}</div>}
+          {actions && <div className="flex max-w-full flex-wrap items-center gap-1.5">{actions}</div>}
         </div>
       )}
-      <div className={clsx("glass-pane overflow-hidden rounded-well border border-edge", !flush && "px-4")}>{children}</div>
+      <div className={clsx("glass-pane overflow-hidden rounded-[1.25rem] border border-edge", !flush && "px-4 @lg/group:px-5")}>{children}</div>
     </section>
   );
 }
@@ -77,21 +80,21 @@ export function Row({
   stack?: boolean;
 }) {
   return (
-    <div className={clsx("flex flex-col gap-2.5 border-b border-line py-3.5 last:border-0", !stack && "sm:flex-row sm:items-center sm:gap-6")}>
+    <div className={clsx("flex flex-col gap-3 border-b border-line py-4 last:border-0", !stack && "@min-[35rem]/group:flex-row @min-[35rem]/group:items-center @min-[35rem]/group:gap-5")}>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-1.5">
           {htmlFor ? (
-            <label htmlFor={htmlFor} className="text-[13.5px] font-medium">
+            <label htmlFor={htmlFor} className="text-sm font-semibold tracking-[-.014em] wrap-anywhere">
               {title}
             </label>
           ) : (
-            <p className="text-[13.5px] font-medium">{title}</p>
+            <p className="text-sm font-semibold tracking-[-.014em] wrap-anywhere">{title}</p>
           )}
           {source}
         </div>
-        {description && <div className="mt-0.5 text-[12.5px] leading-relaxed text-fg-muted">{description}</div>}
+        {description && <div className="mt-1 text-[.835rem] leading-relaxed wrap-anywhere text-fg-muted">{description}</div>}
       </div>
-      {children && <div className={clsx("flex min-w-0 items-center gap-2", !stack && "sm:shrink-0 sm:justify-end")}>{children}</div>}
+      {children && <div className={clsx("flex min-w-0 max-w-full flex-wrap items-center gap-2", !stack && "@min-[35rem]/group:max-w-[62%] @min-[35rem]/group:shrink-0 @min-[35rem]/group:justify-end")}>{children}</div>}
     </div>
   );
 }
@@ -119,23 +122,23 @@ export function ListRow({
       {leading && <div className="mt-0.5 flex shrink-0 items-center">{leading}</div>}
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="min-w-0 truncate text-[13.5px] font-medium">{title}</span>
+          <span className="min-w-0 truncate text-sm font-semibold">{title}</span>
           {meta}
         </div>
-        {description && <div className="mt-0.5 line-clamp-2 text-[12.5px] leading-relaxed text-fg-muted">{description}</div>}
+        {description && <div className="mt-1 line-clamp-2 text-[.815rem] leading-relaxed wrap-anywhere text-fg-muted">{description}</div>}
       </div>
     </>
   );
   return (
-    <div className={clsx("flex items-start gap-3 border-b border-edge px-4 py-3 last:border-0", selected && "bg-hover")}>
+    <div className={clsx("flex flex-wrap items-start gap-3 border-b border-edge px-4 py-3.5 last:border-0", selected && "bg-hover")}>
       {onClick ? (
-        <button type="button" onClick={onClick} className="-m-1 flex min-w-0 flex-1 items-start gap-3 rounded-lg p-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent">
+        <button type="button" onClick={onClick} className="-m-1 flex min-w-[min(11rem,100%)] flex-1 items-start gap-3 rounded-lg p-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent">
           {body}
         </button>
       ) : (
-        <div className="flex min-w-0 flex-1 items-start gap-3">{body}</div>
+        <div className="flex min-w-[min(11rem,100%)] flex-1 items-start gap-3">{body}</div>
       )}
-      {actions && <div className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>{actions}</div>}
+      {actions && <div className="flex max-w-full flex-wrap items-center gap-1" onClick={(e) => e.stopPropagation()}>{actions}</div>}
     </div>
   );
 }
@@ -238,6 +241,10 @@ export function Meter({ value, label, detail }: { value: number | null | undefin
 
 // ---------- inputs ----------
 
+// The 38 px knob moves between 2 px and 24 px on the 64 px track.
+const travel = 22;
+type SwitchPress = { id: number; start: number; initial: boolean; position: number; moved: boolean; cancelled: boolean };
+
 export function Toggle({
   checked,
   onChange,
@@ -251,6 +258,17 @@ export function Toggle({
   disabled?: boolean;
   id?: string;
 }) {
+  const [press, setPress] = useState<SwitchPress | null>(null);
+  const pending = useRef<{ initial: boolean; next: boolean | null } | null>(null);
+  // Polls may disable and re-enable a switch, or change its value, within one
+  // press. The old gesture must stay cancelled even if the original state returns.
+  if (press && !press.cancelled && (disabled || press.initial !== checked)) {
+    setPress({ ...press, cancelled: true });
+  }
+  const cancel = (id: number) => {
+    if (press?.id === id) setPress(null);
+  };
+
   return (
     <Switch.Root
       id={id}
@@ -258,13 +276,47 @@ export function Toggle({
       onCheckedChange={onChange}
       disabled={disabled}
       aria-label={label}
-      className={clsx(
-        "relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full border border-transparent transition-colors duration-150",
-        "outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-field disabled:opacity-50",
-        checked ? "bg-accent" : "bg-edge-strong",
-      )}
+      className="switch-track"
+      onPointerDown={(e) => {
+        if (disabled || e.button !== 0 || !e.isPrimary) return;
+        pending.current = null;
+        setPress({ id: e.pointerId, start: e.clientX, initial: checked, position: Number(checked), moved: false, cancelled: false });
+      }}
+      onPointerMove={(e) => {
+        if (!press || press.id !== e.pointerId || press.cancelled || disabled) return;
+        const dx = e.clientX - press.start;
+        if (!press.moved && Math.abs(dx) < 3) return;
+        if (!press.moved && e.buttons) e.currentTarget.setPointerCapture(e.pointerId);
+        const position = Math.max(0, Math.min(1, Number(press.initial) + dx / travel));
+        setPress({ ...press, moved: true, position });
+      }}
+      onPointerUp={(e) => {
+        if (press?.id !== e.pointerId) return;
+        const box = e.currentTarget.getBoundingClientRect();
+        const cancelled = press.cancelled || disabled || e.clientY < box.top || e.clientY > box.bottom;
+        if (press.moved || cancelled) {
+          const next = Number(press.initial) + (e.clientX - press.start) / travel > .5;
+          pending.current = { initial: press.initial, next: cancelled ? null : next };
+        }
+        setPress(null);
+      }}
+      onPointerLeave={(e) => { if (!e.currentTarget.hasPointerCapture(e.pointerId)) cancel(e.pointerId); }}
+      onPointerCancel={(e) => cancel(e.pointerId)}
+      onLostPointerCapture={(e) => cancel(e.pointerId)}
+      onClick={(e) => {
+        const action = pending.current;
+        pending.current = null;
+        // Radix handles taps, Space and external labels. A drag chooses a side
+        // instead of toggling a second time. Only a committed change moves the knob.
+        if (!action || !e.detail) return;
+        e.preventDefault();
+        if (!disabled && action.initial === checked && action.next !== null && checked !== action.next) onChange(action.next);
+      }}
     >
-      <Switch.Thumb className="block size-[18px] translate-x-[1px] rounded-full bg-white shadow-sm transition-transform duration-150 data-[state=checked]:translate-x-[17px]" />
+      <SwitchLens checked={checked} preview={press && !press.cancelled ? press.position : null} />
+      <span aria-hidden="true" className="switch-base">
+        <Switch.Thumb className="switch-knob" />
+      </span>
     </Switch.Root>
   );
 }
@@ -275,38 +327,70 @@ export function Segmented<T extends string>({
   onChange,
   label,
   disabled,
+  lens = false,
 }: {
   value: T | null | undefined;
   options: readonly { value: NoInfer<T>; label: ReactNode; title?: string }[];
   onChange(value: NoInfer<T>): void;
   label: string;
   disabled?: boolean;
+  /** Enable the kit’s movable lens only for static, non-user-supplied labels. */
+  lens?: boolean;
 }) {
+  const group = useRef<HTMLDivElement>(null);
+  const interactive = lens && !disabled;
+
+  // Radix defers arrow focus to a timer but selects only while the key is
+  // held. A quick keyup can otherwise leave focus and selection on different items.
+  function move(event: KeyboardEvent<HTMLButtonElement>) {
+    if (disabled || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+    const horizontal = event.key === "ArrowLeft" || event.key === "ArrowRight";
+    if (!horizontal && event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    const items = Array.from(group.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]:enabled') ?? []);
+    const index = items.indexOf(event.currentTarget);
+    if (index < 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const forward = event.key === "ArrowDown" || event.key === "ArrowRight";
+    const rtl = horizontal && getComputedStyle(event.currentTarget).direction === "rtl";
+    const next = items[(index + (forward !== rtl ? 1 : -1) + items.length) % items.length];
+    next?.focus();
+    next?.click();
+  }
+
   return (
-    <div role="radiogroup" aria-label={label} className="inline-flex max-w-full flex-wrap rounded-control border border-edge bg-hover p-0.5">
+    <RadioGroup.Root
+      ref={group}
+      data-glass-host={interactive ? "" : undefined}
+      aria-label={label}
+      className="segments"
+      value={value ?? null}
+      disabled={disabled}
+      onValueChange={(next) => {
+        const chosen = options.find((option) => option.value === next);
+        if (!chosen) return;
+        const root = group.current;
+        // A lens drag dispatches a synthetic click. Keep subsequent keyboard input on its destination.
+        if (interactive && root?.contains(document.activeElement)) {
+          const radios = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+          radios.find((radio) => radio.value === next)?.focus({ preventScroll: true });
+        }
+        onChange(chosen.value);
+      }}
+    >
+      {interactive && <OptionGlass group={group} value={value ?? null} />}
       {options.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          role="radio"
-          aria-checked={value === o.value}
-          title={o.title}
-          disabled={disabled}
-          onClick={() => onChange(o.value)}
-          className={clsx(
-            "flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50 pointer-coarse:h-9",
-            value === o.value ? "glass-raised font-medium text-fg" : "text-fg-muted hover:text-fg",
-          )}
-        >
-          {o.label}
-        </button>
+        <RadioGroup.Item key={o.value} value={o.value} title={o.title} className="segment" onKeyDown={move}>
+          {o.value === value && <span className="segment-lens" data-glass-highlight="" aria-hidden="true" />}
+          <span className="segment-title">{o.label}</span>
+        </RadioGroup.Item>
       ))}
-    </div>
+    </RadioGroup.Root>
   );
 }
 
 const fieldClass =
-  "h-9 w-full min-w-0 rounded-control border border-edge bg-surface px-3 text-[13.5px] text-fg outline-none transition-[border,box-shadow] placeholder:text-fg-faint focus:border-accent focus:ring-2 focus:ring-accent-soft disabled:opacity-60";
+  "min-h-10 w-full min-w-0 rounded-control border border-edge-strong bg-surface px-3 text-[.86rem] text-fg outline-none transition-[border,box-shadow] placeholder:text-fg-faint focus:border-accent focus:ring-2 focus:ring-accent-soft disabled:opacity-60 pointer-coarse:min-h-11 pointer-coarse:text-base";
 
 export function TextInput({ className, invalid, ...rest }: InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean }) {
   return <input {...rest} aria-invalid={invalid || undefined} className={clsx(fieldClass, invalid && "border-danger", className)} />;
@@ -412,57 +496,77 @@ export function TagInput({
 export interface KeyValue {
   key: string;
   value: string;
-  /** Value is masked and unchanged unless retyped. */
+  /** Identity is independent of a user-editable key or list position. */
+  originalKey?: string;
+  rowId?: string;
   masked?: boolean;
 }
 
-/** Environment variables / headers. Masked values show dots until revealed or retyped. */
-export function KeyValueEditor({
-  entries,
-  onChange,
-  keyPlaceholder = "NAME",
-  valuePlaceholder = "value",
-  onReveal,
-  addLabel = "Add variable",
-}: {
+interface KeyValueProps {
   entries: KeyValue[];
   onChange(entries: KeyValue[]): void;
   keyPlaceholder?: string;
   valuePlaceholder?: string;
-  onReveal?(key: string): Promise<string | null>;
+  onReveal?(key: string, entry: KeyValue): Promise<string | null>;
   addLabel?: string;
-}) {
-  const update = (i: number, patch: Partial<KeyValue>) => onChange(entries.map((e, j) => (j === i ? { ...e, ...patch } : e)));
+}
+
+function KeyValueRow({ entry, update, remove, keyPlaceholder = "NAME", valuePlaceholder = "value", onReveal }:
+  Pick<KeyValueProps, "keyPlaceholder" | "valuePlaceholder" | "onReveal"> & {
+    entry: KeyValue;
+    update(patch: Partial<KeyValue>): void;
+    remove(): void;
+  }) {
+  // Revealing is a view operation. A delayed result belongs to this
+  // exact immutable row only, and can never replace the editable array.
+  const [result, setResult] = useState<{ entry: KeyValue; value?: string; loading?: boolean; error?: string } | null>(null);
+  const reveal = result?.entry === entry ? result : null;
+  const masked = entry.masked && reveal?.value === undefined;
+  const show = async () => {
+    if (!onReveal) return;
+    setResult({ entry, loading: true });
+    try {
+      const value = await onReveal(entry.originalKey ?? entry.key, entry);
+      setResult((prior) => prior?.entry === entry ? { entry, value: value ?? undefined } : prior);
+    } catch (error) {
+      setResult((prior) => prior?.entry === entry ? { entry, error: errorMessage(error) } : prior);
+    }
+  };
+  return (
+    <>
+      <div className="flex items-center gap-1.5">
+        <TextInput aria-label="Name" value={entry.key} placeholder={keyPlaceholder} onChange={(ev) => update({
+          key: ev.target.value, ...(reveal?.value !== undefined ? { value: reveal.value, masked: false } : {}),
+        })} className="w-[40%] font-mono text-[12.5px]" />
+        <TextInput
+          aria-label={`Value of ${entry.key || "variable"}`}
+          value={masked ? "" : reveal?.value ?? entry.value}
+          placeholder={masked ? "•••••• (unchanged)" : valuePlaceholder}
+          onChange={(ev) => update({ value: ev.target.value, masked: false })}
+          className="flex-1 font-mono text-[12.5px]"
+        />
+        {masked && onReveal && <Button size="sm" variant="ghost" loading={reveal?.loading} onClick={show}>Show</Button>}
+        <button type="button" aria-label={`Remove ${entry.key || "row"}`} onClick={remove} className="rounded-md p-1.5 text-fg-faint hover:bg-hover hover:text-fg">
+          <X className="size-3.5" />
+        </button>
+      </div>
+      {reveal?.error && <p role="alert" className="text-xs text-danger">{reveal.error}</p>}
+    </>
+  );
+}
+
+/** Environment variables and headers. */
+export function KeyValueEditor({ entries, onChange, keyPlaceholder, valuePlaceholder, onReveal, addLabel = "Add variable" }: KeyValueProps) {
   return (
     <div className="space-y-1.5">
-      {entries.map((e, i) => (
-        <div key={i} className="flex items-center gap-1.5">
-          <TextInput aria-label="Name" value={e.key} placeholder={keyPlaceholder} onChange={(ev) => update(i, { key: ev.target.value })} className="w-[40%] font-mono text-[12.5px]" />
-          <TextInput
-            aria-label={`Value of ${e.key || "variable"}`}
-            value={e.masked ? "" : e.value}
-            placeholder={e.masked ? "•••••• (unchanged)" : valuePlaceholder}
-            onChange={(ev) => update(i, { value: ev.target.value, masked: false })}
-            className="flex-1 font-mono text-[12.5px]"
-          />
-          {e.masked && onReveal && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={async () => {
-                const v = await onReveal(e.key);
-                if (v !== null) update(i, { value: v, masked: false });
-              }}
-            >
-              Show
-            </Button>
-          )}
-          <button type="button" aria-label={`Remove ${e.key || "row"}`} onClick={() => onChange(entries.filter((_, j) => j !== i))} className="rounded-md p-1.5 text-fg-faint hover:bg-hover hover:text-fg">
-            <X className="size-3.5" />
-          </button>
-        </div>
+      {entries.map((entry, i) => (
+        <KeyValueRow key={entry.rowId ?? JSON.stringify(["original", entry.originalKey ?? i])}
+          entry={entry} keyPlaceholder={keyPlaceholder} valuePlaceholder={valuePlaceholder} onReveal={onReveal}
+          update={(patch) => onChange(entries.map((row) => row === entry ? { ...entry, ...patch } : row))}
+          remove={() => onChange(entries.filter((row) => row !== entry))}
+        />
       ))}
-      <Button size="sm" variant="ghost" onClick={() => onChange([...entries, { key: "", value: "" }])}>
+      <Button size="sm" variant="ghost" onClick={() => onChange([...entries, { key: "", value: "", rowId: crypto.randomUUID() }])}>
         <Plus className="size-3.5" aria-hidden /> {addLabel}
       </Button>
     </div>
@@ -548,12 +652,12 @@ export function ConfirmDialog({
     <AlertDialog.Root open={open} onOpenChange={onOpenChange}>
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="fixed inset-0 z-40 bg-(--scrim)" />
-        <AlertDialog.Content className="glass-float fixed left-1/2 top-(--dialog-top) z-50 max-h-(--dialog-max-h) w-[calc(100vw-24px)] max-w-md -translate-x-1/2 overflow-y-auto rounded-pane border border-edge p-5 outline-none animate-in">
-          <AlertDialog.Title className="text-[15px] font-semibold tracking-[-0.005em]">{title}</AlertDialog.Title>
+        <AlertDialog.Content onCloseAutoFocus={restoreDialogFocus} className="glass-float glass-sheet fixed left-1/2 top-(--dialog-top) z-50 max-h-(--dialog-max-h) w-[calc(100vw-24px)] max-w-md -translate-x-1/2 overflow-y-auto rounded-pane border border-edge p-5 outline-none animate-in">
+          <AlertDialog.Title className="text-[1.1rem] font-semibold tracking-[-.025em] wrap-anywhere">{title}</AlertDialog.Title>
           <AlertDialog.Description asChild>
             <div className="mt-1.5 text-[13px] leading-relaxed text-fg-muted">{description}</div>
           </AlertDialog.Description>
-          <div className="mt-5 flex justify-end gap-2">
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
             <AlertDialog.Cancel asChild>
               <Button variant="ghost">Cancel</Button>
             </AlertDialog.Cancel>

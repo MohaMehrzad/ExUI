@@ -41,6 +41,9 @@ pub struct SessionItem {
     pub live: Option<LiveStatus>,
     /// Running in another process (e.g. the terminal).
     pub external: bool,
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -115,7 +118,23 @@ pub async fn list(
         .filter(|(_, m)| m.archived)
         .map(|(id, _)| id.clone())
         .collect();
-    let mut summaries = s
+    let needle =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_lowercase);
+    let matching_titles = meta
+        .iter()
+        .filter(|(_, m)| {
+            needle.as_ref().is_some_and(|text| {
+                m.title
+                    .as_ref()
+                    .is_some_and(|title| title.to_lowercase().contains(text))
+            })
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let summaries = s
         .engine
         .indexer
         .list_archived(
@@ -123,31 +142,13 @@ pub async fn list(
                 cwd: q.cwd.clone(),
                 text: q.q.clone(),
                 before: q.before.clone(),
-                limit: limit + 1,
+                matching_titles,
+                limit,
             },
             q.archived,
             hidden,
         )
         .await?;
-    // Names given in ExUI live in app.db, not the index: search them too.
-    if let Some(text) = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let needle = text.to_lowercase();
-        for (id, m) in &meta {
-            let named = m
-                .title
-                .as_deref()
-                .is_some_and(|t| t.to_lowercase().contains(&needle));
-            if named
-                && !summaries.iter().any(|x| &x.session_id == id)
-                && let Some(found) = s.engine.indexer.get(id).await?
-                && q.cwd
-                    .as_deref()
-                    .is_none_or(|c| found.cwd.as_deref() == Some(c))
-            {
-                summaries.insert(0, found);
-            }
-        }
-    }
     let live: HashMap<String, LiveStatus> = s
         .engine
         .sessions
@@ -164,24 +165,48 @@ pub async fn list(
     let mut items: Vec<SessionItem> = Vec::new();
     // Live sessions whose transcript isn't indexed yet (first seconds of a new session); never
     // in the archived list.
-    if !q.archived && q.before.is_none() && q.q.as_deref().is_none_or(str::is_empty) {
+    if !q.archived {
         for status in live.values() {
-            if meta.get(&status.session_id).is_some_and(|m| m.archived) {
+            let m = meta.get(&status.session_id);
+            if m.is_some_and(|m| m.archived)
+                || q.cwd.as_deref().is_some_and(|c| c != status.cwd)
+                || summaries.iter().any(|x| x.session_id == status.session_id)
+                || s.engine.indexer.get(&status.session_id).await?.is_some()
+            {
                 continue;
             }
-            let matches_cwd = q.cwd.as_deref().is_none_or(|c| c == status.cwd);
-            if matches_cwd && !summaries.iter().any(|x| x.session_id == status.session_id) {
-                items.push(SessionItem {
-                    summary: synthesize(status),
-                    pinned: false,
-                    archived: false,
-                    live: Some(status.clone()),
-                    external: false,
-                });
+            let mut summary = synthesize(status);
+            if let Some(title) = m.and_then(|m| m.title.clone()) {
+                summary.title = title;
+                summary.title_source = "custom".into();
             }
+            if let Some(text) = &needle
+                && !summary.title.to_lowercase().contains(text)
+                && !status.cwd.to_lowercase().contains(text)
+            {
+                continue;
+            }
+            let cursor = summary.list_cursor();
+            if let Some(before) = q.before.as_deref() {
+                let older = match before.split_once('|') {
+                    Some((at, id)) => ("9999", status.session_id.as_str()) < (at, id),
+                    None => "9999" < before,
+                };
+                if !older {
+                    continue;
+                }
+            }
+            items.push(SessionItem {
+                cursor: Some(cursor),
+                summary,
+                pinned: m.is_some_and(|m| m.pinned),
+                archived: false,
+                live: Some(status.clone()),
+                external: false,
+            });
         }
     }
-    for mut summary in summaries.into_iter().take(limit as usize) {
+    for mut summary in summaries {
         let m = meta.get(&summary.session_id);
         if (summary.is_archived() || m.is_some_and(|m| m.archived)) != q.archived {
             continue;
@@ -192,6 +217,7 @@ pub async fn list(
         }
         let id = summary.session_id.clone();
         items.push(SessionItem {
+            cursor: Some(summary.list_cursor()),
             pinned: m.is_some_and(|m| m.pinned),
             archived: summary.is_archived() || m.is_some_and(|m| m.archived),
             live: live.get(&id).cloned(),
@@ -199,6 +225,15 @@ pub async fn list(
             summary,
         });
     }
+    items.sort_by(|a, b| {
+        b.summary
+            .updated_at
+            .as_deref()
+            .unwrap_or_default()
+            .cmp(a.summary.updated_at.as_deref().unwrap_or_default())
+            .then_with(|| b.summary.session_id.cmp(&a.summary.session_id))
+    });
+    items.truncate(limit as usize);
     Ok(Json(items))
 }
 
@@ -211,6 +246,7 @@ pub struct SessionDetail {
     pub snapshot: Option<SessionSnapshot>,
     pub external: Option<ExternalSession>,
     pub terminal: Option<PtyInfo>,
+    pub terminal_unavailable: Option<String>,
 }
 
 pub async fn detail(
@@ -226,6 +262,7 @@ pub async fn detail(
             summary.title = t;
         }
         SessionItem {
+            cursor: Some(summary.list_cursor()),
             pinned: m.is_some_and(|m| m.pinned),
             archived: summary.is_archived() || m.is_some_and(|m| m.archived),
             live: s
@@ -238,7 +275,7 @@ pub async fn detail(
             summary,
         }
     });
-    let snapshot = live.map(|l| l.snapshot());
+    let snapshot = live.map(|l| l.view_snapshot());
     // A session a terminal holds exists even before the history index has read its transcript.
     let terminal = s.engine.ptys.for_session(&id).map(|p| p.info());
     if item.is_none() && snapshot.is_none() && terminal.is_none() {
@@ -251,6 +288,12 @@ pub async fn detail(
             .into_iter()
             .find(|e| e.session_id == id),
         terminal,
+        terminal_unavailable: s
+            .engine
+            .sessions
+            .terminal_unavailable(&id)
+            .await
+            .map(str::to_owned),
         session_id: id,
         summary: item,
         snapshot,
@@ -271,6 +314,8 @@ pub async fn messages(
     let Some(summary) = s.engine.indexer.get_fresh(&id).await? else {
         // A brand-new session whose transcript isn't written yet.
         return Ok(Json(TranscriptPage {
+            cursor_reset: q.before.is_some().then_some(true),
+            warning: None,
             records: vec![],
             model: None,
             effort: None,
@@ -283,7 +328,7 @@ pub async fn messages(
     let limit = q.limit.unwrap_or(150).clamp(1, 1000);
     let path = summary.path.clone();
     let mut page = tokio::task::spawn_blocking(move || {
-        cui_engine::history::transcript::load_page(&path, q.before.as_deref(), limit)
+        cui_engine::history::transcript::load_view(&path, q.before.as_deref(), limit)
     })
     .await
     .map_err(|e| ApiError::from(anyhow::anyhow!(e)))??;
@@ -353,12 +398,24 @@ pub(crate) fn build_content(
         if img.data.len() > MAX_IMAGE_BASE64 {
             return Err(ApiError::bad_request("An image is larger than 5 MB."));
         }
-        if !img
-            .data
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
-        {
-            return Err(ApiError::bad_request("Image data must be base64."));
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&img.data)
+            .map_err(|_| ApiError::bad_request("Image data must be base64."))?;
+        if bytes.len() > 5 * 1024 * 1024 {
+            return Err(ApiError::bad_request("An image is larger than 5 MB."));
+        }
+        let matches_type = match img.media_type.as_str() {
+            "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+            "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+            "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+            _ => false,
+        };
+        if !matches_type {
+            return Err(ApiError::bad_request(
+                "The image is empty or the file type is incorrect.",
+            ));
         }
         blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": img.media_type, "data": img.data}}));
     }
@@ -660,6 +717,23 @@ pub async fn answer(
     let mut response = req.response;
     match response.get("behavior").and_then(Value::as_str) {
         Some("allow") => {
+            let updates = response.get("updatedPermissions").filter(|v| !v.is_null());
+            if let Some(updates) = updates
+                && updates
+                    .as_array()
+                    .is_none_or(|values| !values.is_empty() && *values != pending.suggestions)
+            {
+                return Err(ApiError::bad_request(
+                    "Select only an offered permission option.",
+                ));
+            }
+            if pending.allow_once == Some(false)
+                && updates.is_none_or(|v| v.as_array().is_none_or(Vec::is_empty))
+            {
+                return Err(ApiError::bad_request(
+                    "This provider did not offer one-time permission.",
+                ));
+            }
             if response.get("updatedInput").is_none_or(Value::is_null) {
                 response["updatedInput"] = pending.input.clone();
             }
@@ -790,15 +864,6 @@ pub async fn control(
         if mode == "bypassPermissions" {
             caller.require_mac(BYPASS_MAC_ONLY)?;
         }
-        let _ = s
-            .engine
-            .app_db
-            .audit(
-                Some(caller.device.id.clone()),
-                "session.mode",
-                Some(format!("{id} {mode}")),
-            )
-            .await;
     }
     let live = s
         .engine
@@ -823,7 +888,20 @@ pub async fn control(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    let mode = (req.subtype == "set_permission_mode")
+        .then(|| req.body["mode"].as_str().unwrap_or_default().to_owned());
     let reply = live.request(&req.subtype, req.body).await?;
+    if let Some(mode) = mode {
+        let _ = s
+            .engine
+            .app_db
+            .audit(
+                Some(caller.device.id.clone()),
+                "session.mode",
+                Some(format!("{id} {mode}")),
+            )
+            .await;
+    }
     // Putting files back is destructive: keep a record once the CLI says it did it.
     if rewinds && reply.get("canRewind").and_then(Value::as_bool) == Some(true) {
         let _ = s
@@ -864,7 +942,7 @@ pub async fn stop(State(s): State<AppState>, Path(id): Path<String>) -> ApiResul
 pub struct ForkRequest {
     #[ts(optional)]
     pub team: Option<TeamOptions>,
-    /// Keep messages up to and including this uuid (omit for the whole conversation).
+    /// Fork immediately before this turn. Omit for the whole conversation.
     pub at: Option<String>,
     pub options: LaunchOptions,
     /// Optional first message for the fork.
@@ -886,6 +964,11 @@ pub async fn fork(
         false,
     )?;
     check_launch(&caller, &req.options)?;
+    let initial = req
+        .text
+        .as_deref()
+        .map(|text| build_content(text, &[]))
+        .transpose()?;
     let summary = s
         .engine
         .indexer
@@ -896,28 +979,25 @@ pub async fn fork(
         ApiError::conflict("missing_folder", "This session has no folder recorded.")
     })?;
     ensure_trusted(&s, &caller, &cwd, req.trust_folder).await?;
-    let new_id = uuid::Uuid::new_v4().to_string();
-    let live = s
-        .engine
-        .sessions
-        .start(StartSpec {
-            cwd: PathBuf::from(cwd),
-            target: Target::Fork {
-                from: id,
-                session_id: new_id.clone(),
-                at: req.at,
-            },
-            options: req.options,
-        })
-        .await?;
-    let mut message_uuid = None;
-    if let Some(text) = req.text.filter(|t| !t.trim().is_empty()) {
-        let (content, preview) = build_content(&text, &[])?;
-        let u = uuid::Uuid::new_v4().to_string();
-        live.send_with_team(u.clone(), content, None, preview, req.team)
+    let spec = StartSpec {
+        cwd: PathBuf::from(cwd),
+        target: Target::Fork {
+            from: id,
+            session_id: uuid::Uuid::new_v4().to_string(),
+            at: req.at,
+        },
+        options: req.options,
+    };
+    let (live, message_uuid) = if let Some((content, preview)) = initial {
+        let (live, uuid) = s
+            .engine
+            .sessions
+            .start_with_team(spec, content, preview, req.team)
             .await?;
-        message_uuid = Some(u);
-    }
+        (live, Some(uuid))
+    } else {
+        (s.engine.sessions.start(spec).await?, None)
+    };
     Ok(Json(StartedSession {
         session_id: live.id.clone(),
         message_uuid,
@@ -953,7 +1033,7 @@ pub async fn export(
         .unwrap_or_else(|| summary.title.clone());
     let path = summary.path.clone();
     let mut page = tokio::task::spawn_blocking(move || {
-        cui_engine::history::transcript::load_page(&path, None, EXPORT_MAX_RECORDS)
+        cui_engine::history::transcript::load_view(&path, None, EXPORT_MAX_RECORDS)
     })
     .await
     .map_err(|e| ApiError::from(anyhow::anyhow!(e)))??;
@@ -965,9 +1045,13 @@ pub async fn export(
         created_at: summary.created_at.as_deref(),
         model: summary.model.as_deref(),
     };
+    let mut markdown = cui_engine::history::export::to_markdown(&info, &page.records);
+    if let Some(warning) = page.warning {
+        markdown.insert_str(0, &format!("> **Incomplete history** — {warning}\n\n"));
+    }
     Ok(Json(ExportedSession {
         file_name: cui_engine::history::export::file_name(&title),
-        markdown: cui_engine::history::export::to_markdown(&info, &page.records),
+        markdown,
     }))
 }
 
@@ -1002,6 +1086,50 @@ pub async fn patch(
     Path(id): Path<String>,
     Json(req): Json<PatchSession>,
 ) -> ApiResult<StatusCode> {
+    apply_patch(s, id, req, None).await
+}
+
+pub(super) async fn archive_previewed(
+    s: AppState,
+    id: String,
+    project: PathBuf,
+) -> ApiResult<StatusCode> {
+    apply_patch(
+        s,
+        id,
+        PatchSession {
+            archived: Some(true),
+            ..Default::default()
+        },
+        Some(project),
+    )
+    .await
+}
+
+async fn apply_patch(
+    s: AppState,
+    id: String,
+    req: PatchSession,
+    project: Option<PathBuf>,
+) -> ApiResult<StatusCode> {
+    let lock = s.engine.locks.metadata(&id).await;
+    // Keep the guard and the update barrier through the durable write, even
+    // if an HTTP client disconnects after starting the mutation.
+    let permit = s.update_gate.enter()?;
+    tokio::spawn(async move {
+        let _guards = (lock, permit);
+        patch_locked(s, id, req, project).await
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
+}
+
+async fn patch_locked(
+    s: AppState,
+    id: String,
+    req: PatchSession,
+    project: Option<PathBuf>,
+) -> ApiResult<StatusCode> {
     if let Some(title) = req.title {
         if let Some(live) = s.engine.sessions.get(&id) {
             live.request("rename_session", json!({"title": title}))
@@ -1010,41 +1138,53 @@ pub async fn patch(
         set_meta_title(&s, &id, Some(title)).await?;
     }
     let mut local_archive = req.archived;
-    if let Some(archived) = req.archived
-        && s.engine
-            .indexer
-            .get_fresh(&id)
-            .await?
-            .is_some_and(|t| t.is_codex())
-    {
+    let mut _maintenance = None;
+    if let Some(archived) = req.archived {
+        let active = || ApiError::conflict("active", "Stop the session before archiving.");
         if s.engine.ptys.for_session(&id).is_some()
             || s.engine
                 .external_sessions()
                 .iter()
                 .any(|x| x.session_id == id)
         {
-            return Err(ApiError::conflict(
-                "active",
-                "Close the other Codex window first.",
-            ));
+            return Err(active());
         }
-        if let Some(live) = s.engine.sessions.get(&id) {
-            if live.snapshot().state.is_busy() {
+        if let Some(live) = s.engine.sessions.get(&id)
+            && (project.is_some() || !live.release_if_idle().await)
+        {
+            return Err(active());
+        }
+        _maintenance = Some(s.engine.locks.maintenance(&id).map_err(|_| active())?);
+        let current = s.engine.indexer.get_fresh(&id).await?;
+        if let Some(project) = project {
+            let sid = id.clone();
+            let protected: bool = s.engine.app_db.call(move |c| c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_meta WHERE session_id=?1 AND (pinned OR archived))",
+                [sid], |row| row.get(0)
+            )).await?;
+            if protected
+                || !current.as_ref().is_some_and(|summary| {
+                    !summary.is_archived()
+                        && summary.cwd.as_deref().map(std::path::Path::new)
+                            == Some(project.as_path())
+                })
+            {
                 return Err(ApiError::conflict(
-                    "active",
-                    "Stop the turn before archiving.",
+                    "preview_changed",
+                    "This session is no longer eligible for archiving.",
                 ));
             }
-            live.stop().await;
         }
-        cui_engine::history::set_archived(
-            &s.engine.indexer,
-            &s.engine.control.probes,
-            &id,
-            archived,
-        )
-        .await?;
-        local_archive = Some(false);
+        if current.is_some_and(|t| t.is_codex()) {
+            cui_engine::history::set_archived(
+                &s.engine.indexer,
+                &s.engine.control.probes,
+                &id,
+                archived,
+            )
+            .await?;
+            local_archive = Some(false);
+        }
     }
     if req.pinned.is_some() || local_archive.is_some() {
         let id = id.clone();
@@ -1072,6 +1212,12 @@ pub async fn delete(
     Extension(AuthedDevice(device)): Extension<AuthedDevice>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let _metadata = s.engine.locks.metadata(&id).await;
+    let _maintenance = s
+        .engine
+        .locks
+        .maintenance(&id)
+        .map_err(|_| ApiError::conflict("live", "Stop the session before deleting it."))?;
     if s.engine.sessions.get(&id).is_some() || s.engine.ptys.for_session(&id).is_some() {
         return Err(ApiError::conflict(
             "live",
@@ -1152,11 +1298,12 @@ pub async fn delete(
             )?;
             if uuid::Uuid::parse_str(&id).is_ok() {
                 tx.execute(
-                    "DELETE FROM kv WHERE key GLOB ?1 OR key GLOB ?2 OR key GLOB ?3",
+                    "DELETE FROM kv WHERE key GLOB ?1 OR key GLOB ?2 OR key GLOB ?3 OR key GLOB ?4",
                     [
                         format!("team:run:{id}:*"),
                         format!("team:metrics:{id}:*"),
                         format!("team:edits:{id}:*"),
+                        format!("plan:decision:{id}:*"),
                     ],
                 )?;
             }
@@ -1179,11 +1326,18 @@ mod tests {
         assert_eq!((v, p.as_str()), (Value::from("hi"), "hi"));
         let img = ImageInput {
             media_type: "image/png".into(),
-            data: "aGVsbG8=".into(),
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
         };
         let (v, _) = build_content("look", std::slice::from_ref(&img)).unwrap();
         assert_eq!(v[0]["type"], "image");
         assert_eq!(v[1]["text"], "look");
+        for data in ["", "aGVsbG8=", "===="] {
+            let invalid = ImageInput {
+                media_type: "image/png".into(),
+                data: data.into(),
+            };
+            assert!(build_content("hi", &[invalid]).is_err());
+        }
         let bad = ImageInput {
             media_type: "image/svg+xml".into(),
             data: "x".into(),

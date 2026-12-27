@@ -5,6 +5,7 @@ import type {
   ChatRecord,
   CommandInfo,
   ExitInfo,
+  ImageInput,
   ModelInfo,
   PendingInput,
   QueuedMessage,
@@ -43,12 +44,24 @@ export interface Capabilities {
   [k: string]: unknown;
 }
 
+export interface Delivery {
+  uuid: string;
+  text: string;
+  images: ImageInput[];
+  state: "posting" | "accepted" | "started" | "cancelled" | "unknown";
+}
+
 export interface SessionState {
   id: string;
   loaded: boolean;
   error: string | null;
+  historyWarning: string | null;
   records: Record<string, ChatRecord>;
+  /** Only submissions originating in this tab. Never persisted. */
+  deliveries: Delivery[];
   order: string[];
+  /** UUIDs confirmed by at least one transcript page, excluding the live tail. */
+  persisted: ReadonlySet<string>;
   hasMore: boolean;
   cursor: string | null;
   live: boolean;
@@ -80,8 +93,11 @@ export function emptySession(id: string): SessionState {
     id,
     loaded: false,
     error: null,
+    historyWarning: null,
     records: {},
+    deliveries: [],
     order: [],
+    persisted: new Set(),
     hasMore: false,
     cursor: null,
     live: false,
@@ -112,7 +128,10 @@ let noticeId = 0;
 // A native echo or stale page can arrive after a reviewed answer or a user rating.
 function latestReview(existing: TeamRun | undefined, incoming: ChatRecord): ChatRecord {
   if (existing && existing.messageId === incoming.uuid && existing.turnId === incoming.turnId &&
-      (!incoming.team || existing.revision > incoming.team.revision)) return { ...incoming, team: existing };
+      (!incoming.team || existing.revision > incoming.team.revision ||
+        (existing.revision === incoming.team.revision && existing.phase === "complete" && incoming.team.phase === "partial"))) {
+    return { ...incoming, team: existing };
+  }
   return incoming;
 }
 
@@ -126,36 +145,87 @@ export function applyTeamRating(s: SessionState, run: TeamRun): SessionState {
 
 function upsert(s: SessionState, rec: ChatRecord): SessionState {
   if (!rec.uuid) return s;
-  const exists = rec.uuid in s.records;
+  const exists = Object.hasOwn(s.records, rec.uuid);
   return {
     ...s,
-    records: { ...s.records, [rec.uuid]: { ...latestReview(s.records[rec.uuid]?.team, rec), optimistic: false } },
+    records: { ...s.records, [rec.uuid]: { ...mergeRecord(s.records[rec.uuid], rec), optimistic: false } },
     order: exists ? s.order : [...s.order, rec.uuid],
   };
 }
 
-/** Merges a transcript page. `older` pages are prepended; the latest page is authoritative. */
+function mergeRecord(old: ChatRecord | undefined, row: ChatRecord): ChatRecord {
+  const current = latestReview(old?.team, row);
+  return old?.planOutcome && !current.planOutcome && old.turnId === row.turnId
+    ? { ...current, planOutcome: old.planOutcome }
+    : current;
+}
+
+// Concurrent tools can finish out of order. Within the loaded window,
+// place live tool pairs at the next common ID until the writer catches up.
+// Never prepend calls from an older, unloaded turn.
+function keepActiveTools(order: string[], replay: ChatRecord[], records: Record<string, ChatRecord>): string[] {
+  const present = new Set(order);
+  const before = new Map<string, string[]>();
+  const unique = new Map(replay.filter((row) => row?.uuid && !row.stale).map((row) => [row.uuid, row]));
+  let anchored = false;
+  let pending: ChatRecord[] = [];
+  for (const [id, row] of unique) {
+    if (present.has(id)) {
+      if (records[id]?.stale) records[id] = mergeRecord(records[id], row);
+      if (pending.length) {
+        before.set(id, pending.map((r) => r.uuid));
+        for (const r of pending) records[r.uuid] = mergeRecord(records[r.uuid], r);
+        pending = [];
+      }
+      anchored = true;
+      continue;
+    }
+    if (!anchored && !(row.turnId && present.has(row.turnId))) continue;
+    const blocks = row.message?.content;
+    if (Array.isArray(blocks) && blocks.some((b) => b.type === "tool_use" || b.type === "tool_result")) pending.push(row);
+  }
+  return before.size ? order.flatMap((key) => [...(before.get(key) ?? []), key]) : order;
+}
+
+/** Persisted IDs belong to the branch returned by the server. A missing
+ * persisted tail indicates a rollback, while an unseen live row can still
+ * be waiting on the native writer. */
 export function mergePage(s: SessionState, page: TranscriptPage, older: boolean): SessionState {
   const recs = page.records as ChatRecord[];
   const records = { ...s.records };
+  const echoes = new Set<string>();
+  const incoming = new Set<string>();
   for (const r of recs) {
     if (!r.uuid) continue;
-    records[r.uuid] = latestReview(records[r.uuid]?.team, r);
+    incoming.add(r.uuid);
+    if (r.type === "user") echoes.add(r.clientUuid ?? r.uuid);
+    records[r.uuid] = mergeRecord(records[r.uuid], r);
   }
-  const pageIds = recs.map((r) => r.uuid).filter(Boolean);
-  if (older) {
-    const known = new Set(s.order);
-    return { ...s, records, order: [...pageIds.filter((u) => !known.has(u)), ...s.order], hasMore: page.hasMore, cursor: page.cursor };
+  const deliveries = s.deliveries.filter((d) => !echoes.has(d.uuid));
+  const visible = (id: string) => !incoming.has(id) && !(s.records[id]?.optimistic && echoes.has(id));
+  const pageIds = [...incoming];
+  if (older && !page.cursorReset) {
+    // A replay may already have supplied one of these IDs out of order.
+    const order = [...pageIds, ...s.order.filter(visible)];
+    const persisted = new Set([...s.persisted, ...pageIds]);
+    for (const id of echoes) if (records[id]?.optimistic) delete records[id];
+    return { ...s, records, order, persisted, deliveries, historyWarning: page.warning ?? s.historyWarning, hasMore: page.hasMore, cursor: page.cursor };
   }
-  const inPage = new Set(pageIds);
-  const firstIdx = pageIds[0] ? s.order.indexOf(pageIds[0]) : -1;
-  const prefix = firstIdx > 0 ? s.order.slice(0, firstIdx).filter((u) => !inPage.has(u)) : [];
-  const lastIdx = pageIds.length ? s.order.lastIndexOf(pageIds[pageIds.length - 1]!) : -1;
-  // Live records newer than the page (the CLI writes the transcript slightly after streaming).
-  const tail = (lastIdx >= 0 ? s.order.slice(lastIdx + 1) : s.order.filter((u) => s.records[u]?.optimistic)).filter(
-    (u) => !inPage.has(u),
+  const first = pageIds[0];
+  const overlap = first && page.hasMore && s.persisted.has(first) ? s.order.indexOf(first) : -1;
+  const prefix = overlap > 0 ? s.order.slice(0, overlap).filter((id) => s.persisted.has(id) && visible(id)) : [];
+  const persisted = new Set([...prefix, ...pageIds]);
+  const lastMatch = s.order.findLastIndex((id) => incoming.has(id));
+  const live = s.order.filter((id, i) =>
+    visible(id) && !s.persisted.has(id) && !s.records[id]?.stale && (i > lastMatch || s.records[id]?.optimistic),
   );
-  const order = [...prefix, ...pageIds, ...tail];
+  const saved = [...prefix, ...pageIds, ...live];
+  const running = s.live && (s.runState === "running" || s.runState === "awaiting_input");
+  const order = running && lastMatch > 0
+    ? keepActiveTools(saved, s.order.slice(0, lastMatch + 1).filter((id) => !s.persisted.has(id) || persisted.has(id)).map((key) => s.records[key]!), records)
+    : saved;
+  const keep = new Set(order);
+  for (const id of s.order) if (!keep.has(id)) delete records[id];
   // Only seed an unopened chat. Refetches can arrive after a live init or a user choosing Default.
   const restore = !s.loaded && !s.live && !s.applied && s.model === null && s.effort === null;
   return {
@@ -164,16 +234,23 @@ export function mergePage(s: SessionState, page: TranscriptPage, older: boolean)
     effort: restore ? page.effort ?? null : s.effort,
     loaded: true,
     error: null,
+    historyWarning: page.warning ?? null,
     records,
+    deliveries,
+    persisted,
     order,
-    hasMore: firstIdx > 0 ? s.hasMore : page.hasMore,
-    cursor: firstIdx > 0 ? s.cursor : page.cursor,
+    hasMore: prefix.length ? s.hasMore : page.hasMore,
+    cursor: prefix.length ? s.cursor : page.cursor,
   };
 }
 
-export function addOptimistic(s: SessionState, uuid: string, text: string, images: { mediaType: string; data: string }[]): SessionState {
+export function addOptimistic(s: SessionState, uuid: string, text: string, images: ImageInput[], source: "accepted" | "posting" | "queued" | "remote" = "accepted"): SessionState {
   if (s.team?.clientUuid === uuid && s.team.finishedAt !== null) return s;
   if (s.records[uuid] || s.order.some((id) => s.records[id]?.clientUuid === uuid)) return s;
+  if (source !== "remote" && !s.deliveries.some((d) => d.uuid === uuid)) {
+    s = { ...s, deliveries: [...s.deliveries, { uuid, text, images, state: source === "accepted" ? "accepted" : "posting" }] };
+  }
+  if (source === "queued") return s;
   const content =
     images.length === 0
       ? text
@@ -185,11 +262,65 @@ export function addOptimistic(s: SessionState, uuid: string, text: string, image
   return { ...s, records: { ...s.records, [uuid]: rec }, order: s.order.includes(uuid) ? s.order : [...s.order, uuid] };
 }
 
+export function posted(s: SessionState, uuid: string): SessionState {
+  if (!s.deliveries.some((d) => d.uuid === uuid && d.state === "posting")) return s;
+  return { ...s, deliveries: s.deliveries.map((d) => d.uuid === uuid ? { ...d, state: "accepted" } : d) };
+}
+
 export function removeOptimistic(s: SessionState, uuid: string): SessionState {
+  if (s.deliveries.some((d) => d.uuid === uuid)) s = { ...s, deliveries: s.deliveries.filter((d) => d.uuid !== uuid) };
   if (!s.records[uuid]?.optimistic) return s;
   const records = { ...s.records };
   delete records[uuid];
   return { ...s, records, order: s.order.filter((u) => u !== uuid) };
+}
+
+function recover(s: SessionState, uuid: string, state: "cancelled" | "unknown"): SessionState {
+  const draft = s.deliveries.find((d) => d.uuid === uuid);
+  const next = removeOptimistic(s, uuid);
+  if (!draft) return next;
+  return { ...next, deliveries: [...next.deliveries, { ...draft, state }] };
+}
+
+function commandStarted(s: SessionState, uuid: string): SessionState {
+  const draft = s.deliveries.find((d) => d.uuid === uuid);
+  if (!draft) return s;
+  // These native RPCs have no correlated userMessage echo.
+  if (!draft.images.length && /^(?:\/compact$|\/review(?: |$))/.test(draft.text.trim())) return removeOptimistic(s, uuid);
+  return { ...s, deliveries: s.deliveries.map((d) => d.uuid === uuid ? { ...d, state: "started" } : d) };
+}
+
+function settleDeliveries(s: SessionState, offline: boolean): SessionState {
+  let next = s;
+  for (const d of s.deliveries) {
+    if (s.queue.some((q) => q.uuid === d.uuid) || (s.team?.finishedAt === null && s.team.clientUuid === d.uuid)) continue;
+    if (d.state === "started") next = removeOptimistic(next, d.uuid);
+    else if (offline && d.state === "accepted") next = recover(next, d.uuid, "unknown");
+  }
+  return retireRemote(next);
+}
+
+function retireRemote(s: SessionState): SessionState {
+  let next = s;
+  for (const id of s.order) {
+    if (!s.records[id]?.optimistic || s.deliveries.some((d) => d.uuid === id) || s.queue.some((q) => q.uuid === id)) continue;
+    if (s.team?.clientUuid === id && s.team.finishedAt === null && !s.team.turnId) continue;
+    next = removeOptimistic(next, id);
+  }
+  return next;
+}
+
+// Keep cached text readable if the next GET fails. A successful page can
+// then drop a prior actor's rows even when they were never seen on disk.
+function retireTail(s: SessionState): SessionState {
+  let records = s.records;
+  for (const id of s.order) {
+    const row = records[id];
+    if (!row || s.persisted.has(id) || row.optimistic || row.stale) continue;
+    if (records === s.records) records = { ...records };
+    records[id] = { ...row, stale: true };
+  }
+  return { ...s, records };
 }
 
 type StreamEvent = {
@@ -240,6 +371,8 @@ interface SessionInit {
 
 type CliMessage = ChatRecord & SessionInit & {
   event?: StreamEvent;
+  command_uuid?: string;
+  state?: string;
   estimated_tokens?: number;
   rate_limit_info?: { status?: string; resetsAt?: number };
   suggestion?: string;
@@ -258,6 +391,11 @@ export function applyCli(s: SessionState, m: CliMessage): SessionState {
     return s;
   }
   switch (m.type) {
+    case "command_lifecycle":
+      if (!m.command_uuid) return s;
+      if (m.state === "cancelled") return recover(s, m.command_uuid, "cancelled");
+      if (m.state === "started") return commandStarted(s, m.command_uuid);
+      return s;
     case "stream_event":
       return m.event ? applyStream(s, m.event) : s;
     case "assistant":
@@ -265,7 +403,7 @@ export function applyCli(s: SessionState, m: CliMessage): SessionState {
     case "user":
       // The app-server assigns its own turn ID. Reconcile using the explicit client
       // correlation, never text (which can be identical across queued turns).
-      return upsert(m.clientUuid ? removeOptimistic(s, m.clientUuid) : s, m);
+      return upsert(removeOptimistic(s, m.clientUuid ?? m.uuid), m);
     case "system":
       switch (m.subtype) {
         case "init":
@@ -308,8 +446,10 @@ export function dismissNotice(s: SessionState, id: number): SessionState {
 function withTeam(s: SessionState, team: TeamRun | null): SessionState {
   let next = s;
   if (team?.clientUuid) {
-    if (team.finishedAt !== null) next = removeOptimistic(s, team.clientUuid);
-    else if (!team.turnId) next = addOptimistic(s, team.clientUuid, team.prompt, []);
+    if (team.finishedAt !== null) {
+      if (team.phase === "failed" || team.phase === "stopped") next = recover(s, team.clientUuid, "cancelled");
+      else next = removeOptimistic(s, team.clientUuid);
+    } else if (!team.turnId) next = addOptimistic(s, team.clientUuid, team.prompt, [], "remote");
   }
   return { ...next, team };
 }
@@ -336,16 +476,31 @@ export function applyEvent(s: SessionState, e: SessionEvent): SessionState {
       return { ...s, capabilities: e.capabilities as Capabilities };
     case "input_requested":
       return { ...s, pending: [...s.pending.filter((p) => p.id !== e.input.id), e.input] };
-    case "input_resolved":
-      return { ...s, pending: s.pending.filter((p) => p.id !== e.id) };
+    case "input_resolved": {
+      const input = s.pending.find((p) => p.id === e.id);
+      if (!input) return s;
+      const pending = s.pending.filter((p) => p.id !== e.id);
+      const tool = input.toolUseId;
+      if (input.kind === "plan" && tool && (e.outcome === "allow" || e.outcome === "deny")) {
+        const id = s.order.findLast((uuid) => {
+          const content = s.records[uuid]?.message?.content;
+          return Array.isArray(content) && content.some((b) => b.type === "tool_use" && "id" in b && b.id === tool && b.name === "ExitPlanMode");
+        });
+        if (id) {
+          const row = { ...s.records[id]!, planOutcome: e.outcome === "allow" ? "approved" as const : "rejected" as const };
+          return { ...s, pending, records: { ...s.records, [id]: row } };
+        }
+      }
+      return { ...s, pending };
+    }
     case "queue":
       return { ...s, queue: e.queue };
     case "turn_result":
-      return { ...s, lastResult: e.result, draft: null, thinkingTokens: null, suggestion: null };
+      return { ...settleDeliveries(s, false), lastResult: e.result, draft: null, thinkingTokens: null, suggestion: null };
     case "notice":
       return e.level === "debug" ? s : withNotice(s, e.level, e.message);
     case "exited":
-      return {
+      return settleDeliveries(retireTail({
         ...s,
         live: false,
         team: s.team?.finishedAt ? s.team : null,
@@ -356,7 +511,7 @@ export function applyEvent(s: SessionState, e: SessionEvent): SessionState {
         draft: null,
         thinkingTokens: null,
         turnStartedAt: null,
-      };
+      }), true);
   }
 }
 
@@ -382,10 +537,15 @@ export function applyEvents(s: SessionState, events: SeqEvent[]): SessionState {
 }
 
 export function applySnapshot(s: SessionState, snap: SessionSnapshot): SessionState {
+  if (s.applied?.epoch === snap.startedAt && s.applied.seq > snap.lastSeq) return s;
+  const replaced = s.applied != null && s.applied.epoch !== snap.startedAt;
+  if (snap.recent || s.applied?.epoch !== snap.startedAt) s = retireTail(s);
   const init = snap.init as SessionInit | null;
   let next: SessionState = {
     ...s,
     live: snap.state !== "exited",
+    applied: { epoch: snap.startedAt, seq: snap.lastSeq },
+    subagentSteps: snap.subagentSteps ? { ...s.subagentSteps, ...snap.subagentSteps } : s.subagentSteps,
     runState: snap.state,
     permissionMode: snap.permissionMode,
     model: snap.model,
@@ -400,11 +560,46 @@ export function applySnapshot(s: SessionState, snap: SessionSnapshot): SessionSt
     exit: snap.exit,
     draft: null,
   };
+  // Only the active turn can be ahead of disk. Do not replay prior
+  // settings, approvals, counters, or chunks already in the snapshot.
+  const recent = (snap.recent ?? []) as (SessionEvent & { seq?: number })[];
+  const rows: CliMessage[] = [];
+  const acknowledged = new Set<string>();
+  for (const e of recent) {
+    if (e.type === "cli") {
+      const row = e.message as CliMessage;
+      if (row.type === "user" || row.type === "assistant") {
+        rows.push(row);
+        if (row.type === "user") acknowledged.add(row.clientUuid ?? row.uuid);
+        continue;
+      }
+    }
+    if (s.applied?.epoch === snap.startedAt && e.seq != null && e.seq <= s.applied.seq) continue;
+    next = applyEvent(next, e);
+  }
+  // Bulk-copy once, including on reconnect during a tool-heavy turn.
+  if (rows.length) {
+    const lastSaved = rows.findLastIndex((row) => s.persisted.has(row.uuid));
+    const records = { ...next.records };
+    const live = new Set<string>();
+    for (const id of acknowledged) if (records[id]?.optimistic) delete records[id];
+    for (const row of rows.slice(lastSaved + 1)) {
+      if (!row.uuid) continue;
+      records[row.uuid] = mergeRecord(records[row.uuid], row);
+      live.add(row.uuid);
+    }
+    const order = next.order.filter((id) => records[id] && !live.has(id));
+    const updated = [...order, ...live];
+    const active = lastSaved > 0 && (snap.state === "running" || snap.state === "awaiting_input")
+      ? keepActiveTools(updated, rows.slice(0, lastSaved + 1), records)
+      : updated;
+    next = { ...next, records, order: active, deliveries: next.deliveries.filter((d) => !acknowledged.has(d.uuid)) };
+  }
   next = withTeam(next, snap.team ?? null);
   for (const m of snap.inflight as CliMessage[]) next = applyCli(next, m);
-  return next;
+  return replaced || snap.state === "idle" || snap.state === "exited" ? settleDeliveries(next, true) : retireRemote(next);
 }
 
 export function setNotLive(s: SessionState): SessionState {
-  return { ...s, live: false, runState: s.runState === "exited" ? "exited" : "offline", pending: [], queue: [], draft: null, team: null };
+  return settleDeliveries(retireTail({ ...s, live: false, runState: s.runState === "exited" ? "exited" : "offline", pending: [], queue: [], draft: null, team: null }), true);
 }

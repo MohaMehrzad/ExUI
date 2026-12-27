@@ -248,11 +248,95 @@ impl Catalog {
         run: &mut TeamRun,
     ) -> Result<Self> {
         let (models, google) = tokio::join!(providers.fresh_models(initial), providers.catalog());
-        let mut catalog = Self::codex(&models?)?;
+        let needs_gpt = run.options.lead == TeamLead::Astra
+            || run.options.workers.iter().any(|id| id.starts_with("gpt-"))
+            || run
+                .options
+                .workspace
+                .as_ref()
+                .is_some_and(|w| !w.is_antigravity());
+        let mut catalog = match models.and_then(|list| Self::codex(&list)) {
+            Ok(catalog) => catalog,
+            Err(_) if !needs_gpt => {
+                if providers.has_codex() {
+                    run.warnings.push("GPT discovery failed. This request can only use available Antigravity models.".into());
+                }
+                Self::default()
+            }
+            Err(error) => return Err(error),
+        };
         catalog.add_google(&google);
         catalog.resolve(run, google.error)?;
         Ok(catalog)
     }
+    /// Keep the last good roster during a catalog outage. An explicit zero
+    /// survives even if the other provider failed to refresh.
+    pub(super) async fn for_review(
+        providers: &Providers,
+        initial: &[Value],
+        run: &TeamRun,
+        cached: Option<&Self>,
+    ) -> Result<Option<Self>> {
+        // A recovered account cannot opt itself into an already planned turn.
+        let had_gpt = cached.is_none_or(|c| c.cards.keys().any(|id| id.starts_with("gpt-")));
+        let refresh = async {
+            if had_gpt {
+                providers.fresh_models(initial).await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let (models, google) = tokio::join!(refresh, providers.catalog());
+        Self::check_lead_quota(run, &google.limits, cached)?;
+        let mut catalog = match models {
+            Ok(models) if models.is_empty() => Self::default(),
+            Ok(models) => Self::codex(&models).unwrap_or_default(),
+            Err(_) => Self::default(),
+        };
+        if google.error.is_none() {
+            catalog.cards.retain(|id, _| id.starts_with("gpt-"));
+            catalog.add_google(&google);
+        } else {
+            if let Some(previous) = cached {
+                catalog.cards.extend(
+                    previous
+                        .cards
+                        .iter()
+                        .filter(|(id, _)| !id.starts_with("gpt-"))
+                        .map(|(id, card)| (id.clone(), card.clone())),
+                );
+            }
+            catalog.apply_google_usage(&google.limits, &google.claude_limits);
+        }
+        if let Some(previous) = cached {
+            catalog.cards.retain(|id, card| {
+                let Some(old) = previous.cards.get(id) else {
+                    return false;
+                };
+                card.remaining = card.remaining.or(old.remaining);
+                true
+            });
+        }
+        Ok(Some(catalog))
+    }
+
+    pub(super) fn check_lead_quota(
+        run: &TeamRun,
+        windows: &[QuotaWindow],
+        cached: Option<&Self>,
+    ) -> Result<()> {
+        let remaining = windows
+            .iter()
+            .map(|w| w.remaining)
+            .min()
+            .or_else(|| cached?.cards.get(run.options.lead.model())?.remaining);
+        ensure!(
+            run.options.lead != TeamLead::Neon || remaining != Some(0),
+            "Neon has exhausted its reported allowance. Skipped final review."
+        );
+        Ok(())
+    }
+
     fn resolve(&self, run: &mut TeamRun, error: Option<String>) -> Result<()> {
         let catalog = self;
         if !catalog.lead_available(run.options.lead) {
@@ -300,7 +384,9 @@ impl Catalog {
             } else {
                 limits
             };
-            card.remaining = windows.iter().map(|w| w.remaining).min();
+            if let Some(remaining) = windows.iter().map(|w| w.remaining).min() {
+                card.remaining = Some(remaining);
+            }
         }
     }
 
@@ -308,7 +394,7 @@ impl Catalog {
     /// executors while still checking fresh usage quota so mid-turn transient
     /// `agy models` outages never discard completed specialist work.
     pub(super) async fn refresh_executor_after_plan(
-        &self,
+        &mut self,
         providers: &Providers,
         initial: &[Value],
         run: &TeamRun,
@@ -317,10 +403,9 @@ impl Catalog {
             return Ok(());
         };
         if w.is_antigravity() {
-            let mut updated = self.clone();
             let (limits, claude_limits) = providers.google_usage().await;
-            updated.apply_google_usage(&limits, &claude_limits);
-            updated.check_executor(run)
+            self.apply_google_usage(&limits, &claude_limits);
+            self.check_executor(run)
         } else {
             Self::codex(&providers.fresh_models(initial).await?)?.check_executor(run)
         }
@@ -424,10 +509,18 @@ fn other(lead: TeamLead) -> Transport {
     }
 }
 fn required(run: &TeamRun, cards: &Cards) -> bool {
-    run.requested_lead == Some(run.options.lead)
-        || cards
-            .keys()
-            .any(|id| Transport::for_model(id) == Some(other(run.options.lead)))
+    cards
+        .keys()
+        .any(|id| Transport::for_model(id) == Some(other(run.options.lead)))
+}
+pub(super) fn needs_independent_owners(run: &TeamRun, cards: &Cards, substantial: bool) -> bool {
+    let mut owners = cards.keys().map(|id| identity(id));
+    substantial
+        && run.options.workers.is_empty()
+        && run.options.limit >= 2
+        && owners
+            .next()
+            .is_some_and(|first| owners.any(|id| id != first))
 }
 pub(super) fn plan_prompt(
     run: &TeamRun,
@@ -743,7 +836,7 @@ pub(super) fn apply_plan(
     }
     run.plan = plan.plan;
     run.agents = agents;
-    if substantial && o.workers.is_empty() && o.limit >= 2 {
+    if needs_independent_owners(run, cards, substantial) {
         let first = run.agents[0].model.clone();
         // Rescue a one-person plan for a multi-part brief. Leave one place
         // for review. A user-selected roster or smaller cap takes precedence.

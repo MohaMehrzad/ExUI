@@ -53,7 +53,9 @@ pub fn workspace_relative(cwd: &Path, path: &str) -> Option<String> {
             _ => return None,
         }
     }
-    Some(rel.to_string_lossy().replace('\\', "/"))
+    let name = rel.to_str()?;
+    // These headers have no quoting layer. Do not reinterpret Unix filenames.
+    (name.trim_end() == name && !name.contains(['\\', '\r', '\n', '\t'])).then(|| name.to_owned())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,19 +63,6 @@ enum Op {
     Equal(usize, usize),
     Delete(usize),
     Insert(usize),
-}
-
-fn split_lines(text: &str) -> (Vec<&str>, bool) {
-    if text.is_empty() {
-        return (Vec::new(), true);
-    }
-    let trailing_nl = text.ends_with('\n');
-    let trimmed = if trailing_nl {
-        &text[..text.len() - 1]
-    } else {
-        text
-    };
-    (trimmed.split('\n').collect(), trailing_nl)
 }
 
 /// Generates a unified `diff --git` patch transforming `old_text` into `new_text`
@@ -86,8 +75,10 @@ pub fn unified_diff(rel_path: &str, old_text: Option<&str>, new_text: Option<&st
         return String::new();
     }
 
-    let (old_lines, old_nl) = split_lines(old_str);
-    let (new_lines, new_nl) = split_lines(new_str);
+    // Keep terminators in the LCS. Appending after an unterminated line
+    // replaces that line as well, even if it is far from any other edit.
+    let old_lines: Vec<_> = old_str.split_inclusive('\n').collect();
+    let new_lines: Vec<_> = new_str.split_inclusive('\n').collect();
     let is_add = old_text.is_none();
     let is_delete = new_text.is_none();
 
@@ -108,40 +99,6 @@ pub fn unified_diff(rel_path: &str, old_text: Option<&str>, new_text: Option<&st
 
     let ops = compute_ops(&old_lines, &new_lines);
     let hunks = group_hunks(&ops, old_lines.len(), new_lines.len());
-    if hunks.is_empty() && !is_add && !is_delete {
-        // Only trailing newline changed on the last line.
-        if !old_lines.is_empty() && old_nl != new_nl {
-            let last = old_lines.len() - 1;
-            let start = last.saturating_sub(CONTEXT_LINES);
-            let count = old_lines.len() - start;
-            out.push_str(&format!(
-                "@@ -{},{} +{},{} @@\n",
-                start + 1,
-                count,
-                start + 1,
-                count
-            ));
-            for line in &old_lines[start..last] {
-                out.push(' ');
-                out.push_str(line);
-                out.push('\n');
-            }
-            out.push('-');
-            out.push_str(old_lines[last]);
-            out.push('\n');
-            if !old_nl {
-                out.push_str("\\ No newline at end of file\n");
-            }
-            out.push('+');
-            out.push_str(new_lines[last]);
-            out.push('\n');
-            if !new_nl {
-                out.push_str("\\ No newline at end of file\n");
-            }
-        }
-        return out;
-    }
-
     for (start_op, end_op) in hunks {
         let slice = &ops[start_op..end_op];
         let old_count = slice
@@ -175,48 +132,15 @@ pub fn unified_diff(rel_path: &str, old_text: Option<&str>, new_text: Option<&st
             old_start, old_count, new_start, new_count
         ));
         for &op in slice {
-            match op {
-                Op::Equal(i, j) => {
-                    let is_last_old = i + 1 == old_lines.len();
-                    let is_last_new = j + 1 == new_lines.len();
-                    if is_last_old && is_last_new && old_nl != new_nl {
-                        out.push('-');
-                        out.push_str(old_lines[i]);
-                        out.push('\n');
-                        if !old_nl {
-                            out.push_str("\\ No newline at end of file\n");
-                        }
-                        out.push('+');
-                        out.push_str(new_lines[j]);
-                        out.push('\n');
-                        if !new_nl {
-                            out.push_str("\\ No newline at end of file\n");
-                        }
-                    } else {
-                        out.push(' ');
-                        out.push_str(old_lines[i]);
-                        out.push('\n');
-                        if is_last_old && !old_nl && is_last_new && !new_nl {
-                            out.push_str("\\ No newline at end of file\n");
-                        }
-                    }
-                }
-                Op::Delete(i) => {
-                    out.push('-');
-                    out.push_str(old_lines[i]);
-                    out.push('\n');
-                    if i + 1 == old_lines.len() && !old_nl {
-                        out.push_str("\\ No newline at end of file\n");
-                    }
-                }
-                Op::Insert(j) => {
-                    out.push('+');
-                    out.push_str(new_lines[j]);
-                    out.push('\n');
-                    if j + 1 == new_lines.len() && !new_nl {
-                        out.push_str("\\ No newline at end of file\n");
-                    }
-                }
+            let (prefix, line) = match op {
+                Op::Equal(i, _) => (' ', old_lines[i]),
+                Op::Delete(i) => ('-', old_lines[i]),
+                Op::Insert(j) => ('+', new_lines[j]),
+            };
+            out.push(prefix);
+            out.push_str(line);
+            if !line.ends_with('\n') {
+                out.push_str("\n\\ No newline at end of file\n");
             }
         }
     }
@@ -408,6 +332,84 @@ mod tests {
         assert!(!dir.path().join("notes.txt").exists());
     }
 
+    #[tokio::test]
+    async fn empty_creations_and_deletions_are_not_skipped_in_a_mixed_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_app(&dir.path().join("app.db")).unwrap();
+        let empty = dir.path().join("empty file");
+        let removed = dir.path().join("removed");
+        let updated = dir.path().join("updated");
+        let mut patch = unified_diff("empty file", None, Some(""));
+        patch.push_str(&unified_diff("updated", Some("before"), Some("after")));
+        patch.push_str(&unified_diff("removed", Some(""), None));
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&updated, "after").unwrap();
+        rewind::record(&db, "s", "t", Some(patch)).await.unwrap();
+        let preview = rewind::apply(&db, "s", dir.path(), "t", true, "")
+            .await
+            .unwrap();
+        assert_eq!(
+            preview["filesChanged"],
+            serde_json::json!(["empty file", "removed", "updated"])
+        );
+        let token = preview["previewToken"].as_str().unwrap();
+        std::fs::write(&empty, "keep this").unwrap();
+        assert!(
+            rewind::apply(&db, "s", dir.path(), "t", false, token)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&empty).unwrap(), b"keep this");
+        assert_eq!(std::fs::read(&updated).unwrap(), b"after");
+        assert!(!removed.exists());
+        std::fs::write(&empty, "").unwrap();
+        rewind::apply(&db, "s", dir.path(), "t", false, token)
+            .await
+            .unwrap();
+        assert!(!empty.exists());
+        assert_eq!(std::fs::read(&removed).unwrap(), b"");
+        assert_eq!(std::fs::read(&updated).unwrap(), b"before");
+    }
+
+    #[tokio::test]
+    async fn rewind_restores_exact_line_terminators() {
+        for (a, b) in [
+            ("a", "a\nb\n"),
+            ("a\n", "a\nb\n"),
+            ("a", "a\n"),
+            ("a\r\nb", "a\r\nb\r\nc\r\n"),
+            (
+                "aaa\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk",
+                "xxx\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\n",
+            ),
+            ("a\nb", "z\nb"),
+        ] {
+            for (old, new) in [(a, b), (b, a)] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("sample");
+                let db = Db::open_app(&dir.path().join("app.db")).unwrap();
+                std::fs::write(&path, new).unwrap();
+                let patch = unified_diff("sample", Some(old), Some(new));
+                rewind::record(&db, "s", "t", Some(patch)).await.unwrap();
+                let preview = rewind::apply(&db, "s", dir.path(), "t", true, "")
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), new.as_bytes());
+                rewind::apply(
+                    &db,
+                    "s",
+                    dir.path(),
+                    "t",
+                    false,
+                    preview["previewToken"].as_str().unwrap(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), old.as_bytes());
+            }
+        }
+    }
+
     #[test]
     fn workspace_relative_blocks_escape_and_git_dir() {
         let dir = tempfile::tempdir().unwrap();
@@ -422,5 +424,8 @@ mod tests {
         assert!(workspace_relative(dir.path(), "/etc/passwd").is_none());
         assert!(workspace_relative(dir.path(), "../escape.txt").is_none());
         assert!(workspace_relative(dir.path(), ".git/config").is_none());
+        for name in ["note ", "one\\two", "one\ntwo", "one\ttwo"] {
+            assert!(workspace_relative(dir.path(), name).is_none());
+        }
     }
 }

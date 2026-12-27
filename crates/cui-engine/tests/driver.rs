@@ -1,6 +1,5 @@
 //! Drives the real SessionManager against `fake-claude` (no API calls).
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use cui_engine::claude::{
@@ -12,21 +11,9 @@ use cui_engine::store::{APP_MIGRATIONS, Db};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-/// Builds fake-claude once per test binary (parallel rebuilds would race with spawning it).
-fn fake_claude() -> PathBuf {
-    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "-q", "-p", "fake-claude"])
-            .current_dir(&root)
-            .status()
-            .expect("cargo build fake-claude");
-        assert!(status.success());
-        root.join("target/debug/fake-claude")
-    })
-    .clone()
-}
+#[path = "../../../tools/fake-claude/test_binary.rs"]
+mod fixture;
+use fixture::fake_claude;
 
 async fn manager() -> (SessionManager, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();

@@ -78,6 +78,69 @@ test("check without installing, opt in, and follow a rollback without updating C
   check();
 });
 
+test("a rejected switch change keeps the saved state and the external label working", async ({ page }) => {
+  const changes: boolean[] = [];
+  let reads = 0;
+  await page.route("**/api/control/updates", (route) => {
+    if (route.request().method() === "POST") {
+      changes.push(route.request().postDataJSON().enabled);
+      return route.fulfill({ status: 409, json: { error: { message: "Update already in progress" } } });
+    }
+    reads++;
+    return route.fulfill({ json: initial });
+  });
+  await page.goto("/control?section=advanced");
+  const toggle = panel(page).getByRole("switch", { name: "Automatic ExUI updates" });
+  await toggle.scrollIntoViewIfNeeded();
+  await expect(toggle.locator("canvas[data-painted]")).toBeVisible();
+  await expect(toggle).toBeChecked();
+  for (const activate of [
+    () => toggle.click(),
+    () => toggle.press("Space"),
+    () => panel(page).getByText("Automatic updates", { exact: true }).click(),
+  ]) {
+    const requests = changes.length;
+    const before = reads;
+    await activate();
+    await expect.poll(() => changes.length).toBe(requests + 1);
+    await expect.poll(() => reads).toBeGreaterThan(before);
+    await expect(toggle).toBeEnabled();
+    await expect(toggle).toBeChecked();
+    await expect(toggle.locator("canvas[data-painted]")).toBeVisible();
+  }
+  expect(changes).toEqual([false, false, false]);
+});
+
+test("a poll that locks a switch cancels the gesture even if the lock clears before release", async ({ page }) => {
+  const changes: boolean[] = [];
+  let status = "waiting";
+  await page.route("**/api/control/updates", (route) => {
+    if (route.request().method() === "POST") changes.push(route.request().postDataJSON().enabled);
+    return route.fulfill({ json: { ...initial, status, availableVersion: "1.2.4" } });
+  });
+  await page.goto("/control?section=advanced");
+  const toggle = panel(page).getByRole("switch", { name: "Automatic ExUI updates" });
+  await toggle.scrollIntoViewIfNeeded();
+  await expect(toggle).toBeEnabled();
+  const box = (await toggle.boundingBox())!;
+  await page.mouse.move(box.x + 60, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 28, box.y + box.height / 2, { steps: 6 });
+  status = "checking";
+  await expect(toggle).toBeDisabled();
+  status = "waiting";
+  await expect(toggle).toBeEnabled();
+  const nextPoll = page.waitForResponse((response) =>
+    response.url().endsWith("/api/control/updates") && response.request().method() === "GET");
+  await page.mouse.up();
+  await nextPoll;
+  expect(changes).toHaveLength(0);
+  await toggle.press("Space");
+  await expect.poll(() => changes.length).toBe(1);
+  await expect(toggle).toBeEnabled();
+  expect(changes).toEqual([false]);
+});
+
 test("signed update errors stay legible in narrow, dark and enlarged layouts", async ({ page }) => {
   const check = watchConsole(page);
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });

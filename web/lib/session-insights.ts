@@ -202,7 +202,7 @@ export function plans(calls: ToolCall[], pending: PendingInput[]): PlanEntry[] {
   for (const c of calls) {
     if (c.name !== "ExitPlanMode") continue;
     const awaiting = pending.some((p) => p.kind === "plan" && p.toolUseId === c.id);
-    const status: PlanStatus = awaiting ? "awaiting" : c.status === "done" ? "approved" : c.status === "error" ? "rejected" : c.status === "running" ? "awaiting" : "stopped";
+    const status: PlanStatus = awaiting ? "awaiting" : c.status === "done" ? "approved" : c.status === "error" ? "rejected" : "stopped";
     out.push({
       callId: c.id,
       plan: str(c.input.plan),

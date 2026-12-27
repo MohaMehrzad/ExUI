@@ -20,7 +20,7 @@ const env = {
   EXUI_CODEX_BIN: process.env.EXUI_CODEX_BIN, EXUI_E2E_DIR: scratch, CODEX_HOME: join(scratch, "codex"),
   EXUI_DATA_DIR: join(scratch, "data"), EXUI_LOG_DIR: join(scratch, "logs"),
 };
-const app = spawn(process.execPath, [join(root, "scripts/native-harness.mjs"), "--team"], { env, cwd: scratch, stdio: "ignore" });
+const app = spawn(process.execPath, [join(root, "scripts/native-harness.mjs"), "--team"], { env, cwd: scratch, stdio: ["ignore", "ignore", "inherit"] });
 const closed = once(app, "close");
 const cli = (...args) => spawnSync(binary, args, { env, cwd: scratch, encoding: "utf8", timeout: 5000 });
 const routes = () => {
@@ -123,14 +123,22 @@ try {
   assert(!initialPage.model || initialPage.model.startsWith("gpt-"), "Antigravity cannot override native resume settings");
   console.log("PASS trust and validation, Astra plan and review, Neon workspace, exact history match");
 
+  // Final review advances the saved partial checkpoint once. Subsequent
+  // changes to a rating advance it once each, duplicate votes never do.
+  assert.equal(first.revision, 1);
+  assert.equal(saved.team.revision, first.revision);
   const rating = { turnId: first.turnId, messageId: first.messageId, model: google, helpful: true };
   await request(endpoint("/team-rating"), { ...rating, messageId: "wrong-answer" }, 404);
   const vote = (helpful) => request(endpoint("/team-rating"), { ...rating, helpful });
-  assert.equal((await vote(true)).revision, 1);
-  assert.equal((await vote(true)).revision, 1);
-  assert.equal((await vote(false)).agents[0].helpful, false);
-  assert.equal((await vote(null)).agents[0].helpful, null);
-  assert.equal((await vote(true)).revision, 4);
+  assert.equal((await vote(true)).revision, first.revision + 1);
+  assert.equal((await vote(true)).revision, first.revision + 1);
+  const changed = await vote(false);
+  assert.equal(changed.agents[0].helpful, false);
+  assert.equal(changed.revision, first.revision + 2);
+  const cleared = await vote(null);
+  assert.equal(cleared.agents[0].helpful, null);
+  assert.equal(cleared.revision, first.revision + 3);
+  assert.equal((await vote(true)).revision, first.revision + 4);
   const rated = (await request("/api/control/agent-team")).performance[0];
   assert.equal(rated.helpful, 1);
   assert.equal(rated.rated, 1);
@@ -183,10 +191,26 @@ try {
   assert.equal(latest.team.phase, "executing");
   assert.equal(existsSync(join(cwd, "denied-sentinel.txt")), false);
   await request(endpoint("/answer"), { inputId: pending.id, response: { behavior: "deny", message: "Leave the fixture alone." } }, 204);
-  const declined = await finished(gate, "partial");
+  // ACP carries the permission decision alone. By the time the next
+  // snapshot arrives, the queued correction can already be complete.
+  const declined = await until("saved denial", async () =>
+    (await transcript()).records.find((r) => r.team?.clientUuid === gate.messageUuid)?.team);
+  assert.equal(declined.phase, "partial");
   assert(!declined.answer && !routes().some((r) => r.which === "APPROVE" && r.stage === "review"));
   const approvalCalls = routes().filter((r) => r.which === "APPROVE" && r.stage === "workspace");
-  assert(approvalCalls.length > 0 && approvalCalls.every((r) => r.model === google && r.transport === "antigravity-acp"));
+  assert.equal(approvalCalls.length, 1);
+  assert.equal(approvalCalls[0].model, google);
+  assert.equal(approvalCalls[0].transport, "antigravity-acp");
+  await until("saved denial correction", async () => {
+    const snap = await status();
+    return snap?.team?.clientUuid !== gate.messageUuid && snap?.team?.finishedAt && snap.team.phase === "complete";
+  });
+  const correction = routes().filter((r) => r.sawCorrection);
+  assert.equal(correction.length, 1);
+  assert.equal(correction[0].model, google);
+  assert.equal(correction[0].sessionId, approvalCalls[0].sessionId);
+  assert.equal(correction[0].hasReport, false);
+  assert.equal((await transcript()).records.filter((r) => r.type === "user" && r.message.content[0]?.text === "Leave the fixture alone.").length, 1);
   assert.equal(existsSync(join(cwd, "denied-sentinel.txt")), false);
   console.log("PASS native ACP approval, denial and no stale review after changed instructions");
 
@@ -461,12 +485,46 @@ try {
   assert(routes().some((r) => r.which === "IMGTEAM" && r.stage === "workspace" && r.transport === "antigravity-acp" && r.hasImage));
   assert(routes().some((r) => r.which === "IMGTEAM" && r.stage === "review" && r.transport === "antigravity-acp" && r.hasImage));
   console.log("PASS direct Neon and team mode forward images via agy acp and persist them in history");
+
+  const quit = await send("QUITAFTEREDIT", direct);
+  await until("mixed edit and partial reply", async () => {
+    const snap = await status();
+    return snap?.team?.clientUuid === quit.messageUuid && JSON.stringify(snap.inflight).includes("partial after write");
+  });
+  await stop();
+  assert.equal(readFileSync(join(cwd, "stopped-edit.txt"), "utf8"), "before stop\n");
+  const checkStoppedEdit = async () => {
+    const rows = (await transcript()).records;
+    const prompts = rows.filter((r) => r.message?.content?.[0]?.text === text("QUITAFTEREDIT"));
+    assert.equal(prompts.length, 1, "Exactly one stopped workspace prompt");
+    const turn = prompts[0].turnId;
+    assert(turn);
+    const content = rows.filter((r) => r.turnId === turn).flatMap((r) => r.message?.content ?? []);
+    assert.equal(content.filter((b) => b.type === "tool_use" && b.input?.file_path?.endsWith("stopped-edit.txt")).length, 1);
+    assert.equal(content.filter((b) => b.type === "tool_result").length, 1);
+    assert.equal(content.filter((b) => b.text === "partial after write").length, 1);
+    assert(rows.some((r) => r.turnId === turn && r.team?.phase === "stopped"));
+    return turn;
+  };
+  const anchor = await checkStoppedEdit();
+  await finished(await send("AFTERQUIT", direct));
+  assert.equal(await checkStoppedEdit(), anchor);
+  assert.equal(routes().filter((r) => r.which === "QUITAFTEREDIT").length, 1);
+  const rewind = (body) => request(endpoint("/control"), { subtype: "rewind_files", body: { user_message_id: anchor, ...body } });
+  const check = await rewind({ dry_run: true });
+  assert.deepEqual(check.filesChanged, ["stopped-edit.txt"]);
+  assert(check.previewToken);
+  assert.equal((await rewind({ dry_run: false, previewToken: check.previewToken })).canRewind, true);
+  assert(!existsSync(join(cwd, "stopped-edit.txt")));
+  assert.equal(readFileSync(join(cwd, "exui-check.txt"), "utf8"), "Synthetic local test\n");
+  console.log("PASS closing and resuming a mixed workspace retains one prompt, partial reply and reversible edit");
   await stop();
 } catch (e) {
   console.error("Team fixture", JSON.stringify({ state: latest?.state, phase: latest?.team?.phase, warnings: latest?.team?.warnings, routes: routes().slice(-5) }));
   throw e;
 } finally {
   if (app.exitCode === null && !app.signalCode) app.kill("SIGTERM");
-  await closed;
+  const [code, signal] = await closed;
   rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  assert.equal(code, 0, "Native fixture failed" + (signal ? " with " + signal : ""));
 }

@@ -1,5 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,9 @@ const native = process.env.EXUI_NATIVE_E2E === "1";
 const sandbox = realpathSync(process.env.EXUI_E2E_DIR ?? mkdtempSync(join(tmpdir(), native ? "exui-native-" : "exui-e2e-")));
 process.env.EXUI_E2E_DIR = sandbox;
 const port = 7720;
+if (!native) {
+  for (const name of ["codex/sessions", "project"]) mkdirSync(join(sandbox, name), { recursive: true });
+}
 
 export const e2eEnv = {
   EXUI_DATA_DIR: join(sandbox, "data"),
@@ -20,7 +23,7 @@ export const e2eEnv = {
   CODEX_HOME: join(sandbox, "codex"),
   EXUI_CODEX_BIN: native ? (process.env.EXUI_CODEX_BIN ?? join(homedir(), ".local/bin/codex")) : join(root, "target/release/fake-claude"),
   // The standalone Codex fixture must never discover accounts on the host.
-  ...(!native && { EXUI_AGY_BIN: "" }),
+  ...(!native && { EXUI_AGY_BIN: "", HOME: sandbox, SHELL: "/bin/sh" }),
   FAKE_CLAUDE_CHUNK_MS: "20",
 };
 
@@ -46,10 +49,10 @@ export default defineConfig({
     { name: "short", use: { ...devices["iPhone 13 landscape"], channel: "chrome", defaultBrowserType: "chromium" }, testMatch: /shapes\.spec\.ts/ },
   ],
   webServer: {
-    command: native ? "node ../scripts/native-harness.mjs" : `mkdir -p "${join(sandbox, "codex/sessions")}" "${join(sandbox, "project")}" && ${join(root, "target/release/exui")} serve --port ${port}`,
+    command: native ? "node ../scripts/native-harness.mjs" : `../target/release/exui serve --port ${port}`,
     url: `http://127.0.0.1:${port}/api/health`,
     env: { ...e2eEnv, EXUI_E2E_DIR: sandbox },
-    gracefulShutdown: { signal: "SIGTERM", timeout: 15000 },
+    gracefulShutdown: { signal: "SIGTERM", timeout: 40000 },
     reuseExistingServer: false,
     timeout: 30_000,
   },

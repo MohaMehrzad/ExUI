@@ -274,7 +274,7 @@ fn validates_limits_ids_and_separate_roles() {
 }
 
 // No request may reach an installed model or the user's home during these tests.
-fn fixtures() -> (tempfile::TempDir, Providers) {
+pub(crate) fn fixtures() -> (tempfile::TempDir, Providers) {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("agent");
     std::fs::write(&exe,r#"#!/usr/bin/env python3
@@ -304,6 +304,7 @@ def answer(model,prompt,schema):
             tasks.append(dict(model='gpt-6.2-sol',role='review',task='check',reason='fit'))
         return dict(plan='independent checks',assignments=tasks)
     if 'usedModels' in schema:
+        open(os.path.join(os.environ['HOME'],'synthesis'),'w').close()
         assert 'verified workspace evidence' in prompt
         if 'bad-credit' in prompt: other='gemini-test'
         return dict(answer='reviewed by '+model,usedModels=[other])
@@ -317,7 +318,9 @@ if sys.argv[1]=='models':
     print('claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)')
 elif sys.argv[1]=='usage':
     path=os.path.join(os.environ['HOME'],'depleted')
-    if os.path.exists(path):
+    if os.path.exists(os.path.join(os.environ['HOME'],'quota-ok')):
+        emit(dict(status='SUCCESS',response='Gemini Models\tWeekly Limit Remaining\t40%'))
+    elif os.path.exists(path):
         with open(path) as f: group=f.read()
         emit(dict(status='SUCCESS',response=group+'\tWeekly Limit Remaining\t60%\n'+group+'\tFive Hour Limit Remaining\t0%'))
     else:
@@ -326,7 +329,18 @@ elif sys.argv[1]=='app-server':
     assert read()['method']=='initialize'
     emit(dict(id=1,result={}))
     assert read()['method']=='initialized'
-    p=read()['params']
+    request=read()
+    if request['method']=='model/list':
+        open(os.path.join(os.environ['HOME'],'asked-models'),'w').close()
+        if os.path.exists(os.path.join(os.environ['HOME'],'list-offline')):
+            emit(dict(id=request['id'],error=dict(code=503)))
+            sys.exit(0)
+        if os.path.exists(os.path.join(os.environ['HOME'],'list-empty')):
+            emit(dict(id=request['id'],result=dict(data=[])))
+            sys.exit(0)
+        emit(dict(id=request['id'],result=dict(data=[dict(model='gpt-6.3-astra',displayName='Astra',supportedReasoningEfforts=[dict(reasoningEffort='ultra')])])))
+        sys.exit(0)
+    p=request['params']
     assert p['model'].startswith('gpt-')
     assert p['isolatedDynamicTools'] and p['ephemeral'] and p['dynamicTools']==[] and p['environments']==[]
     provider='other' if p['model']=='gpt-mismatch' else 'fixture'
@@ -427,6 +441,7 @@ async fn review(p: &Providers, run: TeamRun, prompt: &str) -> anyhow::Result<Tea
         json!({"request":prompt}),
         "verified workspace evidence".into(),
         ReviewContext {
+            pack: None,
             db: db(),
             cwd: "/".into(),
             models: vec![],
@@ -720,13 +735,14 @@ async fn memory_egress_at_both_cli_boundaries_requires_current_consent() {
             None,
         )
     };
-    let review = |run, input| {
+    let review = |run, input, pack| {
         Job::review(
             providers.clone(),
             run,
             input,
             "verified workspace evidence".into(),
             ReviewContext {
+                pack,
                 db: db.clone(),
                 cwd: cwd.clone(),
                 models: models.clone(),
@@ -742,10 +758,13 @@ async fn memory_egress_at_both_cli_boundaries_requires_current_consent() {
             share(1, true).await.unwrap();
         }
         std::fs::write(&log, "").unwrap();
-        let StageOutput { run, input, .. } = finish(prepare()).await.unwrap();
+        let StageOutput {
+            run, input, pack, ..
+        } = finish(prepare()).await.unwrap();
         assert_eq!(input["projectMemory"].is_object(), enabled);
         assert_eq!(run.memory, enabled.then(|| vec![record.id.clone()]));
-        let StageOutput { run: reviewed, .. } = finish(review(run, input)).await.unwrap();
+        let StageOutput { run: reviewed, .. } =
+            finish(review(run, input, pack.map(|p| *p))).await.unwrap();
         assert_eq!(reviewed.phase, TeamPhase::Complete);
         let trace: Vec<Value> = std::fs::read_to_string(&log)
             .unwrap()
@@ -775,10 +794,14 @@ async fn memory_egress_at_both_cli_boundaries_requires_current_consent() {
 
     // A revocation between the real workspace stage and cross-provider
     // verification must also prevent resending derivatives of the old packet.
-    let StageOutput { run, input, .. } = finish(prepare()).await.unwrap();
+    let StageOutput {
+        run, input, pack, ..
+    } = finish(prepare()).await.unwrap();
     let before = std::fs::read(&log).unwrap();
     share(2, false).await.unwrap();
-    let err = finish(review(run, input)).await.unwrap_err();
+    let err = finish(review(run, input, pack.map(|p| *p)))
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains("project evidence changed"),
         "{err}"
@@ -930,6 +953,7 @@ else:
         prepared.input,
         "workspace reply".into(),
         ReviewContext {
+            pack: None,
             db: db(),
             cwd: "/".into(),
             models,
@@ -1016,7 +1040,10 @@ emit(dict(event='result', result=dict(status='SUCCESS', structured_output=out)))
         events: &tx,
         verification: None,
     }
-    .run_with_deadline(&mut run, Some(std::time::Duration::from_millis(750)))
+    .run_with_deadline(
+        &mut run,
+        Some(tokio::time::Instant::now() + std::time::Duration::from_millis(750)),
+    )
     .await
     .unwrap();
     assert!(!completed);
@@ -1113,4 +1140,286 @@ async fn live_team_prepare_and_workspace_with_real_clis() {
     }
     println!("LIVE WORKSPACE: {ws}");
     assert!(ws.contains("answer"), "{ws}");
+}
+
+pub(crate) async fn shared_pack(db: &crate::store::Db, cwd: &std::path::Path) -> memory::Pack {
+    let scope = memory::read(db, cwd).await.unwrap().scope;
+    let edit = |v: Value| memory::change(db, cwd, &scope, serde_json::from_value(v).unwrap());
+    edit(json!({"action":"save","expectedRevision":0,"text":"Synthetic blue project memo TestNoteViolet777"})).await.unwrap();
+    edit(json!({"action":"policy","expectedRevision":1,"chatgpt":true,"antigravity":true}))
+        .await
+        .unwrap();
+    let pack = memory::pack(db, cwd, "Plan the example").await.unwrap();
+    assert_eq!(pack.ids.len(), 1);
+    pack
+}
+
+pub(crate) async fn withdraw_pending(db: &crate::store::Db, cwd: &std::path::Path, regrant: bool) {
+    let scope = memory::read(db, cwd).await.unwrap().scope;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !cwd.join("handshake_pending").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let share = |revision: u64, on: bool| {
+        memory::change(db,cwd,&scope,
+        serde_json::from_value(json!({"action":"policy","expectedRevision":revision,"chatgpt":on,"antigravity":on})).unwrap())
+    };
+    share(2, false).await.unwrap();
+    if regrant {
+        share(3, true).await.unwrap();
+    }
+    std::fs::write(cwd.join("continue_handshake"), "").unwrap();
+}
+
+#[tokio::test]
+async fn final_call_is_reserved_before_optional_verification() {
+    for max in [6, 7] {
+        let (dir, p) = fixtures();
+        let models = vec![
+            json!({"value":ASTRA,"supportedEffortLevels":["xhigh"]}),
+            json!({"value":SOL}),
+            json!({"value":"gpt-6.2-astra"}),
+            json!({"value":"gpt-6.1-terra"}),
+        ];
+        let mut opts = options(TeamLead::Astra);
+        opts.limit = 4;
+        opts.max_calls = Some(max);
+        opts.workspace = Some(WorkspaceExecutor {
+            model: NEON.into(),
+            effort: None,
+        });
+        opts.workers = vec![
+            NEON.into(),
+            SOL.into(),
+            "gpt-6.2-astra".into(),
+            "gpt-6.1-terra".into(),
+        ];
+        opts.validate().unwrap();
+        let prompt = "Implement the example";
+        let mut run = TeamRun::new(opts, NEON.into(), prompt);
+        let catalog = routing::Catalog::discover(&p, &models, &mut run)
+            .await
+            .unwrap();
+        let cards = catalog.candidates(&run).unwrap();
+        for name in run.options.workers.clone() {
+            let mut a = routing::extra(
+                &run,
+                &cards,
+                name,
+                "coding",
+                "Completed fixture task".into(),
+                "production",
+                vec![],
+            )
+            .unwrap();
+            a.state = AgentState::Done;
+            a.output = "done".into();
+            run.agents.push(a);
+        }
+        run.calls = Some(5);
+        run.phase = TeamPhase::Reviewing;
+        let mut job = Job::review(
+            p,
+            run,
+            json!({"request":prompt}),
+            "verified workspace evidence".into(),
+            ReviewContext {
+                pack: None,
+                db: db(),
+                cwd: dir.path().into(),
+                models,
+                changes: Value::Null,
+                catalog: Some(catalog),
+                images: vec![],
+            },
+        );
+        let r = loop {
+            if let Update::Finished(s) = job.next().await {
+                break s.unwrap().run;
+            }
+        };
+        assert_eq!(r.calls, Some(max));
+        assert_eq!(r.agents.len(), if max == 6 { 4 } else { 5 });
+        assert!(r.agents.iter().all(|a| a.state == AgentState::Done));
+        assert!(r.answer.contains(ASTRA), "{r:?}");
+    }
+}
+
+#[tokio::test]
+async fn exhausted_review_lead_is_never_called_even_without_a_verifier() {
+    for verify in [true, false] {
+        let (dir, p) = fixtures();
+        let mut opts = options(TeamLead::Neon);
+        opts.workspace = Some(WorkspaceExecutor {
+            model: NEON.into(),
+            effort: None,
+        });
+        let (prepared, _) = prepare(&p, opts, "test").await;
+        let mut run = prepared.unwrap();
+        run.options.share_changes = Some(verify);
+        std::fs::write(dir.path().join("depleted"), "Gemini Models").unwrap();
+        assert!(p.catalog().await.limits.iter().any(|w| w.remaining == 0));
+        let err = review(&p, run, "test").await.unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err:#}");
+        assert!(!dir.path().join("synthesis").exists());
+    }
+}
+
+#[tokio::test]
+async fn antigravity_only_neon_teams_plan_run_and_review_with_one_available_specialist() {
+    for manual in [true, false] {
+        let (dir, p) = fixtures();
+        let p = p.without_codex();
+        let exe = dir.path().join("agent");
+        let mock = std::fs::read_to_string(&exe).unwrap();
+        std::fs::write(
+            &exe,
+            mock.replace("usedModels=[other]", "usedModels=['T1']")
+                .lines()
+                .filter(|line| !line.contains("print('claude-sonnet-"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let mut opts = options(TeamLead::Neon);
+        let worker = "claude-opus-5-5-high";
+        if manual {
+            opts.workers = vec![worker.into()];
+        }
+        opts.workspace = Some(WorkspaceExecutor {
+            model: NEON.into(),
+            effort: None,
+        });
+        let prompt = "Implement and validate the feature route-opus";
+        let (prepared, _) = prepare(&p, opts.clone(), prompt).await;
+        let run = prepared.unwrap();
+        assert_eq!(run.agents.len(), 1);
+        assert_eq!(run.agents[0].model, worker);
+        assert_eq!(run.agents[0].state, AgentState::Done);
+        assert_eq!(run.phase, TeamPhase::Executing);
+        let reviewed = review(&p, run, prompt).await.unwrap();
+        assert!(reviewed.answer.contains(NEON), "{reviewed:?}");
+        std::fs::write(dir.path().join("depleted"), "Claude Models").unwrap();
+        let (result, _) = prepare(&p, opts, prompt).await;
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(if manual {
+                "exhausted"
+            } else {
+                "No available specialists"
+            }),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unavailable_codex_catalog_only_allows_rosters_without_gpt_dependencies() {
+    for scenario in ["list-offline", "list-empty"] {
+        let (dir, providers) = fixtures();
+        std::fs::write(dir.path().join(scenario), "").unwrap();
+        let mut opts = options(TeamLead::Neon);
+        opts.workspace = Some(WorkspaceExecutor {
+            model: NEON.into(),
+            effort: None,
+        });
+        for choice in ["automatic", "claude", "gpt", "astra", "executor"] {
+            let mut selected = opts.clone();
+            match choice {
+                "claude" => selected.workers = vec!["claude-opus-5-5-high".into()],
+                "gpt" => selected.workers = vec![SOL.into()],
+                "astra" => selected.lead = TeamLead::Astra,
+                "executor" => {
+                    selected.workspace = Some(WorkspaceExecutor {
+                        model: SOL.into(),
+                        effort: None,
+                    })
+                }
+                _ => {}
+            }
+            let mut run = TeamRun::new(selected, NEON.into(), "test");
+            let catalog = routing::Catalog::discover(&providers, &[], &mut run).await;
+            if matches!(choice, "automatic" | "claude") {
+                let cards = catalog.unwrap().candidates(&run).unwrap();
+                assert!(!cards.is_empty());
+                assert!(cards.keys().all(|id| !id.starts_with("gpt-")));
+                assert!(
+                    run.warnings
+                        .iter()
+                        .any(|w| w.contains("GPT discovery failed"))
+                );
+            } else {
+                assert!(catalog.is_err(), "{choice}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn quota_zero_survives_unknown_and_only_positive_usage_releases_the_lead() {
+    for recovered in [false, true] {
+        let (dir, p) = fixtures();
+        let positive = dir.path().join("quota-ok");
+        std::fs::write(&positive, "").unwrap();
+        let options = with_executor("claude-sonnet-5-5-medium");
+        let mut run = TeamRun::new(options, "claude-sonnet-5-5-medium".into(), "test");
+        let models = vec![json!({"value":SOL})];
+        let mut catalog = routing::Catalog::discover(&p, &models, &mut run)
+            .await
+            .unwrap();
+        std::fs::remove_file(&positive).unwrap();
+        let marker = dir.path().join("depleted");
+        std::fs::write(&marker, "Gemini Models").unwrap();
+        catalog
+            .refresh_executor_after_plan(&p, &models, &run)
+            .await
+            .unwrap();
+        std::fs::remove_file(marker).unwrap();
+        if recovered {
+            std::fs::write(&positive, "").unwrap();
+        }
+        let mut job = Job::review(
+            p,
+            run,
+            json!({"request":"test"}),
+            "verified workspace evidence".into(),
+            ReviewContext {
+                db: db(),
+                pack: None,
+                cwd: dir.path().into(),
+                models,
+                changes: Value::Null,
+                catalog: Some(catalog),
+                images: vec![],
+            },
+        );
+        let outcome = loop {
+            if let Update::Finished(r) = job.next().await {
+                break r;
+            }
+        };
+        if !recovered {
+            assert!(outcome.unwrap_err().to_string().contains("exhausted"));
+        }
+        assert_eq!(dir.path().join("synthesis").exists(), recovered);
+    }
+}
+
+#[tokio::test]
+async fn provider_recovery_during_review_cannot_expand_the_approved_roster() {
+    let (dir, p) = fixtures();
+    let mut run = TeamRun::new(with_executor(NEON), NEON.into(), "Implement a feature");
+    std::fs::write(dir.path().join("list-offline"), "").unwrap();
+    let catalog = routing::Catalog::discover(&p, &[], &mut run).await.unwrap();
+    std::fs::remove_file(dir.path().join("list-offline")).unwrap();
+    std::fs::remove_file(dir.path().join("asked-models")).unwrap();
+    let review = routing::Catalog::for_review(&p, &[], &run, Some(&catalog))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!dir.path().join("asked-models").exists());
+    assert!(review.cards.keys().all(|id| !id.starts_with("gpt-")));
 }

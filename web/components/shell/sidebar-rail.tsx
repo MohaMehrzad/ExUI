@@ -1,35 +1,38 @@
 "use client";
 
 import clsx from "clsx";
-import { LayoutGrid, PanelLeftOpen, Search, Settings, SquarePen } from "lucide-react";
+import { BookOpen, LayoutGrid, PanelLeftOpen, Search, Settings, SquarePen } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense } from "react";
-import { Logo } from "@/components/shell/sidebar";
+import { Logo } from "@/components/logo";
 import { IconButton, StatusDot, Tooltip } from "@/components/ui";
 import { useSessionsList } from "@/lib/queries";
-import { useApp } from "@/lib/store";
+import { useApp, useCan } from "@/lib/store";
 import type { RunState } from "@/lib/types";
 
 const BUSY: RunState[] = ["running", "awaiting_input", "starting"];
 const STATE_TEXT: Partial<Record<RunState, string>> = { running: "working", awaiting_input: "needs you", starting: "starting" };
 
 /** The narrow sidebar: navigation icons and the sessions that are busy or waiting for you. */
-export function SidebarRail({ expandLabel, onExpand }: { expandLabel: string; onExpand(): void }) {
+export function SidebarRail({ expandLabel, onExpand, onGuide }: { expandLabel: string; onExpand(): void; onGuide(): void }) {
   const router = useRouter();
+  const canChat = useCan("chat");
   const setPalette = useApp((s) => s.setPalette);
   const connection = useApp((s) => s.connection);
   return (
-    <nav aria-label="Sessions" className="glass-pane flex h-full w-14 shrink-0 flex-col items-center gap-1 border-r border-edge py-2 short:w-[52px] short:py-1.5">
+    <nav data-glass-skip="" aria-label="Sessions" className="floating-sidebar my-2 ml-2 flex w-14 shrink-0 flex-col items-center gap-1 overflow-y-auto rounded-pane py-2 [&>*]:shrink-0 short:my-1 short:ml-1 short:w-[52px] short:py-1.5">
       <Link href="/" aria-label="ExUI home" className="mb-1 flex size-9 items-center justify-center rounded-control">
         <Logo />
       </Link>
       <IconButton label={expandLabel} onClick={onExpand}>
         <PanelLeftOpen className="size-4" />
       </IconButton>
-      <IconButton label="New session" onClick={() => router.push("/")}>
-        <SquarePen className="size-4" />
-      </IconButton>
+      {canChat && (
+        <IconButton label="New session" onClick={() => router.push("/")}>
+          <SquarePen className="size-4" />
+        </IconButton>
+      )}
       <IconButton label="Search" onClick={() => setPalette(true)}>
         <Search className="size-4" />
       </IconButton>
@@ -40,6 +43,9 @@ export function SidebarRail({ expandLabel, onExpand }: { expandLabel: string; on
         <ActiveSessions />
       </Suspense>
       <div className="flex-1" />
+      <IconButton label="Getting started" onClick={onGuide}>
+        <BookOpen className="size-4" />
+      </IconButton>
       <Tooltip content="Control Center" side="right">
         <Link
           href="/control"
@@ -80,7 +86,7 @@ function ActiveSessions() {
               aria-current={s.sessionId === activeId ? "page" : undefined}
               onClick={() => router.push(`/s?id=${s.sessionId}`)}
               className={clsx(
-                "relative flex size-9 items-center justify-center rounded-control text-[13px] font-medium transition-colors",
+                "relative flex size-9 pointer-coarse:size-11 items-center justify-center rounded-control text-[13px] font-medium transition-colors",
                 s.sessionId === activeId ? "bg-press text-fg" : "text-fg-muted hover:bg-hover hover:text-fg",
               )}
             >

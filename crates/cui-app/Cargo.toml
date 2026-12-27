@@ -21,3 +21,4 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 clap.workspace = true
 libc.workspace = true
+tempfile = "3"

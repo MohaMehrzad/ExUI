@@ -1,0 +1,540 @@
+/* The renderer only sees this field. Its coordinates stay fixed as the
+   workspace scrolls, so separate lenses reflect the same sheet of colour. */
+.glass-grid {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  background-color: var(--field-base);
+  background-image: var(--field);
+}
+[data-glass="solid"] .glass-grid { display: none; }
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-glass="auto"] .glass-grid { display: none; }
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .glass-grid { display: none; }
+  .glass-plane { outline: 1px solid currentColor; }
+}
+
+/* Keep editors, popovers, focus rings and drop targets outside the optical layer.
+   The kit replaces the CSS fallback only after its first successful draw. */
+.liquid {
+  isolation: isolate;
+  position: relative;
+  background-image: var(--lens-glow);
+  -webkit-backdrop-filter: var(--lens-filter);
+  backdrop-filter: var(--lens-filter);
+  box-shadow: var(--lens-depth);
+}
+.glass-plane {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background-color: var(--raised-bg);
+}
+/* Kit pixels include an opaque snapshot. Keep the refraction at the rim,
+   let the browser composite the live view through the center. The mask
+   belongs on the stationary layer, never on the input or its focus ring. */
+.glass-plane[data-glass-ready] {
+  --rim-fade: rgb(0 0 0 / .68), transparent 7px;
+  mask-image:
+    linear-gradient(to bottom, var(--rim-fade)),
+    linear-gradient(to top, var(--rim-fade)),
+    linear-gradient(to right, var(--rim-fade)),
+    linear-gradient(to left, var(--rim-fade)),
+    linear-gradient(rgb(0 0 0 / var(--lens-face)) 0 0);
+}
+[data-glass-host] {
+  /* The kit infers tone from the first nontransparent ancestor's RGB.
+     A white reflection over a dark page mustn't turn the lens white. */
+  --glass-tint: var(--field-base);
+  position: relative;
+  isolation: isolate;
+  /* The canvas has transparent padding for spring motion. Keep that padding
+     out of scrollable layouts, with room to show the kit's shadows. */
+  overflow: clip;
+}
+[data-glass-host]:not(.popup-plane) { overflow-clip-margin: 12px; }
+.glass-plane[data-glass-host] { position: absolute; }
+/* These stationary surfaces reach the screen edges on phones. Keep the
+   renderer's full height and crop its symmetric shadow padding in width. */
+.usage-strip .glass-plane > canvas,
+.popup-plane > canvas {
+  left: 0 !important;
+  width: 100% !important;
+  object-fit: cover;
+}
+.popup-plane[data-glass-host] {
+  background: none;
+  box-shadow: none;
+}
+[data-glass-host][data-glass-ready] {
+  transition-property: color, opacity;
+}
+[data-glass-host][data-glass-ready]:enabled:active { scale: none; }
+[data-glass-host]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Interactive controls move their canvas with the pointer. Keep their live
+   background visible too, without fading labels, primary actions or the
+   traveling selection lens (which carries its own text). */
+:is(.new-session,.example,.settings-search)[data-glass-ready] > canvas,
+.segments[data-glass-ready] > canvas:first-of-type {
+  opacity: calc(.26 + var(--lens-face) * .95);
+}
+:is(.new-session,.example)[data-glass-ready]::before,
+.settings-search[data-glass-ready]::after,
+.segments[data-glass-ready]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background-image: var(--lens-glow);
+  box-shadow: inset 0 0 0 1px var(--lens-rim), var(--edge-light);
+}
+
+/* Large surfaces use the compositor, avoiding a display-sized WebGL texture
+   on every sidebar frame. Their interiors follow the workspace underneath. */
+.floating-sidebar, .floating-dock > div, .new-session {
+  position: relative;
+  background-color: var(--pane-bg);
+  background-image: var(--lens-glow);
+  -webkit-backdrop-filter: var(--lens-filter);
+  backdrop-filter: var(--lens-filter);
+  box-shadow: var(--lens-depth);
+}
+/* A one-pixel catchlight, strongest on opposing corners. A browser without
+   mask compositing keeps the regular rim and never paints across the face. */
+@supports (mask-composite: exclude) {
+  aside.floating-sidebar::after, .floating-dock > div::after, .liquid::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    pointer-events: none;
+    opacity: var(--glass-active);
+    background: linear-gradient(128deg, rgb(238 247 255 / .36), transparent 22%, transparent 69%, rgb(236 246 255 / .2));
+    mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    mask-composite: exclude;
+  }
+}
+.floating-dock {
+  padding: 6px 10px 10px 2px;
+}
+.floating-dock > div {
+  border-radius: var(--radius-pane);
+  overflow: hidden;
+}
+.conversation-pane + [role="separator"][aria-orientation="vertical"] > span { height: 2.75rem; width: 3px; }
+.conversation-pane + [role="separator"][aria-orientation="horizontal"] > span { width: 2.75rem; height: 3px; }
+.session-drawer {
+  --inset: 8px;
+  top: calc(var(--view-offset) + var(--inset));
+  left: max(var(--inset), env(safe-area-inset-left));
+  height: calc(var(--view-height) - 2 * var(--inset));
+}
+/* A browser can accept backdrop-filter but skip drawing it. Blur the inert
+   scene itself while a sheet covers it. Uncovered text stays sharp when
+   only a small menu is open. A nested sheet must also blur the first one. */
+body:has(> .glass-sheet[data-state="open"]) > :is([data-glass-scene], .glass-sheet[aria-hidden="true"]),
+[data-glass-scene]:has(aside.glass-sheet:not(.hidden)) :is(.workspace-bar, .conversation-pane) {
+  filter: var(--float-filter);
+}
+.glass-sheet { background-color: var(--popup-bg); }
+.new-session {
+  background-color: var(--raised-bg);
+  color: var(--fg);
+}
+.session-selected {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--lens-rim), var(--edge-light);
+}
+.session-selected:hover { background-color: var(--press); }
+@media (prefers-contrast: more), (forced-colors: active) {
+  .floating-sidebar, .floating-dock > div, .new-session { outline: 1px solid currentColor; }
+}
+
+/* Wide conversations have one row of independent controls. Reserve the
+   middle lane even for an exceptionally long title or project name. */
+.workspace-bar {
+  flex: none;
+  position: relative;
+  z-index: 2;
+}
+@container workspace (width >= 68rem) {
+  .workspace-bar:has(.session-heading):not(:has(.app-header > button)) {
+    --lane: calc(410px + 2rem);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+
+    &:has(.usage-strip[data-meters="2"]) { --lane: min(680px + 2rem, 100cqi - 38rem); }
+    .usage-strip {
+      grid-area: 1 / 1;
+      width: var(--lane);
+      justify-self: center;
+      z-index: 1;
+      padding-bottom: .75rem;
+    }
+    .app-header { grid-area: 1 / 1; min-width: 0; }
+    .session-identity {
+      order: -1;
+      flex: none;
+      width: calc((100% - var(--lane)) / 2);
+    }
+    .session-heading::before { content: ""; flex: 1 0 var(--lane); }
+  }
+}
+
+/* Small, tactile controls. Status and warning colours stay independent of the material. */
+@layer components {
+  .action {
+    min-height: 2.375rem;
+    padding-inline: 1rem;
+    border-radius: 2rem;
+    line-height: 1.35;
+    padding-block: .42rem;
+    text-wrap: pretty;
+  }
+  .action[data-size="sm"] {
+    padding-inline: .75rem;
+    min-height: 2rem;
+    padding-block: .35rem;
+  }
+  .action[data-variant="primary"], .ink-action {
+    background-color: var(--fg);
+    color: var(--field-base);
+    box-shadow: inset 0 1px 2px var(--action-light), inset 0 0 0 1px var(--action-shade),
+      inset 0 -2px 5px var(--action-shade), 0 3px 8px -2px var(--shade);
+  }
+  .action[data-variant="secondary"] {
+    box-shadow: inset 0 1px 0 var(--shine), inset 0 -1px 4px var(--shade), var(--shadow-raised);
+  }
+  .action, .ink-action, .tap {
+    transition: color 160ms, background-color 160ms, opacity 160ms, box-shadow 160ms, scale 180ms var(--ease-out-soft);
+  }
+  :is(.action,.ink-action,.tap):enabled:active { scale: .975; }
+}
+@media (pointer: coarse) {
+  .action, .action[data-size="sm"] { min-height: 2.75rem; }
+  .icon-button { min-height: 2.75rem; min-width: 2.75rem; }
+}
+@media (forced-colors: active) {
+  button, select, input:not([type="hidden"]), textarea { border: 1px solid ButtonText; }
+  .action[data-variant="primary"], .ink-action {
+    color: ButtonText;
+    background: ButtonFace;
+    border: 2px solid ButtonText;
+  }
+  button:disabled, .action:disabled { color: GrayText; border-color: GrayText; }
+  :is(button, a)[aria-current], [aria-checked=true], [aria-selected=true] { outline: 2px solid Highlight; }
+}
+
+@layer components {
+  .nav-item {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: .75rem;
+    border-radius: .875rem;
+    padding: .45rem .75rem;
+    min-height: 2.5rem;
+    color: var(--fg-muted);
+    font-size: .86rem;
+    font-weight: 540;
+    transition: background-color 160ms, color 160ms;
+  }
+  .nav-item:hover, .nav-item[aria-current] {
+    color: var(--fg);
+    background: var(--hover);
+  }
+  .nav-item[aria-current] { font-weight: 660; }
+  @media (pointer: coarse) { .nav-item { min-height: 2.75rem; } }
+}
+
+/* The selected label remains in the DOM while the kit moves the lens. */
+.segments {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: .225rem;
+  gap: .125rem;
+  border-radius: 1.45rem;
+  background: var(--pane-bg);
+  box-shadow: inset 0 1px 1px var(--glint), inset 0 -1px 5px var(--shade), var(--shadow-raised);
+  border: 1px solid var(--edge);
+}
+.segment {
+  position: relative;
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 2rem;
+  max-width: 100%;
+  padding: .4rem .75rem;
+  gap: .4rem;
+  border-radius: 1.25rem;
+  overflow-wrap: anywhere;
+  color: var(--fg-muted);
+  font-weight: 550;
+  font-size: .815rem;
+  transition: color 150ms;
+}
+.segment[aria-checked="true"], .segment:enabled:hover { color: var(--fg); }
+.segment:disabled { opacity: .6; }
+.segments[data-glass-host] .segment { transition: none; user-select: none; }
+.segments[style*="touch-action"] { touch-action: pan-y pinch-zoom !important; }
+.segment:focus-visible { outline-offset: 0; }
+.segment-title {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-width: 0;
+}
+.segment-lens {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background-color: rgb(22 34 55 / .085);
+}
+[data-theme="dark"] .segment-lens { background-color: var(--press); }
+[data-glass="glass"] .segments {
+  background: var(--hover);
+  box-shadow: none;
+}
+[data-glass="glass"] .segment-lens {
+  background: var(--raised-bg);
+  box-shadow: var(--shadow-raised);
+}
+.segment[aria-checked="true"] { font-weight: 680; }
+.segments:not([data-glass-ready]) .segment-lens {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.segments[data-glass-moving] .segment-lens { opacity: 0; }
+.segments[data-glass-moving] .segment { transition: none; }
+.segments[data-glass-traveling] .segment { color: var(--fg-muted); }
+.switch-track {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 88px;
+  height: 44px;
+  border-radius: 999px;
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
+}
+.switch-track:disabled { opacity: .55; }
+.switch-glass {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.switch-base {
+  display: flex;
+  align-items: center;
+  width: 64px;
+  height: 28px;
+  border-radius: inherit;
+  background: #757e89;
+  box-shadow: inset 0 1px 4px rgb(0 0 0 / .14);
+  transition: background-color .2s;
+}
+.switch-track[aria-checked="true"] .switch-base { background-color: #0964db; }
+.switch-knob {
+  width: 38px;
+  height: 24px;
+  border-radius: inherit;
+  background: white;
+  transform: translateX(2px);
+  transition: transform .2s var(--ease-out-soft);
+  box-shadow: inset 0 -1px 3px rgb(50 70 100 / .18), 0 1px 4px rgb(0 0 0 / .24);
+}
+.switch-knob[data-state="checked"] { transform: translateX(24px); }
+.switch-glass:not([data-painted]) { opacity: 0; }
+.switch-glass[data-painted]:not([hidden]) + .switch-base { visibility: hidden; }
+@media (pointer: coarse) {
+  .segment { min-height: 2.75rem; padding-inline: .7rem; }
+}
+@media (forced-colors: active), (prefers-contrast: more) {
+  .segment[aria-checked="true"] { outline: 2px solid currentColor; outline-offset: -2px; }
+  .switch-base { outline: 1px solid ButtonText; }
+  .switch-track[aria-checked="true"] .switch-base { outline: 2px solid Highlight; }
+  .switch-knob { background: ButtonText; }
+}
+.switch-track:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.settings-search {
+  --field-height: 2.625rem;
+  min-height: var(--field-height);
+  background-color: var(--raised-bg);
+  box-shadow: inset 0 0 0 1px var(--edge), var(--shadow-raised);
+}
+@media (pointer: coarse) {
+  .settings-search { --field-height: max(44px, 2.75rem); }
+}
+.settings-search::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.settings-search:has(input:focus-visible)::after { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  .settings-search::after { transition: right .3s var(--ease-out-soft); }
+  .settings-search[data-glass-ready]:has(.clear-search:enabled)::after { right: calc(1.25 * var(--field-height)); }
+}
+.settings-search input { transition: margin-right .3s var(--ease-out-soft); }
+.settings-search:has(.clear-search:enabled) input { margin-right: calc(1.25 * var(--field-height)); }
+.clear-search {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  translate: 0 -50%;
+  width: var(--field-height);
+  height: var(--field-height);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  transition: opacity .18s, scale .3s var(--ease-out-soft);
+}
+.clear-search:disabled { opacity: 0; scale: .5; pointer-events: none; }
+.clear-search:enabled:hover { color: var(--fg); background: var(--hover); }
+@media (forced-colors: active) {
+  .switch-track:focus-visible { outline-color: Highlight; }
+}
+
+/* Keep controls reachable when the device scales text independently of its viewport. */
+.app-header .icon-button, .usage-strip .icon-button, .folder-bar .icon-button {
+  width: min(2.5rem, 44px);
+  height: min(2.5rem, 44px);
+  min-width: 0;
+  min-height: 0;
+}
+@media (pointer: coarse) {
+  .app-header .icon-button, .usage-strip .icon-button, .folder-bar .icon-button {
+    width: 44px;
+    height: 44px;
+  }
+}
+@container workspace (width < 19rem) {
+  .app-header { padding-inline: 4px; gap: 2px; min-height: 52px; }
+  .app-header > div { gap: 2px; }
+  .usage-strip { padding-inline: 4px; gap: 2px; font-size: clamp(.5rem, 4.4cqi, .75rem); }
+  .usage-strip .liquid { padding: 3px; border-radius: 24px; }
+  .usage-strip button { padding-inline: 4px; }
+  .usage-strip button > span { gap: 1px; }
+  .usage-summary > span { white-space: normal; max-width: 100%; }
+  .usage-summary > span:first-child { gap: 4px; }
+  .usage-summary [aria-hidden] { width: 5px; height: 5px; }
+  .usage-forecast { font-size: inherit; }
+  .start-heading h1 { font-size: 1.4rem; overflow-wrap: anywhere; }
+  .start-heading .start-mark { width: 88px; }
+  .composer { --button-size: 46px; padding-inline: 8px; }
+  .message-box { border-radius: 28px; }
+  .composer .compose-toolbar { gap: 4px; padding: 6px 10px 10px; }
+  .composer .compose-chip { max-width: 100%; flex-shrink: 1; }
+  .composer .compose-icon, .composer .send-button { width: 46px; height: 46px; }
+  .message-input { padding-inline: .65rem; }
+  .composer .example-row { display: flex; flex-direction: column; }
+  .composer .example { flex-direction: row; padding: .55rem; }
+}
+@container limit (width < 5rem) {
+  /* Detailed timing and remaining allowance are always in the expanded meter. */
+  .usage-summary > span:last-child, .usage-forecast {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+.folder-bar { flex-wrap: wrap; }
+.folder-bar > div:not(:last-child) { flex: 1; }
+@media (max-height: 680px) {
+  .folder-picker { top: calc(var(--view-offset) + 8px); max-height: calc(var(--view-height) - 16px); }
+  .folder-picker .folder-list { height: clamp(100px, 29dvh, 170px); }
+  .folder-picker .folder-confirm { margin-top: .6rem; }
+}
+
+@media (max-height: 520px) {
+  .folder-picker > div:first-of-type { padding-bottom: .25rem; }
+  .folder-picker > div:first-of-type p { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .folder-picker .folder-list { height: clamp(68px, 27dvh, 128px); }
+  .folder-picker .folder-confirm { margin-top: .35rem; }
+  .folder-picker .folder-confirm .mr-auto { order: 0; width: auto; }
+  .folder-picker form { margin-block: .25rem; }
+}
+
+/* Keep the decision beside its sharing notice. If the viewport or text size
+   leaves little space, let the entire form scroll together. */
+.dialog-with-actions { top: var(--dialog-inset); max-height: var(--dialog-fill-h); overflow-y: auto; }
+.dialog-with-actions .dialog-body { min-height: min(14rem, 32dvh); }
+@media (max-height: 30rem) {
+  .dialog-with-actions { top: calc(var(--view-offset) + .5rem); max-height: calc(var(--view-height) - 1rem); }
+  .dialog-with-actions .dialog-body { flex: none; overflow: visible; }
+}
+.team-setup { overflow-wrap: anywhere; }
+@media (max-width: 380px) {
+  .team-setup > div { padding-inline: .85rem; }
+  .team-setup > div:first-of-type { padding-block: .8rem .55rem; }
+  .team-setup > div:last-child { padding-block: .7rem; }
+  .team-actions { gap: .25rem; }
+  .team-actions .action { padding-inline: .625rem; font-size: .8125rem; }
+}
+.team-setup select { max-width: 100%; }
+.team-setup summary:has(.call-arrow) { list-style: none; }
+.team-setup summary:has(.call-arrow)::-webkit-details-marker { display: none; }
+.team-setup details[open] > summary .call-arrow { transform: rotate(180deg); }
+@media (pointer: coarse) {
+  .team-setup :is(select, input[type="search"], button[aria-pressed], label:has(input)) { min-height: 44px; }
+  .team-setup :is(select, input[type="search"]) { font-size: 1rem; }
+}
+
+/* A virtual keyboard may leave the CSS layout viewport and its media queries unchanged. */
+:root[data-reduced-viewport] {
+  --dialog-gap: .5rem;
+  --dialog-margin: .5rem;
+}
+:root[data-reduced-viewport] .folder-picker .folder-list { height: clamp(5rem, var(--view-height) * .28, 20rem); }
+:root[data-reduced-viewport] .dialog-with-actions .dialog-body { flex: none; overflow: visible; }
+:root[data-reduced-viewport] .dialog-with-actions,
+:root[data-reduced-viewport] [role="dialog"]:has(.dialog-body:not(.flex)) { overflow-y: auto; }
+:root:is([data-reduced-viewport="short"], [data-reduced-viewport="compact"]) {
+  .start-page > div { padding-block: .5rem; }
+  .start-heading .start-mark { display: none; }
+  .start-heading { padding-bottom: .65rem; }
+  .start-heading h1 { font-size: 1.35rem; }
+  .start-guide { margin-top: .25rem; font-size: .8125rem; }
+  .composer[data-home] .message-input, .message-input {
+    min-height: 2.7rem;
+    max-height: max(2.7rem, var(--view-height) * .25);
+    padding-block: .55rem .25rem;
+  }
+  .usage-strip { padding-block: 2px; }
+  .usage-strip .liquid { padding-block: 0; }
+  .usage-forecast, .usage-summary > span:last-child { display: none; }
+  .usage-summary > span:first-child { width: auto; }
+  .app-header { min-height: 2.5rem; }
+  .dialog-body:not(.flex) { flex: none; overflow: visible; }
+}
+:root[data-reduced-viewport="short"] {
+  .usage-strip { display: none; }
+  .session-chat:has(.message-input:focus) > .transcript { flex-basis: 2rem; }
+  .session-chat .composer { padding-bottom: 4px; }
+}

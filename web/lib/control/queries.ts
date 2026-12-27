@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 import { ApiError, api, qs } from "@/lib/api";
 import { errorMessage, toast } from "@/lib/toast";
 import { socket } from "@/lib/ws";
+import { refreshHealth } from "@/lib/queries";
 import { latestUsage, usageKey, usageWindows, USAGE_POLL_MS } from "@/lib/usage";
 import type {
   AuditEntry,
@@ -125,23 +126,19 @@ export function projectQuery(project: string | null, extra: Record<string, strin
 /** Refreshes Control Center data when the server says it changed; tracks jobs. */
 export function useControlEvents() {
   const qc = useQueryClient();
+  // Background jobs outlive the dialog or section that started them.
+  useJobs();
   useEffect(() => {
     const onConfig = () => qc.invalidateQueries({ queryKey: ["control"] });
-    const onJob = (job: JobInfo) => {
-      qc.setQueryData<{ jobs: JobInfo[] }>(key("jobs"), (old) => {
-        const jobs = old?.jobs ?? [];
-        const i = jobs.findIndex((j) => j.id === job.id);
-        return { jobs: i < 0 ? [job, ...jobs] : jobs.map((j) => (j.id === job.id ? job : j)) };
-      });
-      if (job.status !== "running") {
-        qc.invalidateQueries({ queryKey: ["control"], predicate: (q) => q.queryKey[1] !== "jobs" });
-      }
-    };
+    const onJob = (job: JobInfo) => { recordJob(qc, job); };
+    const onHello = () => { void qc.invalidateQueries({ queryKey: jobKey }); };
+    socket.helloListeners.add(onHello);
     socket.configListeners.add(onConfig);
     socket.jobListeners.add(onJob);
     return () => {
       socket.configListeners.delete(onConfig);
       socket.jobListeners.delete(onJob);
+      socket.helloListeners.delete(onHello);
     };
   }, [qc]);
 }
@@ -181,7 +178,7 @@ export function settingSource(view: SettingsView | undefined, path: string[]): s
   return found;
 }
 
-async function patchSettings(scope: Scope, project: string | null, baseHash: string | null, ops: PatchOp[]) {
+async function patchSettings(scope: Scope, project: string | null, baseHash: string, ops: PatchOp[]) {
   return api.patch<SavedSettings>(`/api/control/settings/${scope}${projectQuery(project)}`, { baseHash, ops });
 }
 
@@ -189,51 +186,48 @@ async function replaceSettings(scope: Scope, project: string | null, baseHash: s
   return api.put<SavedSettings>(`/api/control/settings/${scope}${projectQuery(project)}`, { baseHash, content });
 }
 
-export interface SaveOptions {
-  /** Toast title, e.g. "Rule added". */
+interface SettingsChange {
+  project: string | null;
+  before: SettingsFile | undefined;
+  baseHash?: string;
+  ops: PatchOp[];
   label: string;
-  /** No toast on success. */
-  quiet?: boolean;
-  /** Ops computed from the current file (not pure intent): never re-apply on a conflict. */
-  noRetry?: boolean;
 }
 
-/**
- * Applies JSON-pointer ops to one settings file. On a 409 (someone else wrote the file) the ops
- * are re-applied once on the fresh content: they express intent, so the other change is kept.
- * Success toasts offer Undo, which restores the exact previous file.
- */
-export function useSettingsSave(project: string | null) {
+async function acceptSettings(qc: QueryClient, project: string | null, file: SettingsFile, previous: string) {
+  const queryKey = key("settings", project);
+  await qc.cancelQueries({ queryKey });
+  qc.setQueryData<SettingsView>(queryKey, (view) => {
+    if (!view || settingsFile(view, file.scope)?.hash !== previous) return view;
+    return { ...view, files: view.files.map((f) => f.scope === file.scope ? file : f) };
+  });
+  await qc.invalidateQueries({ queryKey: ["control"] });
+}
+
+/** Pin the rendered file to the mutation. A freshly cached revision may
+ * already include changes the submitted list or map hasn't seen. */
+export function useSettingsSave() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ scope, ops, opts }: { scope: Scope; ops: PatchOp[]; opts: SaveOptions }) => {
-      const view = qc.getQueryData<SettingsView>(key("settings", project));
-      let before = settingsFile(view, scope);
-      try {
-        return { saved: await patchSettings(scope, project, before?.hash ?? null, ops), before };
-      } catch (e) {
-        if (!(e instanceof ApiError) || e.status !== 409) throw e;
-        if (opts.noRetry) {
-          void qc.invalidateQueries({ queryKey: ["control"] });
-          throw new ApiError(409, "changed_elsewhere", "The settings file changed in the meantime. It has been reloaded — please try again.");
-        }
-        const fresh = await api.get<SettingsView>(`/api/control/settings${projectQuery(project)}`);
-        qc.setQueryData(key("settings", project), fresh);
-        before = settingsFile(fresh, scope);
-        return { saved: await patchSettings(scope, project, before?.hash ?? null, ops), before };
+    retry: false,
+    mutationFn: async ({ project, before, baseHash, ops }: SettingsChange) => {
+      if (!before) throw new Error("Load this settings file before saving.");
+      if (baseHash != null && before.hash !== baseHash) {
+        throw new ApiError(409, "changed_elsewhere", "This file changed. Review the latest values before saving.");
       }
+      const saved = await patchSettings(before.scope, project, before.hash, ops);
+      return { saved, before };
     },
-    onSuccess: ({ saved, before }, { scope, opts }) => {
-      void qc.invalidateQueries({ queryKey: ["control"] });
-      if (opts.quiet) return;
-      toast.success(opts.label, {
+    onSuccess: async ({ saved, before }, { project, label }) => {
+      await acceptSettings(qc, project, saved.file, before.hash);
+      toast.success(label, {
         description: saved.validated ? undefined : "Saved as TOML. Codex couldn't check these settings.",
         action: {
           label: "Undo",
           run: async () => {
             try {
-              await replaceSettings(scope, project, saved.file.hash, before?.content ?? "");
-              await qc.invalidateQueries({ queryKey: ["control"] });
+              const undone = await replaceSettings(before.scope, project, saved.file.hash, before.content ?? "");
+              await acceptSettings(qc, project, undone.file, saved.file.hash);
               toast.info("Change undone");
             } catch (e) {
               toast.error("Couldn't undo", errorMessage(e));
@@ -242,17 +236,23 @@ export function useSettingsSave(project: string | null) {
         },
       });
     },
-    onError: (e) => toast.error("Couldn't save", errorMessage(e)),
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 409) {
+        void qc.invalidateQueries({ queryKey: ["control"] });
+        toast.error("Settings changed elsewhere", "Nothing was overwritten. Review the updated file before trying again.");
+      } else toast.error("Couldn't save", errorMessage(e));
+    },
   });
 }
 
-/** Saves the raw file text (the file editor). 409s are returned to the caller to resolve. */
-export function useSettingsReplace(project: string | null) {
+/** Saves the raw file text. Conflicts require a separate explicit decision. */
+export function useSettingsReplace() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ scope, baseHash, content }: { scope: Scope; baseHash: string; content: string }) =>
+    retry: false,
+    mutationFn: ({ project, scope, baseHash, content }: { project: string | null; scope: Scope; baseHash: string; content: string }) =>
       replaceSettings(scope, project, baseHash, content),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["control"] }),
+    onSuccess: (saved, { project, baseHash }) => acceptSettings(qc, project, saved.file, baseHash),
   });
 }
 
@@ -366,10 +366,10 @@ export function useUsage({ monitor = false } = {}) {
   return { ...query, windows, now };
 }
 
-export const useUsageHistory = (by: "day" | "project" | "model", since: string) =>
+export const useUsageHistory = (by: "day" | "project" | "model", since: string, through: string) =>
   useQuery({
-    queryKey: key("usage-history", by, since),
-    queryFn: () => api.get<{ rows: UsageRow[] }>(`/api/control/usage/history${qs({ by, since })}`),
+    queryKey: key("usage-history", by, since, through),
+    queryFn: () => api.get<{ rows: UsageRow[]; sessions: number }>(`/api/control/usage/history${qs({ by, since, through })}`),
   });
 
 export const useAutoMode = () =>
@@ -381,7 +381,75 @@ export const useAccount = () =>
 export const useBackground = () =>
   useQuery({ queryKey: key("background"), queryFn: () => api.get<unknown>("/api/control/background"), refetchInterval: 15_000 });
 
-export const useJobs = () => useQuery({ queryKey: key("jobs"), queryFn: () => api.get<{ jobs: JobInfo[] }>("/api/control/jobs") });
+interface JobList { jobs: JobInfo[] }
+const jobKey = key("jobs");
+
+async function completedJob(qc: QueryClient) {
+  // Invalidation alone can reuse an unfinished initial fetch. Its old
+  // contents could then look fresh for the entire catalog cache lifetime.
+  await qc.cancelQueries({
+    queryKey: ["control"],
+    predicate: (q) => q.queryKey[1] === "plugins" || q.queryKey[1] === "marketplaces",
+  });
+  await qc.invalidateQueries({ queryKey: ["control"], predicate: (q) => q.queryKey[1] !== "jobs" });
+}
+
+/** Socket, HTTP and polling updates can arrive in any order. A job ID never restarts. */
+function mergeJobs(previous: JobList | undefined, incoming: JobList): JobList {
+  const rows = new Map(previous?.jobs.map((job) => [job.id, job]));
+  for (const job of incoming.jobs) {
+    const old = rows.get(job.id);
+    if (old && old.status !== "running" && (old.finishedAt !== null || job.status === "running")) continue;
+    if (old && job.status === "running" && old.log.length > job.log.length) continue;
+    rows.set(job.id, job);
+  }
+  let finished = 0;
+  const jobs = [...rows.values()].sort((a, b) => b.startedAt - a.startedAt)
+    .filter((job) => job.status === "running" || ++finished <= 30);
+  return { jobs };
+}
+
+export function recordJob(qc: QueryClient, job: JobInfo, seed = false) {
+  const previous = qc.getQueryData<JobList>(jobKey);
+  const existing = previous?.jobs.find((row) => row.id === job.id);
+  if (existing && ((seed && job.status === "running") ||
+    (existing.status !== "running" && existing.finishedAt !== null))) return existing;
+  qc.setQueryData(jobKey, mergeJobs(previous, { jobs: [job] }));
+  if (job.status !== "running") void completedJob(qc);
+  return job;
+}
+
+export function useJobs() {
+  const qc = useQueryClient();
+  return useQuery({
+    queryKey: jobKey,
+    queryFn: async ({ signal }) => {
+      const active = qc.getQueryData<JobList>(jobKey)?.jobs.filter((j) => j.status === "running") ?? [];
+      const snapshot = await api.get<JobList>("/api/control/jobs", signal);
+      if (signal.aborted) return snapshot;
+      const jobs = [...snapshot.jobs];
+      // A server restart can clear the in-memory journal. Only mark IDs
+      // already running when the request started, never a concurrent start.
+      for (const row of active) {
+        if (!jobs.some((j) => j.id === row.id)) {
+          jobs.push({ ...row, status: "failed", error: "Job status is no longer available. Check the result before retrying." });
+        }
+      }
+      const current = qc.getQueryData<JobList>(jobKey);
+      const completions = jobs.filter((job) => job.status !== "running" &&
+        !current?.jobs.some((row) => row.id === job.id && row.status !== "running"));
+      if (completions.length) {
+        void completedJob(qc);
+        if (completions.some((j) => j.kind === "cli-update")) void refreshHealth(qc);
+      }
+      return { jobs };
+    },
+    structuralSharing: (old, next) => mergeJobs(old as JobList | undefined, next as JobList),
+    refetchOnMount: (q) => q.state.data?.jobs.some((j) => j.status === "running") ? "always" : true,
+    refetchInterval: (q) => q.state.data?.jobs.some((j) => j.status === "running") ? 2_000 : false,
+    refetchIntervalInBackground: true,
+  });
+}
 
 export const useAudit = (limit = 50) =>
   useQuery({ queryKey: key("audit", limit), queryFn: () => api.get<AuditEntry[]>(`/api/control/audit${qs({ limit })}`) });
@@ -405,19 +473,20 @@ export const useMcp = (project: string | null, enabled = true) =>
 export const usePlugins = (available: boolean) =>
   useQuery({
     queryKey: key("plugins", available),
-    queryFn: () => api.get<{ installed: Plugin[]; available: CatalogPlugin[] }>(`/api/control/plugins${qs({ available: available || undefined })}`),
+    queryFn: ({ signal }) => api.get<{ installed: Plugin[]; available: CatalogPlugin[] }>(`/api/control/plugins${qs({ available: available || undefined })}`, signal),
     // The full catalog is large (thousands of plugins); keep it around.
     staleTime: available ? 10 * 60_000 : 30_000,
   });
 
 export const useMarketplaces = () =>
-  useQuery({ queryKey: key("marketplaces"), queryFn: () => api.get<{ marketplaces: unknown }>("/api/control/marketplaces") });
+  useQuery({ queryKey: key("marketplaces"), queryFn: ({ signal }) => api.get<{ marketplaces: unknown }>("/api/control/marketplaces", signal) });
 
 // ---------- files (agents, skills, commands, styles, memory, rules) ----------
 
 export const useResources = (kind: ResourceKind, project: string | null) =>
   useQuery({
     queryKey: key("resources", kind, project),
+    refetchOnMount: "always",
     queryFn: () => api.get<{ items: ResourceItem[] }>(`/api/control/resources${projectQuery(project, { kind })}`),
   });
 
@@ -428,9 +497,12 @@ export const useResource = (path: string | null) =>
     enabled: !!path,
   });
 
-export async function saveResource(qc: QueryClient, path: string, baseHash: string, content: string) {
-  const saved = await api.put<ResourceContent>("/api/control/resources/item", { path, baseHash, content });
-  qc.setQueryData(key("resource", path), saved);
+export async function saveResource(qc: QueryClient, path: string, baseHash: string, content: string, project: string | null) {
+  const saved = await api.put<ResourceContent>("/api/control/resources/item", { path, baseHash, content, project });
+  const queryKey = key("resource", path);
+  await qc.cancelQueries({ queryKey });
+  qc.setQueryData<ResourceContent>(queryKey, (prior) => prior && prior.hash !== baseHash ? prior : saved);
+  void qc.invalidateQueries({ queryKey });
   void qc.invalidateQueries({ queryKey: ["control", "resources"] });
   return saved;
 }

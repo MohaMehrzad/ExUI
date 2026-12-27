@@ -362,14 +362,17 @@ impl ResourceFiles {
                     content: String::from_utf8_lossy(&bytes).into_owned(),
                 })
             }
-            Err(_) if !read_only => Ok(ResourceContent {
-                path: path.display().to_string(),
-                exists: false,
-                read_only,
-                hash: String::new(),
-                content: String::new(),
-            }),
-            Err(_) => Err(ResourceError::NotFound),
+            Err(e) if !read_only && e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(ResourceContent {
+                    path: path.display().to_string(),
+                    exists: false,
+                    read_only,
+                    hash: String::new(),
+                    content: String::new(),
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ResourceError::NotFound),
+            Err(e) => Err(anyhow::Error::from(e).into()),
         }
     }
 
@@ -480,6 +483,23 @@ impl ResourceFiles {
         self.read(path, projects)
     }
 
+    /// A permission-rule Undo from ExUI leaves exactly this inactive
+    /// placeholder. Capture its hash for the final compare-and-swap, so a
+    /// subsequent edit (including any extra comments) is never replaced.
+    pub fn creation_base(
+        &self,
+        path: &Path,
+        kind: ResourceKind,
+        projects: &[PathBuf],
+    ) -> Result<Option<String>, ResourceError> {
+        let file = self.read(path, projects)?;
+        Ok(
+            (!file.exists
+                || (kind == ResourceKind::Rule && file.content == "# No active rules.\n"))
+                .then_some(file.hash),
+        )
+    }
+
     /// Path for a new item: agents/<slug>.toml, skills/<slug>/SKILL.md, …
     pub fn new_path(
         &self,
@@ -536,15 +556,22 @@ impl ResourceFiles {
     }
 
     /// Moves to the macOS Trash (a skill's whole folder).
-    pub fn delete(&self, path: &Path, projects: &[PathBuf]) -> Result<(), ResourceError> {
+    pub fn delete(
+        &self,
+        path: &Path,
+        base_hash: &str,
+        projects: &[PathBuf],
+    ) -> Result<(), ResourceError> {
         let _guard = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         self.check_writable(path, projects)?;
-        if !path.exists() {
+        let old = self.read(path, projects)?;
+        if !old.exists {
             return Err(ResourceError::NotFound);
         }
-        if let Ok(old) = std::fs::read_to_string(path) {
-            let _ = self.history.remember(path, &old);
+        if old.hash != base_hash {
+            return Err(ResourceError::Conflict(Box::new(old)));
         }
+        self.history.remember(path, &old.content)?;
         let target = if path.file_name().is_some_and(|n| n == "SKILL.md") {
             path.parent()
                 .map(Path::to_path_buf)
@@ -809,6 +836,48 @@ mod tests {
         assert_eq!(m["description"], "Reviews code carefully.");
         assert_eq!(m["tools"], "Read, Grep");
         assert_eq!(m["allowed-tools"], "Bash, Read");
+    }
+
+    #[test]
+    fn rule_undo_reuses_only_the_untouched_placeholder() {
+        let (_d, rf, _) = files();
+        let kind = ResourceKind::Rule;
+        let path = rf
+            .new_path(kind, ResourceSource::User, None, "git-status")
+            .unwrap();
+        let empty = rf.creation_base(&path, kind, &[]).unwrap().unwrap();
+        let rule = rf
+            .write(
+                &path,
+                &empty,
+                "prefix_rule(pattern=[\"git\", \"status\"], decision=\"allow\")\n",
+                &[],
+            )
+            .unwrap();
+        assert!(rf.creation_base(&path, kind, &[]).unwrap().is_none());
+        let undo = rf
+            .write(&path, &rule.hash, "# No active rules.\n", &[])
+            .unwrap();
+        let base = rf.creation_base(&path, kind, &[]).unwrap().unwrap();
+        assert_eq!(base, undo.hash);
+        assert!(
+            rf.creation_base(&path, ResourceKind::Agent, &[])
+                .unwrap()
+                .is_none()
+        );
+        let updated = rf
+            .write(&path, &base, "# No active rules.\n# keep my comment\n", &[])
+            .unwrap();
+        assert!(rf.creation_base(&path, kind, &[]).unwrap().is_none());
+        assert!(matches!(
+            rf.write(&path, &base, "replacement", &[]),
+            Err(ResourceError::Conflict(_))
+        ));
+        assert!(matches!(
+            rf.delete(&path, &base, &[]),
+            Err(ResourceError::Conflict(_))
+        ));
+        assert_eq!(rf.read(&path, &[]).unwrap().content, updated.content);
     }
 
     #[test]

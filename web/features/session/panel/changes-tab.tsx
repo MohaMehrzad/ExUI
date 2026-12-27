@@ -3,15 +3,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { ChevronRight, FileDiff, Undo2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Notice } from "@/components/control/kit";
 import { Button, Dialog, EmptyState, Spinner } from "@/components/ui";
 import { DiffView } from "@/features/chat/diff-view";
 import { relPath } from "@/features/chat/tool-call";
-import { nativeSoloModel, useSoloModel, useTeamSettings } from "@/lib/agent-team";
-import { changesModel } from "@/lib/composer-model";
-import { useTeamCatalog } from "@/lib/control/queries";
-import { control, loadOlder, sendMessage } from "@/lib/session-controller";
+import { control, loadOlder } from "@/lib/session-controller";
 import { parseRewindPreview, type ChangeSummary, type Turn } from "@/lib/session-insights";
 import { useSessionUi } from "@/lib/session-ui";
 import { getSession, useCan } from "@/lib/store";
@@ -33,7 +30,14 @@ function Delta({ added, removed }: { added: number; removed: number }) {
   );
 }
 
+export interface ShipProps {
+  executor: boolean;
+  onShip?(text: string): Promise<void>;
+}
+
 export function ChangesTab({
+  onShip,
+  executor,
   sessionId,
   changes,
   turns,
@@ -49,21 +53,35 @@ export function ChangesTab({
   live: boolean;
   idle: boolean;
   hasMore: boolean;
-}) {
+} & ShipProps) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [rewinding, setRewinding] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loadingFor, setLoadingFor] = useState<string | null>(null);
+  const loading = loadingFor === sessionId;
+  const bulk = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    bulk.current?.abort();
+    bulk.current = null;
+  }, [sessionId]);
   const reveal = useSessionUi((s) => s.revealTool);
   const turnNumber = (uuid: string | null) => turns.find((t) => t.uuid === uuid)?.number;
 
   const loadAll = async () => {
-    setLoading(true);
+    if (bulk.current) return;
+    const controller = new AbortController();
+    bulk.current = controller;
+    setLoadingFor(sessionId);
     try {
-      for (let i = 0; i < MAX_PAGES && getSession(sessionId).hasMore; i++) await loadOlder(sessionId);
+      for (let i = 0; i < MAX_PAGES && getSession(sessionId).hasMore; i++) {
+        if (!await loadOlder(sessionId, controller.signal)) break;
+      }
     } catch (e) {
-      toast.error("Couldn't load the rest of the conversation", errorMessage(e));
+      if (!controller.signal.aborted) toast.error("Couldn't load the rest of the conversation", errorMessage(e));
     } finally {
-      setLoading(false);
+      if (bulk.current === controller) {
+        bulk.current = null;
+        setLoadingFor(null);
+      }
     }
   };
 
@@ -77,7 +95,7 @@ export function ChangesTab({
   );
 
   return (
-    <div className="p-3">
+    <div className="px-3.5 pb-4 pt-1.5">
       {changes.files.length === 0 ? (
         <EmptyState icon={<FileDiff />} title="No file changes yet">
           Files Codex edits or writes in this session show up here, with what changed.
@@ -94,7 +112,7 @@ export function ChangesTab({
               <Undo2 className="size-3.5" aria-hidden /> Rewind…
             </Button>
           </div>
-          <ul className="glass-pane overflow-hidden rounded-well border border-edge">
+          <ul className="overflow-hidden rounded-well border border-edge bg-(--raised-solid)">
             {changes.files.map((f) => {
               const expanded = open[f.path] ?? false;
               return (
@@ -103,7 +121,7 @@ export function ChangesTab({
                     type="button"
                     aria-expanded={expanded}
                     onClick={() => setOpen((o) => ({ ...o, [f.path]: !expanded }))}
-                    className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover pointer-coarse:py-3"
+                    className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover pointer-coarse:py-3"
                   >
                     <ChevronRight className={clsx("size-3.5 shrink-0 text-fg-faint transition-transform", expanded && "rotate-90")} aria-hidden />
                     <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]" title={f.path}>
@@ -132,7 +150,7 @@ export function ChangesTab({
               );
             })}
           </ul>
-          <ShipActions sessionId={sessionId} files={changes.files.map((f) => relPath(f.path, cwd))} />
+          {onShip && <ShipActions executor={executor} onShip={onShip} files={changes.files.map((f) => relPath(f.path, cwd))} />}
           {changes.failed > 0 && (
             <p className="mt-2 px-1 text-[12px] text-fg-muted">
               {changes.failed} {changes.failed === 1 ? "edit" : "edits"} failed and {changes.failed === 1 ? "isn't" : "aren't"} counted.
@@ -141,7 +159,7 @@ export function ChangesTab({
         </>
       )}
       {history}
-      <p className="mt-3 px-1 text-[12px] leading-relaxed text-fg-faint">Lists edits Codex made with its file tools. Changes made by shell commands or inside subagents aren&apos;t listed.</p>
+      <p className="mt-3 px-1 text-[12px] leading-relaxed text-fg-faint">Shows edits made with Codex file tools. Commands and other agents may have changed more files.</p>
       <RewindDialog open={rewinding} onOpenChange={setRewinding} sessionId={sessionId} turns={turns} cwd={cwd} live={live} idle={idle} />
     </div>
   );
@@ -151,15 +169,8 @@ export function ChangesTab({
  * Finishing the job, by asking Codex: it reviews, commits or opens the pull request in this
  * session, through the same permission prompts as anything else (nothing runs behind your back).
  */
-function ShipActions({ sessionId, files }: { sessionId: string; files: string[] }) {
-  const canChat = useCan("chat");
-  const canMode = useCan("session_mode");
-  const { team } = useTeamSettings(sessionId);
-  const solo = useSoloModel(sessionId);
-  const catalog = useTeamCatalog(canChat && canMode && !team);
-  const route = canMode ? changesModel(team, solo, catalog.data?.google.installed !== false) : undefined;
+function ShipActions({ executor, onShip, files }: Required<ShipProps> & { files: string[] }) {
   const [sending, setSending] = useState<string | null>(null);
-  if (!canChat) return null;
   const list = files.slice(0, 20).join(", ") + (files.length > 20 ? ` and ${files.length - 20} more` : "");
   const actions = [
     {
@@ -181,15 +192,8 @@ function ShipActions({ sessionId, files }: { sessionId: string; files: string[] 
   const ask = async (a: (typeof actions)[number]) => {
     setSending(a.id);
     try {
-      const nativeModel = nativeSoloModel(solo);
-      if (!team && nativeModel && getSession(sessionId).model !== nativeModel) {
-        throw new Error("Select the model again before sending.");
-      }
-      // These shortcuts stay on the workspace, even in a cross-provider team.
-      await sendMessage(sessionId, { text: a.text, images: [] }, {
-        team: route,
-      });
-      toast.success(route ? "Asked the workspace executor" : "Asked Codex", { description: a.label });
+      await onShip(a.text);
+      toast.success(executor ? "Asked the workspace executor" : "Asked Codex", { description: a.label });
     } catch (e) {
       toast.error("Couldn't send that", errorMessage(e));
     } finally {
@@ -198,7 +202,7 @@ function ShipActions({ sessionId, files }: { sessionId: string; files: string[] 
   };
   return (
     <div className="mt-3 flex flex-wrap items-center gap-1.5 px-1">
-      <span className="mr-1 text-[12px] text-fg-faint">{route ? "Ask the executor to" : "Ask Codex to"}</span>
+      <span className="mr-1 text-[12px] text-fg-faint">{executor ? "Ask the executor to" : "Ask Codex to"}</span>
       {actions.map((a) => (
         <Button key={a.id} size="sm" variant="ghost" loading={sending === a.id} disabled={sending !== null} onClick={() => void ask(a)} className="border border-edge">
           {a.label}

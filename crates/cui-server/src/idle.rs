@@ -40,6 +40,10 @@ impl UpdateGate {
         Ok(permit)
     }
 
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.1.load(Ordering::Acquire)
     }
@@ -78,6 +82,10 @@ impl AppState {
             Some("Close running terminals to allow the update.")
         } else if !self.engine.control.jobs.idle_for_update() {
             Some("Waiting for background jobs to finish.")
+        } else if self.engine.control.probes.login_pending() {
+            Some("Waiting for MCP sign-in to finish or expire.")
+        } else if self.push.has_pending() {
+            Some("Waiting for pending notifications to finish.")
         } else if self.auth.sign_in_pending() {
             Some("Waiting for device sign-in to finish or expire.")
         } else {

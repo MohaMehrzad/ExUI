@@ -111,6 +111,10 @@ pub struct PendingInput {
     pub tool_use_id: Option<String>,
     #[ts(type = "unknown[]")]
     pub suggestions: Vec<Value>,
+    /// False when the provider does not offer a one-time approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub allow_once: Option<bool>,
     pub blocked_path: Option<String>,
     pub decision_reason: Option<String>,
     pub agent_id: Option<String>,
@@ -169,6 +173,16 @@ pub struct SessionSnapshot {
     pub title: Option<String>,
     pub pending: Vec<PendingInput>,
     pub queue: Vec<QueuedMessage>,
+    /// Current-turn records and recent delivery failures not represented
+    /// in the saved transcript. They precede the live stream at lastSeq.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "unknown[]")]
+    pub recent: Option<Vec<Value>>,
+    /// Cumulative progress for recent agent calls at lastSeq. Their nested
+    /// messages are intentionally absent from the chat transcript.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "Record<string, number>")]
+    pub subagent_steps: Option<std::collections::HashMap<String, u32>>,
     /// `stream_event` messages of the assistant message currently being streamed.
     #[ts(type = "unknown[]")]
     pub inflight: Vec<Value>,
@@ -249,4 +263,14 @@ pub struct LiveStatus {
     pub title: Option<String>,
     pub pending: usize,
     pub kind: String,
+    /// Server-only notification identity. Metadata changes must not restart timers.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub epoch: i64,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub first_request: Option<(String, i64)>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub transition: u64,
 }

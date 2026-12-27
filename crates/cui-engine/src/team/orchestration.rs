@@ -16,8 +16,13 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const PREPARE_DEADLINE: Duration = Duration::from_secs(3600);
-const GRAPH_DEADLINE: Duration = Duration::from_secs(3300);
+const HANDOFF_RESERVE: Duration = Duration::from_secs(300);
 const REVIEW_DEADLINE: Duration = Duration::from_secs(2700);
+
+fn prepare_limits(start: tokio::time::Instant) -> (tokio::time::Instant, tokio::time::Instant) {
+    let deadline = start + PREPARE_DEADLINE;
+    (deadline - HANDOFF_RESERVE, deadline)
+}
 
 /// The starting material is private to this live turn. It is never part of a
 /// progress event, saved report or automatic handoff to the next turn.
@@ -26,6 +31,7 @@ pub(crate) struct StageOutput {
     pub run: TeamRun,
     pub input: Value,
     pub catalog: Option<Catalog>,
+    pub pack: Option<Box<memory::Pack>>,
 }
 
 type StageResult = Result<StageOutput>;
@@ -74,24 +80,12 @@ impl Job {
     ) -> Self {
         let (tx, events) = mpsc::unbounded_channel();
         let future = Box::pin(async move {
+            let (cutoff, deadline) = prepare_limits(tokio::time::Instant::now());
             let work = async {
                 run.options.validate()?;
                 providers.check_workspace().await?;
-                if let Some(w) = &run.options.workspace
-                    && !w.is_antigravity()
-                {
-                    let model = models.iter().find(|m| m["value"] == w.model).context(
-                        "The workspace model is unavailable. Refresh or choose another executor.",
-                    )?;
-                    ensure!(
-                        w.effort
-                            .as_ref()
-                            .is_none_or(|effort| model["supportedEffortLevels"]
-                                .as_array()
-                                .is_some_and(|levels| levels.iter().any(|e| e == effort))),
-                        "The workspace effort is unavailable. Refresh or choose another effort."
-                    );
-                }
+                // Catalog::discover and refresh_executor validate against fresh provider data.
+                // An empty startup snapshot must not prevent recovery.
                 let direct = run.options.workspace_only == Some(true);
                 let explicit_solo = run.options.direct_chat == Some(true);
                 ensure!(
@@ -114,13 +108,14 @@ impl Job {
                     });
                     run.phase = TeamPhase::Executing;
                     return Ok(StageOutput {
+                        pack: None,
                         run,
                         input: Value::Null,
                         catalog: None,
                     });
                 }
                 let substantial = routing::complex(&prompt);
-                let catalog = Catalog::discover(&providers, &models, &mut run).await?;
+                let mut catalog = Catalog::discover(&providers, &models, &mut run).await?;
                 catalog.check_executor(&run)?;
                 let stats = performance(&db).await?;
                 let pack = memory::pack(&db, &cwd, &prompt).await?;
@@ -220,7 +215,7 @@ impl Job {
                     events: &tx,
                     verification: None,
                 }
-                .run_with_deadline(&mut run, Some(GRAPH_DEADLINE))
+                .run_with_deadline(&mut run, Some(cutoff))
                 .await?;
                 let production = run
                     .agents
@@ -254,7 +249,7 @@ impl Job {
                             run.warnings.push("Some assignments were blocked or failed. Only accepted evidence and separately labelled unresolved findings reached the workspace.".into());
                         }
                     }
-                    if substantial && run.options.workers.is_empty() && run.options.limit >= 2 {
+                    if routing::needs_independent_owners(&run, &cards, substantial) {
                         let owners = run
                             .agents
                             .iter()
@@ -282,9 +277,10 @@ impl Job {
                     run,
                     input,
                     catalog: Some(catalog),
+                    pack: Some(Box::new(pack)),
                 })
             };
-            tokio::time::timeout(PREPARE_DEADLINE, work)
+            tokio::time::timeout_at(deadline, work)
                 .await
                 .context("Team preparation deadline reached.")?
         });
@@ -323,6 +319,19 @@ impl Job {
                     pack.data == input["projectMemory"],
                     "The approved project evidence changed during execution. Cross-provider review was stopped."
                 );
+                if run.memory.is_some() || !pack.ids.is_empty() {
+                    let original = context
+                        .pack
+                        .as_ref()
+                        .context("The original sharing approval is missing.")?;
+                    ensure!(
+                        original.fingerprint == pack.fingerprint
+                            && original.ids == pack.ids
+                            && run.memory.as_ref() == Some(&original.ids),
+                        "Project evidence changed before the review."
+                    );
+                    original.recheck().await?;
+                }
                 let mut result = json!({"workspaceModel":run.executor,"workspaceReply":workspace});
                 if run.options.share_changes == Some(true) {
                     if context.changes.to_string().len() <= 64 * 1024
@@ -336,25 +345,28 @@ impl Job {
                         run.warnings.push("Review evidence withheld. The patch was oversized, sensitive or outside supported source files.".into());
                     }
                 }
-                if run.options.share_changes == Some(true)
-                    || routing::complex(request) && run.options.limit >= 2
+                let mut review_catalog = context.catalog;
+                let verify = run.options.share_changes == Some(true)
+                    || routing::complex(request) && run.options.limit >= 2;
+                if verify
+                    && run.calls.unwrap_or_default() + 1 >= run.options.max_calls.unwrap_or(16)
                 {
-                    let mut probe = run.clone();
-                    probe.options.fallback = None;
-                    let catalog =
-                        match Catalog::discover(&providers, &context.models, &mut probe).await {
-                            Ok(fresh) => Some(fresh),
-                            Err(_) => {
-                                if let Some(mut cached) = context.catalog.clone() {
-                                    let (limits, claude_limits) = providers.google_usage().await;
-                                    cached.apply_google_usage(&limits, &claude_limits);
-                                    Some(cached)
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                    let cards = catalog.and_then(|c| c.candidates(&run).ok());
+                    run.warnings.push("Skipped optional verification to keep the final advisor call for the lead.".into());
+                } else if verify {
+                    review_catalog = Catalog::for_review(
+                        &providers,
+                        &context.models,
+                        &run,
+                        review_catalog.as_ref(),
+                    )
+                    .await?;
+                    ensure!(
+                        pack.ids.is_empty() || providers.accepts_memory(),
+                        "Custom Codex provider detected. Sharing stopped."
+                    );
+                    let cards = review_catalog
+                        .as_ref()
+                        .and_then(|c| c.candidates(&run).ok());
                     if let Some(cards) = cards {
                         let verifier = cards
                             .keys()
@@ -416,6 +428,13 @@ impl Job {
                 let mut transport_retries: u8 = 0;
                 let mut format_retried = false;
                 let reply = loop {
+                    if run.options.lead == TeamLead::Neon {
+                        let (windows, _) = providers.google_usage().await;
+                        Catalog::check_lead_quota(&run, &windows, review_catalog.as_ref())?;
+                        if let Some(catalog) = &mut review_catalog {
+                            catalog.apply_google_usage(&windows, &[]);
+                        }
+                    }
                     let attempt_prompt = if format_retried {
                         format!(
                             "{base_prompt}\nThe previous final review was empty or malformed. Return one valid JSON object matching the schema."
@@ -476,6 +495,7 @@ impl Job {
                 Ok(StageOutput {
                     run,
                     input,
+                    pack: None,
                     catalog: None,
                 })
             };
@@ -493,6 +513,7 @@ impl Job {
 
 pub(crate) struct ReviewContext {
     pub db: Db,
+    pub pack: Option<memory::Pack>,
     pub cwd: PathBuf,
     pub models: Vec<Value>,
     pub changes: Value,
@@ -636,4 +657,18 @@ fn only_share_unambiguous_patch_evidence() {
     assert!(!safe_fields(
         &json!({"changes":[{"reply":r#"{"password":"synthetic-example"}"#}]})
     ));
+}
+
+#[test]
+fn planning_time_consumes_the_graph_budget_without_reducing_the_handoff_window() {
+    let start = tokio::time::Instant::now();
+    let (cutoff, deadline) = prepare_limits(start);
+    for (planning, remaining) in [(0, 55), (6, 49), (55, 0), (57, 0)] {
+        let delegated = start + Duration::from_secs(planning * 60);
+        assert_eq!(
+            cutoff.saturating_duration_since(delegated),
+            Duration::from_secs(remaining * 60)
+        );
+    }
+    assert_eq!(deadline - cutoff, Duration::from_secs(300));
 }

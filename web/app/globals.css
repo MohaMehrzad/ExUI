@@ -1,5 +1,7 @@
 @import "tailwindcss";
 @import "@xterm/xterm/css/xterm.css";
+@import "./materials.css";
+@import "./composer.css";
 
 /* Dark mode follows data-theme on <html> (set before paint by the inline script in app/layout.tsx). */
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
@@ -8,137 +10,185 @@
 @custom-variant short (@media (max-height: 520px) and (orientation: landscape));
 @custom-variant tall (@media (orientation: portrait) and (min-width: 768px));
 
-/*
- * Design tokens: glass layers over one quiet field.
- *
- * - Glass is for navigation and chrome (sidebar, header, composer, dialogs). Translucent fills and a lit
- *   top edge carry the look; real blur is only on floating layers (`glass-float`), where detailed
- *   content sits behind them. The field is a smooth gradient, so blurring it would cost GPU for nothing.
- * - Wells are solid, for what you read closely: code, diffs, tool output, terminal, editors.
- * - One signal colour per state: working (blue), needs you (amber), error (red), ok (green).
- * - lib/contrast.test.ts checks every text colour against every surface here (AA, 4.5:1).
- * Components use the Tailwind names in `@theme inline` below; the older names (bg, surface, subtle,
- * muted, line, code) are kept as aliases of the new tokens.
- */
+/* A single field behind the shell. Navigation and controls transmit its colour.
+   Reading surfaces that can cover arbitrary content have stronger contrast. */
 :root {
-  --field-base: #eceef3;
-  --field-bloom-1: rgb(99 112 241 / 0.11);
-  --field-bloom-2: rgb(14 165 233 / 0.08);
-  --pane-glass: rgb(255 255 255 / 0.64);
-  --raised-glass: rgb(255 255 255 / 0.76);
-  --float-glass: rgb(255 255 255 / 0.92);
-  --pane-solid: #f8f9fb;
-  --raised-solid: #fbfcfd;
+  --field-base: #f9f9f8;
+  --field-bloom-1: rgb(140 188 234 / 0.17);
+  --field-bloom-2: rgb(186 173 234 / 0.18);
+  --pane-glass: rgb(255 255 255 / 0.10);
+  --raised-glass: rgb(255 255 255 / 0.22);
+  --float-glass: rgb(251 252 255 / 0.91);
+  --popup-glass: rgb(255 255 255 / 0.82);
+  --popup-contrast: .4;
+  --popup-brightness: 1.8;
+  --lens-light: rgb(255 255 255 / 0.42);
+  --lens-rim: rgb(40 63 91 / 0.105);
+  --lens-shadow: 0 2px 4px rgb(32 51 81 / .035), 0 10px 32px -8px rgb(32 51 81 / .14);
+  --pane-solid: #f6f7f8;
+  --raised-solid: #ffffff;
   --float-solid: #ffffff;
-  --well: #f6f7f9;
-  --well-edge: rgb(15 23 42 / 0.07);
-  --edge: rgb(15 23 42 / 0.08);
-  --edge-strong: rgb(15 23 42 / 0.14);
-  --edge-light: inset 0 1px 0 rgb(255 255 255 / 0.75);
-  --hover: rgb(15 23 42 / 0.05);
-  --press: rgb(15 23 42 / 0.08);
-  --fg: #14161b;
-  --fg-muted: #4a5160;
-  --fg-faint: #5b6271;
-  --accent: #3647d4;
+  --well: #f3f4f6;
+  --well-edge: rgb(24 32 44 / 0.08);
+  --edge: rgb(24 32 44 / 0.095);
+  --edge-strong: rgb(24 32 44 / 0.18);
+  --edge-light: inset 0 1px 0 rgb(255 255 255 / 0.95);
+  --hover: rgb(23 35 54 / 0.05);
+  --press: rgb(23 35 54 / 0.085);
+  --fg: #13171b;
+  --fg-muted: #495260;
+  --fg-faint: #515c6b;
+  --accent: #1a51ad;
   --accent-fg: #ffffff;
-  --accent-soft: rgb(54 71 212 / 0.1);
-  --selection: rgb(54 71 212 / 0.2);
-  --working: #145c96;
-  --working-soft: rgb(20 92 150 / 0.1);
-  --warn: #825200;
-  --warn-soft: rgb(217 154 20 / 0.14);
-  --danger: #af2217;
-  --danger-soft: rgb(175 34 23 / 0.08);
-  --ok: #17663f;
-  --ok-soft: rgb(23 102 63 / 0.1);
-  --diff-add: rgb(23 102 63 / 0.12);
+  --accent-soft: rgb(29 98 206 / 0.085);
+  --selection: rgb(28 106 255 / 0.19);
+  --working: #185497;
+  --working-soft: rgb(20 92 150 / 0.085);
+  --warn: #805009;
+  --warn-soft: rgb(233 155 32 / 0.115);
+  --danger: #ac2016;
+  --danger-soft: rgb(175 34 23 / 0.075);
+  --ok: #086452;
+  --ok-soft: rgb(6 119 96 / 0.085);
+  --diff-add: rgb(6 119 96 / 0.115);
   --diff-del: rgb(175 34 23 / 0.1);
-  --shadow-raised: 0 1px 2px rgb(15 23 42 / 0.05), 0 8px 24px -12px rgb(15 23 42 / 0.18);
-  --shadow-float: 0 2px 6px rgb(15 23 42 / 0.06), 0 24px 60px -20px rgb(15 23 42 / 0.3);
-  --scrim: rgb(15 23 42 / 0.28);
+  --shadow-raised: 0 1px 3px rgb(19 31 52 / 0.04), 0 5px 14px -5px rgb(19 31 52 / 0.09);
+  --shadow-float: 0 2px 5px rgb(13 23 36 / 0.05), 0 16px 56px -8px rgb(13 23 36 / 0.17);
+  --scrim: rgb(22 29 45 / 0.23);
+  --glint: rgb(255 255 255 / 0.9);
+  --shine: rgb(255 255 255 / 0.55);
+  --shade: rgb(29 46 65 / 0.07);
+  --rim: rgb(119 136 155 / 0.25);
+  --action-light: rgb(255 255 255 / 0.26);
+  --action-shade: rgb(255 255 255 / 0.12);
+  --gauge: #2871d9;
+  --gauge-long: #128677;
   color-scheme: light;
 }
 
 [data-theme="dark"] {
-  --field-base: #0b0d12;
-  --field-bloom-1: rgb(99 112 241 / 0.2);
-  --field-bloom-2: rgb(20 184 166 / 0.1);
-  --pane-glass: rgb(22 25 34 / 0.66);
-  --raised-glass: rgb(28 32 41 / 0.76);
-  --float-glass: rgb(32 36 47 / 0.92);
-  --pane-solid: #14171f;
-  --raised-solid: #191d25;
-  --float-solid: #20242f;
-  --well: #0f1115;
-  --well-edge: rgb(255 255 255 / 0.06);
-  --edge: rgb(255 255 255 / 0.07);
-  --edge-strong: rgb(255 255 255 / 0.13);
-  --edge-light: inset 0 1px 0 rgb(255 255 255 / 0.06);
+  --field-base: #101215;
+  --field-bloom-1: rgb(64 141 206 / 0.18);
+  --field-bloom-2: rgb(117 106 204 / 0.16);
+  --pane-glass: rgb(56 76 100 / 0.05);
+  --raised-glass: rgb(76 97 127 / 0.10);
+  --float-glass: rgb(27 30 37 / 0.91);
+  --popup-glass: rgb(32 40 52 / 0.62);
+  --popup-contrast: .72;
+  --popup-brightness: .75;
+  --lens-light: rgb(235 245 255 / 0.045);
+  --lens-rim: rgb(225 244 255 / 0.095);
+  --lens-shadow: 0 2px 4px rgb(0 0 0 / .09), 0 12px 32px -8px rgb(0 0 0 / .28);
+  --pane-solid: #1c1f23;
+  --raised-solid: #23262c;
+  --float-solid: #24272e;
+  --well: #16191e;
+  --well-edge: rgb(255 255 255 / 0.085);
+  --edge: rgb(255 255 255 / 0.095);
+  --edge-strong: rgb(255 255 255 / 0.18);
+  --edge-light: inset 0 1px 0 rgb(255 255 255 / 0.075);
   --hover: rgb(255 255 255 / 0.06);
-  --press: rgb(255 255 255 / 0.1);
-  --fg: #e8eaf0;
-  --fg-muted: #a9afbd;
-  --fg-faint: #969dad;
-  --accent: #9ca7ff;
-  --accent-fg: #0b0d12;
-  --accent-soft: rgb(156 167 255 / 0.1);
-  --selection: rgb(156 167 255 / 0.28);
-  --working: #5cc8ff;
+  --press: rgb(255 255 255 / 0.11);
+  --fg: #f4f5f7;
+  --fg-muted: #c1c7d0;
+  --fg-faint: #b4bdcb;
+  --accent: #94bfff;
+  --accent-fg: #0e141c;
+  --accent-soft: rgb(111 173 255 / 0.12);
+  --selection: rgb(120 177 255 / 0.28);
+  --working: #77caff;
   --working-soft: rgb(92 200 255 / 0.12);
-  --warn: #f2b544;
-  --warn-soft: rgb(242 181 68 / 0.13);
-  --danger: #ff8a7f;
-  --danger-soft: rgb(255 138 127 / 0.1);
-  --ok: #5ccf95;
-  --ok-soft: rgb(92 207 149 / 0.12);
+  --warn: #f8c478;
+  --warn-soft: rgb(242 181 68 / 0.12);
+  --danger: #ffa9a2;
+  --danger-soft: rgb(255 138 127 / 0.09);
+  --ok: #78d6bf;
+  --ok-soft: rgb(47 202 168 / 0.12);
   --diff-add: rgb(92 207 149 / 0.13);
-  --diff-del: rgb(255 138 127 / 0.12);
-  --shadow-raised: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px -12px rgb(0 0 0 / 0.6);
-  --shadow-float: 0 2px 6px rgb(0 0 0 / 0.4), 0 24px 60px -20px rgb(0 0 0 / 0.75);
+  --diff-del: rgb(255 138 127 / 0.13);
+  --shadow-raised: 0 1px 3px rgb(0 0 0 / 0.24), 0 4px 16px -6px rgb(0 0 0 / 0.42);
+  --shadow-float: 0 2px 6px rgb(0 0 0 / 0.28), 0 18px 52px -10px rgb(0 0 0 / 0.55);
   --scrim: rgb(0 0 0 / 0.5);
+  --glint: rgb(255 255 255 / 0.17);
+  --shine: rgb(255 255 255 / 0.09);
+  --shade: rgb(0 0 0 / 0.24);
+  --rim: rgb(224 237 255 / 0.14);
+  --action-light: rgb(255 255 255 / 0.9);
+  --action-shade: rgb(22 34 56 / 0.16);
+  --gauge: #80b7ff;
+  --gauge-long: #60cfba;
   color-scheme: dark;
 }
 
 /* The glass level in use. Solid mode (Appearance → Glass, or the system asking for less
    transparency or more contrast) swaps every level for its opaque twin. */
 :root {
-  --field: radial-gradient(120% 90% at 0% 0%, var(--field-bloom-1), transparent 55%),
-    radial-gradient(90% 70% at 100% 100%, var(--field-bloom-2), transparent 60%);
+  --field: radial-gradient(82% 92% at 0% 0%, var(--field-bloom-1), transparent 88%),
+    radial-gradient(84% 90% at 100% 100%, var(--field-bloom-2), transparent 90%);
   --pane-bg: var(--pane-glass);
   --raised-bg: var(--raised-glass);
   --float-bg: var(--float-glass);
-  --float-filter: blur(28px) saturate(160%);
+  --popup-bg: var(--popup-glass);
+  --float-filter: blur(9px) saturate(135%) contrast(var(--popup-contrast)) brightness(var(--popup-brightness));
+  --lens-filter: blur(15px) saturate(122%);
+  --lens-face: .12;
+  --lens-glow: linear-gradient(144deg, var(--lens-light), transparent 37%, transparent 74%, var(--lens-light));
+  --lens-depth: inset 0 0 0 1px var(--lens-rim), var(--edge-light), var(--lens-shadow);
+  --glass-active: 1;
+}
+:root[data-glass="glass"] {
+  --lens-filter: blur(10px) saturate(120%);
+  --lens-face: .065;
+}
+:root[data-glass="frosted"] {
+  --lens-filter: blur(28px) saturate(135%);
+  --lens-face: .65;
 }
 :root[data-glass="solid"] {
   --pane-bg: var(--pane-solid);
   --raised-bg: var(--raised-solid);
   --float-bg: var(--float-solid);
+  --popup-bg: var(--float-solid);
   --float-filter: none;
+  --lens-filter: none;
+  --lens-glow: none;
+  --glass-active: 0;
 }
 @media (prefers-reduced-transparency: reduce) {
-  :root:not([data-glass="glass"]) {
+  :root[data-glass="auto"] {
     --pane-bg: var(--pane-solid);
     --raised-bg: var(--raised-solid);
     --float-bg: var(--float-solid);
+    --popup-bg: var(--float-solid);
     --float-filter: none;
+    --lens-filter: none;
+    --lens-glow: none;
+    --glass-active: 0;
   }
 }
 @media (prefers-contrast: more), (forced-colors: active) {
-  :root:not([data-glass="glass"]) {
+  :root[data-glass] {
     --pane-bg: var(--pane-solid);
     --raised-bg: var(--raised-solid);
     --float-bg: var(--float-solid);
+    --popup-bg: var(--float-solid);
     --float-filter: none;
-  }
-  :root {
+    --lens-filter: none;
+    --lens-glow: none;
+    --glass-active: 0;
     --edge: var(--edge-strong);
   }
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root {
+  :root[data-glass] {
+    --pane-bg: var(--pane-solid);
+    --raised-bg: var(--raised-solid);
     --float-bg: var(--float-solid);
+    --popup-bg: var(--float-solid);
     --float-filter: none;
+    --lens-filter: none;
+    --lens-glow: none;
+    --glass-active: 0;
   }
 }
 
@@ -176,10 +226,15 @@
 /* Dialog geometry in dynamic viewport units, so short (phone on its side) and tall (rotated
    monitor) screens both fit: a small gap on short screens, a calm one on tall ones. */
 :root {
-  --dialog-top: clamp(0.5rem, 10dvh, 7rem);
-  --dialog-max-h: calc(100dvh - var(--dialog-top) - 0.75rem);
-  --dialog-inset: clamp(0.5rem, 4dvh, 2.5rem);
-  --dialog-fill-h: calc(100dvh - 2 * var(--dialog-inset));
+  --view-height: 100dvh;
+  --view-offset: 0px;
+  --view-bottom: 0px;
+  --dialog-gap: clamp(.5rem, var(--view-height) * .1, 7rem);
+  --dialog-margin: clamp(.5rem, var(--view-height) * .04, 2.5rem);
+  --dialog-top: calc(var(--view-offset) + var(--dialog-gap));
+  --dialog-max-h: calc(var(--view-height) - var(--dialog-gap) - .75rem);
+  --dialog-inset: calc(var(--view-offset) + var(--dialog-margin));
+  --dialog-fill-h: calc(var(--view-height) - 2 * var(--dialog-margin));
 }
 
 /* Aliases kept for the components that still use the older names. */
@@ -226,7 +281,7 @@
   --color-ok: var(--ok);
   --color-ok-soft: var(--ok-soft);
   --color-code: var(--code-bg);
-  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans Variable", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: var(--font-geist-mono), ui-monospace, "SF Mono", Menlo, monospace;
   --shadow-pop: var(--shadow-pop);
   --shadow-raised: var(--shadow-raised);
@@ -234,17 +289,17 @@
 }
 
 @theme {
-  --radius-control: 8px;
-  --radius-well: 12px;
-  --radius-pane: 16px;
-  --radius-sheet: 20px;
-  --ease-out-soft: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --radius-control: 11px;
+  --radius-well: 16px;
+  --radius-pane: 24px;
+  --radius-sheet: 28px;
+  --ease-out-soft: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-/* Surfaces. Only glass-float blurs what is behind it. */
+/* Passive panels and popovers stay independent of the WebGL controls. */
 @utility glass-pane {
   background-color: var(--pane-bg);
-  box-shadow: var(--edge-light);
+  box-shadow: var(--edge-light), 0 4px 16px -12px var(--edge-strong);
 }
 @utility glass-raised {
   background-color: var(--raised-bg);
@@ -252,9 +307,10 @@
 }
 @utility glass-float {
   background-color: var(--float-bg);
-  -webkit-backdrop-filter: var(--float-filter);
-  backdrop-filter: var(--float-filter);
-  box-shadow: var(--edge-light), var(--shadow-float);
+  background-image: var(--lens-glow);
+  -webkit-backdrop-filter: var(--lens-filter);
+  backdrop-filter: var(--lens-filter);
+  box-shadow: inset 0 0 0 1px var(--lens-rim), var(--edge-light), var(--shadow-float);
 }
 @utility well {
   background-color: var(--well);
@@ -277,20 +333,22 @@
     background-repeat: no-repeat;
     color: var(--fg);
     font-family: var(--font-sans);
-    font-size: 14px;
+    font-size: .9rem;
+    letter-spacing: -.014em;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
     overscroll-behavior: none;
   }
+  h1, h2, h3 { letter-spacing: -.032em; text-wrap: balance; }
+  code, pre, kbd, .font-mono, .code-text { letter-spacing: normal; }
   ::selection {
     background: var(--selection);
   }
   :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
-    border-radius: 6px;
   }
   button {
     cursor: pointer;
@@ -306,8 +364,8 @@
 
 /* Conversation typography (assistant markdown). */
 .prose-chat {
-  font-size: 15px;
-  line-height: 1.65;
+  font-size: .975rem;
+  line-height: 1.7;
   overflow-wrap: anywhere;
 }
 .prose-chat > * + * {
@@ -448,7 +506,7 @@
   }
 }
 .animate-in {
-  animation: enter 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: enter 160ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 /* The phone drawer slides in from the edge it is attached to. */
 @keyframes drawer-in {
@@ -458,7 +516,7 @@
   }
 }
 .animate-drawer {
-  animation: drawer-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: drawer-in 200ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 /* While a splitter is dragged: no text selection, one cursor everywhere (components/layout/splitter.tsx). */
 html[data-resizing] {
@@ -481,7 +539,7 @@ html[data-resizing="horizontal"] * {
   height: 2px;
   flex-shrink: 0;
   opacity: 0;
-  transition: opacity 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: opacity 260ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 .signal-edge[data-signal] {
   opacity: 1;
@@ -515,15 +573,14 @@ html[data-resizing="horizontal"] * {
     color: var(--fg-muted);
     background: none;
   }
-  .animate-pulse-dot,
-  .signal-edge {
-    animation: none !important;
-  }
   *,
   *::before,
   *::after {
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
+    /* Even a tiny duration animates inherited visibility a frame per nested
+       element when a virtualized message becomes visible. */
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
   }
 }
 

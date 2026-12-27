@@ -64,6 +64,16 @@ pub struct SessionSummary {
 }
 
 impl SessionSummary {
+    /// Pass this pair to the next page as `before`. A bare date still
+    /// means strictly before that instant for existing callers.
+    pub fn list_cursor(&self) -> String {
+        format!(
+            "{}|{}",
+            self.updated_at.as_deref().unwrap_or_default(),
+            self.session_id
+        )
+    }
+
     pub fn is_codex(&self) -> bool {
         codex::thread_id(&self.path).is_some()
     }
@@ -83,6 +93,17 @@ pub struct SearchText {
     pub uuid: Option<String>,
     pub role: &'static str,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TokenSample {
+    origin: String,
+    stamp: String,
+    total: i64,
+    day: String,
+    project: String,
+    model: String,
+    tokens: i64,
 }
 
 /// Parse state carried between incremental passes (stored as JSON in `files.state`).
@@ -107,6 +128,8 @@ pub struct Accumulator {
     /// Messages parsed in this pass, waiting to be written to the search index.
     #[serde(skip)]
     pub search: Vec<SearchText>,
+    #[serde(skip)]
+    usage: Vec<TokenSample>,
     #[serde(default)]
     native: codex::State,
     #[serde(default)]
@@ -168,10 +191,56 @@ struct DerivedSession {
 }
 
 impl Accumulator {
+    fn record_usage(&mut self, stamp: Option<&str>, total: i64, model: Option<&str>) {
+        // Modern and compatibility records can report the same counter.
+        // Update the baseline even when the older measurement is undated.
+        let prior = self.native.tokens.replace(total);
+        let delta = match prior {
+            Some(previous) if previous == total => return,
+            Some(previous) if previous < total => total - previous,
+            _ => total, // first observation, or the provider reset its counter
+        };
+        let Some(stamp) = stamp else { return };
+        let Some(time) =
+            time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .and_then(|t| t.checked_to_offset(time::UtcOffset::UTC))
+        else {
+            return;
+        };
+        // A native fork can contain an exact copy of previously metered turns.
+        let origin = self
+            .native
+            .turn
+            .as_deref()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .or(self.session_id.as_deref());
+        let Some(origin) = origin else { return };
+        self.usage.push(TokenSample {
+            origin: origin.to_owned(),
+            stamp: stamp.to_owned(),
+            total,
+            day: time.date().to_string(),
+            project: self.cwd.as_deref().unwrap_or("(unknown)").to_owned(),
+            model: model
+                .or(self.native.model.as_deref())
+                .unwrap_or("(unknown)")
+                .to_owned(),
+            tokens: delta,
+        });
+    }
+
     fn native_event(&mut self, ts: Option<String>, event: Event) {
+        if let Event::Usage { total, model } = &event {
+            self.record_usage(ts.as_deref(), *total, model.as_deref());
+        }
         if let Some(ts) = ts {
             self.created_at.get_or_insert_with(|| ts.clone());
             self.updated_at = Some(ts);
+        }
+        if self.native.began_turn {
+            self.turn_starts.push(self.message_count);
+            self.seen_in_turn.clear();
         }
         match event {
             Event::Meta(p) => {
@@ -193,10 +262,6 @@ impl Accumulator {
                     self.cwd = Some(dir.to_owned());
                 }
                 self.model = self.native.model.clone();
-            }
-            Event::Start => {
-                self.turn_starts.push(self.message_count);
-                self.seen_in_turn.clear();
             }
             Event::Rollback(n) => {
                 let cut = self.turn_starts.len().saturating_sub(n);
@@ -239,11 +304,14 @@ impl Accumulator {
         }
     }
 
-    fn apply(&mut self, line: &str) {
+    fn apply(&mut self, line: &str, expected: Option<&str>) {
         let Ok(rec) = serde_json::from_str::<Record>(line) else {
             return;
         };
         let Some(ty) = rec.ty else { return };
+        if rec.entrypoint.as_deref() == Some("antigravity") && rec.session_id != expected {
+            return;
+        }
         if self.session_id.is_none() {
             self.session_id = rec.session_id.map(str::to_owned);
         }
@@ -306,12 +374,15 @@ impl Accumulator {
                 if rec.version.is_some() {
                     self.version = rec.version;
                 }
+                let legacy = rec.entrypoint.as_deref() != Some("antigravity");
                 if self.entrypoint.is_none() {
                     self.entrypoint = rec.entrypoint;
                 }
                 match ty {
                     "user" if rec.is_meta != Some(true) && rec.is_compact_summary != Some(true) => {
-                        if let Some(text) = rec.message.and_then(user_prompt_text) {
+                        if let Some(text) =
+                            rec.message.and_then(|raw| user_prompt_text(raw, legacy))
+                        {
                             self.message_count += 1;
                             if self.first_prompt.is_none() {
                                 self.first_prompt = Some(truncate(&text, FIRST_PROMPT_MAX_CHARS));
@@ -392,7 +463,7 @@ impl Accumulator {
 }
 
 /// Text of a real user prompt (not tool results, not injected `<command…>`/`<system…>` blocks).
-fn user_prompt_text(raw: &RawValue) -> Option<String> {
+fn user_prompt_text(raw: &RawValue, legacy: bool) -> Option<String> {
     let head: MessageHead = serde_json::from_str(raw.get()).ok()?;
     let text = match head.content? {
         serde_json::Value::String(s) => s,
@@ -407,13 +478,18 @@ fn user_prompt_text(raw: &RawValue) -> Option<String> {
                 .iter()
                 .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
                 .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                .find(|t| !t.trim_start().starts_with('<'))?
-                .to_owned()
+                .filter(|t| !legacy || (!super::legacy_context(t) && !super::legacy_command(t)))
+                .collect::<Vec<_>>()
+                .join("\n")
         }
         _ => return None,
     };
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.starts_with('<') || trimmed.starts_with("[Request interrupted")
+    if trimmed.is_empty()
+        || (legacy
+            && (super::legacy_context(trimmed)
+                || super::legacy_command(trimmed)
+                || trimmed.starts_with("[Request interrupted by user")))
     {
         return None;
     }
@@ -520,7 +596,7 @@ pub fn parse_from(path: &Path, offset: u64, acc: &mut Accumulator) -> std::io::R
                     break;
                 }
             } else if id.is_none() {
-                acc.apply(line.trim_end());
+                acc.apply(line.trim_end(), path.file_stem().and_then(|s| s.to_str()));
             }
         }
     }
@@ -666,7 +742,7 @@ impl Indexer {
         let mut stats = ScanStats::default();
         let files = self.list_transcripts();
         let names = self.read_names();
-        let changed: std::collections::HashSet<String> = {
+        let mut changed: std::collections::HashSet<String> = {
             let mut prior = self.names.write().unwrap_or_else(|e| e.into_inner());
             let diff = prior
                 .keys()
@@ -677,6 +753,22 @@ impl Indexer {
             *prior = names;
             diff
         };
+        // After a restart the in-memory map is empty. Include custom names
+        // still present in the cache but cleared while the app was closed.
+        let saved = self.db.call_blocking(|c| {
+            let mut st =
+                c.prepare("SELECT session_id, title FROM sessions WHERE title_source='custom'")?;
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        {
+            let names = self.names.read().unwrap_or_else(|e| e.into_inner());
+            for (id, prior) in saved {
+                if names.get(&id) != Some(&prior) {
+                    changed.insert(id);
+                }
+            }
+        }
         stats.files = files.len() as u32;
         for path in &files {
             match self.update_blocking(
@@ -752,6 +844,7 @@ impl Indexer {
                     r.get(0)
                 })
                 .optional()?;
+            tx.execute("DELETE FROM token_usage WHERE path = ?1", [&p])?;
             tx.execute("DELETE FROM files WHERE path = ?1", [&p])?;
             if tx.execute("DELETE FROM sessions WHERE path = ?1", [&p])? > 0
                 && let Some(id) = &id
@@ -821,8 +914,29 @@ impl Indexer {
         let Some(summary) = acc.summary(path, size, name) else {
             return Ok(false);
         };
+        // A previous version could accidentally create a standalone chat under
+        // an existing Codex ID. Never let its watcher evict the native transcript
+        // or mix its search hits into the original conversation.
+        if !summary.is_codex() {
+            let id = summary.session_id.clone();
+            let current: Option<String> = self.db.call_blocking(move |c| {
+                c.query_row(
+                    "SELECT path FROM sessions WHERE session_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+            })?;
+            if let Some(path) = current.map(PathBuf::from)
+                && codex::thread_id(&path).is_some()
+                && path.is_file()
+            {
+                return Ok(false);
+            }
+        }
         let state = serde_json::to_string(&acc)?;
         let search = std::mem::take(&mut acc.search);
+        let usage = std::mem::take(&mut acc.usage);
         let from_start = offset == 0;
         let subagent = acc.native.subagent;
         let rollback_to = acc.rollback_to;
@@ -830,11 +944,17 @@ impl Indexer {
             let tx = c.transaction()?;
             // Parsed from the start (new, replaced or shrunk file): its old messages go first.
             if from_start {
+                tx.execute("DELETE FROM token_usage WHERE path = ?1", [&key])?;
                 tx.execute("DELETE FROM messages WHERE session_id = ?1", [&summary.session_id])?;
             } else if let Some(keep)=rollback_to {
                 tx.execute("DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE session_id = ?1 ORDER BY id LIMIT -1 OFFSET ?2)",params![summary.session_id,keep])?;
             }
             {
+                let mut meter=tx.prepare_cached("INSERT INTO token_usage(path,origin,stamp,total,day,project,model,tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                    ON CONFLICT(path,origin,stamp,total) DO NOTHING")?;
+                for u in usage {
+                    meter.execute(params![key,u.origin,u.stamp,u.total,u.day,u.project,u.model,u.tokens])?;
+                }
                 let mut ins = tx.prepare_cached("INSERT INTO messages(session_id, uuid, role, text) VALUES (?1, ?2, ?3, ?4)")?;
                 for m in &search {
                     ins.execute(params![summary.session_id, m.uuid, m.role, m.text])?;
@@ -890,12 +1010,18 @@ impl Indexer {
                     args.push(Box::new(cwd));
                 }
                 let fts = query.text.as_deref().and_then(fts_query);
-                if let Some(q) = query.text.as_deref().filter(|q| !q.trim().is_empty()) {
+                if let Some(q) = query.text.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
                     let like = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
                     sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR first_prompt LIKE ? ESCAPE '\\' OR cwd LIKE ? ESCAPE '\\'");
                     args.push(Box::new(like.clone()));
                     args.push(Box::new(like.clone()));
                     args.push(Box::new(like));
+                    // Apply the same folder, archive and cursor constraints
+                    // before limiting either ExUI or transcript title matches.
+                    if !query.matching_titles.is_empty() {
+                        sql.push_str(" OR session_id IN (SELECT value FROM json_each(?))");
+                        args.push(Box::new(serde_json::to_string(&query.matching_titles).map_err(|e|rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?));
+                    }
                     // …or anything said in the conversation.
                     if let Some(fts) = &fts {
                         sql.push_str(" OR session_id IN (SELECT m.session_id FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid WHERE messages_fts MATCH ?)");
@@ -904,10 +1030,16 @@ impl Indexer {
                     sql.push(')');
                 }
                 if let Some(before) = query.before {
-                    sql.push_str(" AND updated_at < ?");
-                    args.push(Box::new(before));
+                    if let Some((at,id)) = before.split_once('|') {
+                        sql.push_str(" AND (coalesce(updated_at, ''), session_id) < (?, ?)");
+                        args.push(Box::new(at.to_owned()));
+                        args.push(Box::new(id.to_owned()));
+                    } else {
+                        sql.push_str(" AND updated_at < ?");
+                        args.push(Box::new(before));
+                    }
                 }
-                sql.push_str(" ORDER BY updated_at DESC LIMIT ?");
+                sql.push_str(" ORDER BY coalesce(updated_at, '') DESC, session_id DESC LIMIT ?");
                 args.push(Box::new(query.limit.clamp(1, 500)));
                 let mut st = c.prepare(&sql)?;
                 let rows = st.query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), row_to_summary)?;
@@ -940,11 +1072,12 @@ impl Indexer {
     }
 
     /// Never join a URL-supplied ID onto the filesystem.
-    fn find_transcript(&self, session_id: &str) -> Option<PathBuf> {
+    pub(crate) fn find_transcript(&self, session_id: &str) -> Option<PathBuf> {
         uuid::Uuid::parse_str(session_id).ok()?;
         self.list_transcripts()
             .into_iter()
-            .find(|p| file_session_id(p).as_deref() == Some(session_id))
+            .filter(|p| file_session_id(p).as_deref() == Some(session_id))
+            .min_by_key(|p| codex::thread_id(p).is_none())
     }
 
     pub async fn get(&self, session_id: &str) -> Result<Option<SessionSummary>> {
@@ -961,38 +1094,63 @@ impl Indexer {
             .await
     }
 
-    /// Latest cumulative token count by thread, grouped by last activity, project or model.
+    /// Usage deltas grouped by their UTC day, project or model.
     /// Codex reports usage in tokens, without a per-thread USD price.
     pub async fn cost_breakdown(
         &self,
         by: &str,
         since: Option<String>,
     ) -> Result<Vec<crate::control::ops::UsageRow>> {
+        self.usage_history(by, since, None)
+            .await
+            .map(|(rows, _)| rows)
+    }
+
+    /// Count a session once across the whole period even if it contributes
+    /// to several days or models. Rolling back text does not undo usage.
+    pub async fn usage_history(
+        &self,
+        by: &str,
+        since: Option<String>,
+        through: Option<String>,
+    ) -> Result<(Vec<crate::control::ops::UsageRow>, i64)> {
         let key = match by {
-            "day" => "substr(updated_at, 1, 10)",
-            "project" => "coalesce(cwd, '(unknown)')",
-            "model" => "coalesce(model, '(unknown)')",
+            "day" | "project" | "model" => by,
             _ => anyhow::bail!("group by day, project or model"),
         };
         let sql = format!(
-            "SELECT {key} AS k, coalesce(sum(cost_usd), 0), count(*), \
-             coalesce(sum(json_extract(files.state, '$.native.tokens')), 0) \
-             FROM sessions JOIN files USING(path) WHERE updated_at >= ?1 GROUP BY k ORDER BY {}",
-            if by == "day" { "k ASC" } else { "4 DESC" }
+            "WITH samples AS (
+                SELECT s.session_id, u.day, u.project, u.model, u.tokens,
+                  row_number() OVER (PARTITION BY u.origin,u.stamp,u.total
+                    ORDER BY s.forked_from IS NOT NULL,s.session_id) AS copy
+                FROM token_usage u JOIN sessions s USING(path) WHERE u.day >= ?1 AND (?2 IS NULL OR u.day <= ?2)
+             ), measured AS (SELECT * FROM samples WHERE copy=1)
+             SELECT {key} AS k, count(DISTINCT session_id), sum(tokens),
+                    (SELECT count(DISTINCT session_id) FROM measured)
+             FROM measured GROUP BY k ORDER BY {}",
+            if by == "day" {
+                "k ASC"
+            } else {
+                "3 DESC, k ASC"
+            }
         );
         let since = since.unwrap_or_default();
         self.db
             .call(move |c| {
                 let mut st = c.prepare(&sql)?;
-                st.query_map([since], |r| {
-                    Ok(crate::control::ops::UsageRow {
+                let mut results = st.query(params![since, through])?;
+                let mut sessions = 0;
+                let mut rows = Vec::new();
+                while let Some(r) = results.next()? {
+                    sessions = r.get(3)?;
+                    rows.push(crate::control::ops::UsageRow {
                         key: r.get(0)?,
-                        cost_usd: r.get(1)?,
-                        sessions: r.get(2)?,
-                        tokens: r.get(3)?,
-                    })
-                })?
-                .collect()
+                        cost_usd: 0.0,
+                        sessions: r.get(1)?,
+                        tokens: r.get(2)?,
+                    });
+                }
+                Ok((rows, sessions))
             })
             .await
     }
@@ -1014,6 +1172,8 @@ impl Indexer {
 pub struct SessionQuery {
     pub cwd: Option<String>,
     pub text: Option<String>,
+    /// IDs matching display titles stored separately in app.db.
+    pub matching_titles: Vec<String>,
     pub before: Option<String>,
     pub limit: i64,
 }
@@ -1332,7 +1492,23 @@ mod tests {
 
     #[test]
     fn injected_blocks_and_tool_results_are_not_prompts() {
+        let html = serde_json::value::to_raw_value(&serde_json::json!({"content":[
+            {"type":"text","text":"<system-reminder>x</system-reminder>"},
+            {"type":"text","text":"<p>valid</p>"},
+            {"type":"text","text":"<root/>"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            user_prompt_text(&html, true).as_deref(),
+            Some("<p>valid</p>\n<root/>")
+        );
         let raw = |v: serde_json::Value| serde_json::value::to_raw_value(&v).unwrap();
+        let markup = "<command-name>build</command-name> explain this XML";
+        assert_eq!(
+            user_prompt_text(&raw(serde_json::json!({"content":markup})), true).as_deref(),
+            Some(markup)
+        );
+        let user_prompt_text = |value: &RawValue| user_prompt_text(value, true);
         assert!(
             user_prompt_text(&raw(
                 serde_json::json!({"content":"<command-name>/cost</command-name>"})

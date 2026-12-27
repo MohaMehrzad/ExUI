@@ -1,5 +1,8 @@
 //! Short-lived, bounded Codex app-server probes. No conversation, prompt, turn, or
 //! automatic approval is created. Only the OAuth flow holds a child past its reply.
+mod oauth;
+pub use oauth::LoginAccess;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -26,12 +29,16 @@ pub enum ProbeKind {
     Mcp,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ProbeError {
     #[error("Codex couldn't start: {0}")]
     Start(String),
     #[error("{0}")]
     Cli(String),
+    #[error("Codex does not support {0}.")]
+    Unsupported(String),
+    #[error("Invalid {0} response.")]
+    InvalidShape(String),
     #[error("Codex didn't answer in time.")]
     Timeout,
     #[error("Codex stopped unexpectedly.")]
@@ -43,6 +50,7 @@ pub struct Connection {
     input: ChildStdin,
     lines: Reader,
     next_id: u64,
+    early_logins: Vec<Option<String>>,
 }
 
 impl Connection {
@@ -61,6 +69,7 @@ impl Connection {
             input,
             lines: FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_LINE)),
             next_id: 0,
+            early_logins: Vec::new(),
         };
         conn.call(
             "initialize",
@@ -93,10 +102,24 @@ impl Connection {
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, ProbeError> {
         self.next_id += 1;
+        self.early_logins.clear();
         self.write(json!({"id":self.next_id,"method":method,"params":params}))
             .await?;
         loop {
             let frame = self.read().await?;
+            if method == "mcpServer/oauth/login"
+                && frame["method"] == "mcpServer/oauthLogin/completed"
+                && frame["params"]["name"] == params["name"]
+            {
+                // The matching notification may precede the reply and be
+                // followed by unrelated callbacks for the same server.
+                let token = frame["params"]["loginId"].as_str();
+                if token.is_some_and(|s| s.len() > 512) || self.early_logins.len() >= 64 {
+                    return Err(ProbeError::InvalidShape(method.to_owned()));
+                }
+                self.early_logins.push(token.map(str::to_owned));
+                continue;
+            }
             if frame.get("method").is_some() {
                 if let Some(id) = frame.get("id") {
                     self.write(json!({"id":id,"error":{"code":-32601,"message":"No interactive requests in a management probe"}})).await?;
@@ -106,7 +129,10 @@ impl Connection {
             if frame["id"] != self.next_id {
                 continue;
             }
-            if frame.get("error").is_some() {
+            if frame["error"]["code"] == -32601 {
+                return Err(ProbeError::Unsupported(method.to_owned()));
+            }
+            if !frame["error"].is_null() {
                 return Err(ProbeError::Cli(format!(
                     "Codex rejected {method} ({}).",
                     frame["error"]["code"]
@@ -126,7 +152,7 @@ impl Connection {
             data.extend(
                 page["data"]
                     .as_array()
-                    .ok_or_else(|| ProbeError::Cli(format!("Invalid {method} response.")))?
+                    .ok_or_else(|| ProbeError::InvalidShape(method.to_owned()))?
                     .iter()
                     .cloned(),
             );
@@ -153,6 +179,8 @@ impl Connection {
 pub struct ProbeManager {
     pub(crate) cli: CliRunner,
     slots: Arc<Semaphore>,
+    logins: oauth::Logins,
+    login_slots: Arc<Semaphore>,
     usage: Arc<UsageFeed>,
     shutdown: watch::Sender<bool>,
     neutral_cwd: PathBuf,
@@ -165,6 +193,8 @@ impl ProbeManager {
             usage: sessions.usage.clone(),
             cli: CliRunner::new(sessions),
             slots: Arc::new(Semaphore::new(4)),
+            logins: oauth::Logins::default(),
+            login_slots: Arc::new(Semaphore::new(oauth::MAX_LOGINS)),
             shutdown: watch::channel(false).0,
             neutral_cwd,
         }
@@ -180,6 +210,17 @@ impl ProbeManager {
             .to_owned()
     }
 
+    async fn connect(&self, cwd: &Path, home: Option<&Path>) -> Result<Connection, ProbeError> {
+        let mut cmd = self
+            .cli
+            .command(&args(["app-server", "--stdio"]), cwd)
+            .map_err(|e| ProbeError::Start(e.to_string()))?;
+        if let Some(path) = home {
+            cmd.env("CODEX_HOME", path);
+        }
+        Connection::initialize(cmd).await
+    }
+
     pub async fn rpc(
         &self,
         cwd: &Path,
@@ -187,50 +228,29 @@ impl ProbeManager {
         params: Value,
         home: Option<&Path>,
     ) -> Result<Value, ProbeError> {
+        if method == "mcpServer/oauth/login" {
+            return self
+                .start_login(cwd, LoginAccess::local(), String::new(), params, home)
+                .await;
+        }
         let mut cancelled = self.shutdown.subscribe();
         let work = async {
-            let permit = self
+            let _permit = self
                 .slots
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|_| ProbeError::Exited)?;
-            let mut cmd = self
-                .cli
-                .command(&args(["app-server", "--stdio"]), cwd)
-                .map_err(|e| ProbeError::Start(e.to_string()))?;
-            if let Some(path) = home {
-                cmd.env("CODEX_HOME", path);
-            }
-            let mut conn = Connection::initialize(cmd).await?;
+            let mut conn = self.connect(cwd, home).await?;
             let result = match method {
                 "model/list" | "mcpServerStatus/list" => conn.list(method, params).await,
                 _ => conn.call(method, params).await,
             };
-            if method == "mcpServer/oauth/login" && result.is_ok() {
-                let mut shutdown = self.shutdown.subscribe();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let finish = async {
-                        while let Ok(frame) = conn.read().await {
-                            if frame["method"] == "mcpServer/oauthLogin/completed" {
-                                break;
-                            }
-                        }
-                    };
-                    tokio::select! {
-                        _=shutdown.changed()=>{},
-                        _=tokio::time::timeout(Duration::from_secs(600),finish)=>{}
-                    }
-                    conn.close().await;
-                });
-            } else {
-                conn.close().await;
-            }
+            conn.close().await;
             result
         };
         tokio::select! {
-            _=cancelled.changed()=>Err(ProbeError::Exited),
+            _=cancelled.wait_for(|stop| *stop)=>Err(ProbeError::Exited),
             result=tokio::time::timeout(TIMEOUT,work)=>result.map_err(|_|ProbeError::Timeout)?
         }
     }
@@ -346,6 +366,15 @@ impl ProbeManager {
     pub async fn shutdown(&self) {
         self.slots.close();
         self.shutdown.send_replace(true);
+        // Hold the callback slots through close/reap. A shutdown signal alone
+        // does not establish that the children have exited.
+        if let Ok(_all) = self
+            .login_slots
+            .acquire_many(oauth::MAX_LOGINS as u32)
+            .await
+        {
+            self.login_slots.close();
+        }
     }
 }
 

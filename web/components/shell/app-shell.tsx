@@ -1,12 +1,16 @@
 "use client";
 
+import { restoreDialogFocus } from "@/lib/dialog-focus";
+
 import { Dialog } from "radix-ui";
 import { Eye, Menu as MenuIcon, RefreshCw, WifiOff, X } from "lucide-react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { ArchivedDialog } from "@/components/shell/archived-dialog";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { WaitingChip } from "@/components/shell/waiting-chip";
+import { AccessPanel } from "@/components/access-panel";
+import { GettingStarted } from "@/components/shell/getting-started";
 import { UsageBar } from "@/components/shell/usage-bar";
 import { DeviceRequests } from "@/components/shell/device-requests";
 import { Sidebar } from "@/components/shell/sidebar";
@@ -17,7 +21,7 @@ import { Button, IconButton, Spinner } from "@/components/ui";
 import { useLayout, useShapeLayout } from "@/lib/layout";
 import { useMe, useSessionsList, useWorkspaces } from "@/lib/queries";
 import { groupSessions, numberedSessions } from "@/lib/sidebar-groups";
-import { useScreenShape } from "@/lib/screen";
+import { useCompactSidebar, useScreenShape } from "@/lib/screen";
 import { useApp } from "@/lib/store";
 import { useWaiting } from "@/lib/waiting";
 import { socket } from "@/lib/ws";
@@ -30,14 +34,18 @@ import { socket } from "@/lib/ws";
  */
 export function AppShell({ children, header }: { children: React.ReactNode; header?: React.ReactNode }) {
   const { data: me, isLoading, error: meError, refetch: refetchMe, isFetching: fetchingMe } = useMe();
+  const hasPolicy = useApp((s) => s.me !== null);
   const setMe = useApp((s) => s.setMe);
   const shape = useScreenShape();
   const hydrate = useLayout((s) => s.hydrate);
   const [layout, setLayout] = useShapeLayout(shape);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const openGuide = () => setGuideOpen(true);
   const waitingCount = useWaiting().length;
-  const usesDrawer = shape === "phone" || shape === "short";
-  const rail = shape === "short" || (shape !== "phone" && layout.sidebar === "rail");
+  const narrow = useCompactSidebar();
+  const usesDrawer = shape === "phone" || shape === "short" || narrow;
+  const rail = usesDrawer || layout.sidebar === "rail";
 
   useEffect(() => hydrate(), [hydrate]);
 
@@ -69,14 +77,14 @@ export function AppShell({ children, header }: { children: React.ReactNode; head
   });
 
   // Rotating or resizing into another shape closes the drawer (state adjusted during render).
-  const [drawerShape, setDrawerShape] = useState(shape);
-  if (drawerShape !== shape) {
-    setDrawerShape(shape);
+  const [drawerShape, setDrawerShape] = useState(usesDrawer ? shape : null);
+  if (drawerShape !== (usesDrawer ? shape : null)) {
+    setDrawerShape(usesDrawer ? shape : null);
     setDrawerOpen(false);
   }
 
   if (!me && meError && !isLoading) return <Unreachable retrying={fetchingMe} onRetry={() => void refetchMe()} />;
-  if (isLoading || !me) {
+  if (isLoading || !me || !hasPolicy) {
     return (
       <div className="flex h-dvh items-center justify-center">
         <Spinner />
@@ -84,18 +92,30 @@ export function AppShell({ children, header }: { children: React.ReactNode; head
     );
   }
 
+  const drawerButton = shape === "phone" && (
+    <span className="relative">
+      <IconButton label={waitingCount ? `Open sessions (${waitingCount} waiting for you)` : "Open sessions"} onClick={() => setDrawerOpen(true)}>
+        <MenuIcon className="size-[19px]" />
+      </IconButton>
+      {waitingCount > 0 && <span className="pointer-events-none absolute right-1.5 top-1.5 size-2 rounded-full bg-warn ring-2 ring-(--raised-solid)" aria-hidden />}
+    </span>
+  );
+  const hasHeader = !!header || waitingCount > 0;
   return (
-    <div className="flex h-dvh overflow-hidden">
+    <div data-glass-scene="" className="relative isolate top-(--view-offset) flex h-(--view-height) overflow-hidden">
+      {/* Only the empty, shared field is an optical input. Never rasterize app content. */}
+      <div aria-hidden="true" data-glass-art="" className="glass-grid" />
       {shape !== "phone" &&
         (rail ? (
           <SidebarRail
+            onGuide={openGuide}
             expandLabel={usesDrawer ? "Open sessions" : "Show sidebar"}
             onExpand={() => (usesDrawer ? setDrawerOpen(true) : setLayout({ sidebar: "full" }))}
           />
         ) : (
-          <aside className="glass-pane w-[272px] shrink-0 border-r border-edge">
+          <aside data-glass-skip="" className="floating-sidebar my-2.5 ml-2.5 w-[262px] shrink-0 rounded-sheet">
             <Suspense>
-              <Sidebar onCollapse={() => setLayout({ sidebar: "rail" })} />
+              <Sidebar onGuide={openGuide} onCollapse={() => setLayout({ sidebar: "rail" })} />
             </Suspense>
           </aside>
         ))}
@@ -103,37 +123,33 @@ export function AppShell({ children, header }: { children: React.ReactNode; head
       <Dialog.Root open={drawerOpen && usesDrawer} onOpenChange={setDrawerOpen}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-(--scrim)" />
-          <Dialog.Content
+          <Dialog.Content onCloseAutoFocus={restoreDialogFocus}
             aria-describedby={undefined}
-            className="glass-float fixed inset-y-0 left-0 z-40 w-[min(86vw,320px)] border-r border-edge outline-none animate-drawer"
+            className="glass-float glass-sheet session-drawer fixed z-40 w-[min(91vw,320px)] rounded-sheet outline-none animate-drawer"
           >
             <Dialog.Title className="sr-only">Sessions</Dialog.Title>
             <Suspense>
-              <Sidebar onNavigate={() => setDrawerOpen(false)} />
+              <Sidebar onGuide={openGuide} onNavigate={() => setDrawerOpen(false)} />
             </Suspense>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
 
-      <div className="@container/workspace relative flex min-w-0 flex-1 flex-col">
-        <UsageBar />
-        {(header || shape === "phone" || waitingCount > 0) && <div className="glass-pane flex h-12 shrink-0 items-center gap-1 border-b border-edge px-2 short:h-10 md:px-3">
-          {shape === "phone" && (
-            <span className="relative">
-              <IconButton label={waitingCount ? `Open sessions (${waitingCount} waiting for you)` : "Open sessions"} onClick={() => setDrawerOpen(true)}>
-                <MenuIcon className="size-[18px]" />
-              </IconButton>
-              {waitingCount > 0 && <span className="pointer-events-none absolute right-1.5 top-1.5 size-2 rounded-full bg-warn ring-2 ring-(--raised-solid)" aria-hidden />}
-            </span>
-          )}
-          <div className="flex min-w-0 flex-1 items-center">{header}</div>
-          <Suspense>
-            <WaitingChip />
-          </Suspense>
-        </div>}
+      <div data-glass-skip="" className="@container/workspace relative flex min-w-0 flex-1 flex-col">
+        <div className="workspace-bar">
+          <UsageBar start={!hasHeader && drawerButton} />
+          {hasHeader && <div className="app-header flex min-h-12 items-center gap-1 px-2 short:min-h-10 md:px-4">
+            {drawerButton}
+            <div className="header-content flex min-w-0 flex-1 items-center">{header}</div>
+            <Suspense>
+              <WaitingChip />
+            </Suspense>
+          </div>}
+        </div>
         <StatusBanners />
         <main className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</main>
       </div>
+      <GettingStarted open={guideOpen} onOpenChange={setGuideOpen} />
       <CommandPalette />
       <ArchivedDialog />
       <ShortcutListener />
@@ -148,6 +164,7 @@ function StatusBanners() {
   const connection = useApp((s) => s.connection);
   const loaded = useApp((s) => s.loadedBuildId);
   const server = useApp((s) => s.serverBuildId);
+  const path = usePathname();
   const viewOnly = useApp((s) => s.me?.viewOnly ?? false);
   const [viewOnlyDismissed, setViewOnlyDismissed] = useState(false);
   // Only mention a disconnect that lasts a few seconds (reconnects are usually instant).
@@ -169,10 +186,10 @@ function StatusBanners() {
           Reconnecting to ExUI… Codex keeps working in the background.
         </div>
       )}
-      {viewOnly && !viewOnlyDismissed && (
+      {viewOnly && path !== "/s" && !viewOnlyDismissed && (
         <div role="status" className="mx-3 mt-2 flex items-center gap-2 rounded-control bg-hover px-3 py-2 text-[13px] text-fg-muted">
           <Eye className="size-4 shrink-0" aria-hidden />
-          <span className="min-w-0 flex-1">View only: this device can watch and stop Codex, but not start, send or approve anything. Your Mac can give it full control in Control Center → Devices.</span>
+          <span className="min-w-0 flex-1">View only. You can follow sessions, stop work or deny requests. Change access on your Mac in Control Center → Devices.</span>
           <IconButton label="Dismiss" size="sm" onClick={() => setViewOnlyDismissed(true)}>
             <X className="size-3.5" />
           </IconButton>
@@ -210,15 +227,15 @@ function Unreachable({ retrying, onRetry }: { retrying: boolean; onRetry(): void
     };
   }, []);
   return (
-    <main className="flex h-dvh flex-col items-center justify-center gap-3 px-6 text-center">
-      <WifiOff className="size-6 text-fg-faint" aria-hidden />
-      <p className="text-[15px] font-medium">Can&apos;t reach ExUI on your Mac</p>
-      <p className="max-w-sm text-[13px] text-fg-muted">
-        It may be asleep, or ExUI isn&apos;t running (<code className="font-mono text-[12px]">exui open</code> starts it). This page keeps trying.
+    <AccessPanel>
+      <WifiOff className="mb-4 size-6 text-fg-muted" aria-hidden />
+      <h1 className="text-2xl font-semibold tracking-[-.04em]">Can&apos;t reach ExUI on your Mac</h1>
+      <p className="mt-2 text-sm leading-relaxed text-fg-muted">
+        Make sure your Mac is awake, open the ExUI app and check your connection. This page will reconnect automatically.
       </p>
-      <Button onClick={onRetry} loading={retrying}>
-        <RefreshCw className="size-3.5" aria-hidden /> Try now
+      <Button className="mt-5" variant="primary" onClick={onRetry} loading={retrying}>
+        {!retrying && <RefreshCw className="size-4" aria-hidden />} Try now
       </Button>
-    </main>
+    </AccessPanel>
   );
 }

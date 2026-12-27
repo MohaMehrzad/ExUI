@@ -4,7 +4,6 @@ import { Keyboard, Monitor, Moon, Sun } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { CodeBlock } from "@/components/code-block";
-import { api } from "@/lib/api";
 import { PageHeader, Row, Section, Segmented, Toggle } from "@/components/control/kit";
 import { NOTIFY_KEY } from "@/components/providers";
 import { SINGLE_KEYS_KEY, useShortcutSheet } from "@/components/shell/shortcuts";
@@ -12,18 +11,17 @@ import { Button } from "@/components/ui";
 import { useClientValue, useStoredValue, writeStorage } from "@/lib/client-values";
 import { setDisplayPref } from "@/lib/display-prefs";
 import { CODE_SIZES, CODE_WIDTHS, DENSITIES, GLASS } from "@/lib/reading-options";
-import { setTheme, type Theme } from "@/lib/theme";
+import { setTheme } from "@/lib/theme";
 import { useDisplayPref } from "@/lib/use-display-pref";
-import { disablePush, enablePush, pushSupport, sendTestPush } from "@/lib/push";
+import { PUSH_KEY, disablePush, enablePush, pushState, pushSupport, sendTestPush } from "@/lib/push";
 import { errorMessage, toast } from "@/lib/toast";
-import type { PushInfo } from "@/lib/types";
 
 const SAMPLE = `export function total(items: { price: number; qty: number }[]) {
   return items.reduce((sum, i) => sum + i.price * i.qty, 0);
 }`;
 
 export default function Appearance() {
-  const theme = (useStoredValue("exui-theme") ?? "system") as Theme;
+  const theme = useDisplayPref("themeChoice");
   const glass = useDisplayPref("glass");
   const density = useDisplayPref("density");
   const codeSize = useDisplayPref("codeSize");
@@ -37,15 +35,21 @@ export default function Appearance() {
       writeStorage(NOTIFY_KEY, "0");
       return;
     }
-    const perm = await Notification.requestPermission();
-    writeStorage(NOTIFY_KEY, perm === "granted" ? "1" : "0");
+    try {
+      const perm = await Notification.requestPermission();
+      writeStorage(NOTIFY_KEY, perm === "granted" ? "1" : "0");
+      if (perm === "denied") toast.error("Notifications are blocked", "Allow notifications for ExUI in your browser settings.");
+    } catch (error) {
+      toast.error("Couldn’t enable notifications", errorMessage(error));
+    }
   };
   return (
     <>
-      <PageHeader title="Appearance" description="These apply to ExUI on this device only." />
-      <Section title="Look">
+      <PageHeader title="Appearance" description="Choose how ExUI looks and feels on this device." />
+      <Section title="Theme and surfaces">
         <Row title="Theme">
           <Segmented
+            lens
             label="Theme"
             value={theme}
             onChange={setTheme}
@@ -57,22 +61,22 @@ export default function Appearance() {
           />
         </Row>
         <Row
-          title="Glass"
-          description="See-through panels over a soft background. Auto turns it off when your system asks for less transparency or more contrast; Safari can't tell ExUI that, so pick Solid there if you prefer."
+          title="Liquid Glass"
+          description="Auto follows your device’s transparency setting. Choose Liquid for the clearest view, Frosted for more blur or Solid to turn glass off."
         >
-          <Segmented label="Glass" value={glass} onChange={(v) => setDisplayPref("glass", v)} options={GLASS} />
+          <Segmented lens label="Glass" value={glass} onChange={(v) => setDisplayPref("glass", v)} options={GLASS} />
         </Row>
       </Section>
 
       <Section title="Reading code" description="For code, diffs, tool output and the terminal.">
         <Row title="Code size">
-          <Segmented label="Code size" value={codeSize} onChange={(v) => setDisplayPref("codeSize", v)} options={CODE_SIZES} />
+          <Segmented lens label="Code size" value={codeSize} onChange={(v) => setDisplayPref("codeSize", v)} options={CODE_SIZES} />
         </Row>
-        <Row title="Code width" description="Text stays at a comfortable reading width; code can use more of the screen.">
-          <Segmented label="Code width" value={codeWidth} onChange={(v) => setDisplayPref("codeWidth", v)} options={CODE_WIDTHS} />
+        <Row title="Code width" description="Let code use more space while keeping messages easy to read.">
+          <Segmented lens label="Code width" value={codeWidth} onChange={(v) => setDisplayPref("codeWidth", v)} options={CODE_WIDTHS} />
         </Row>
         <Row title="Spacing" description="Compact fits more of the conversation on screen.">
-          <Segmented label="Spacing" value={density} onChange={(v) => setDisplayPref("density", v)} options={DENSITIES} />
+          <Segmented lens label="Spacing" value={density} onChange={(v) => setDisplayPref("density", v)} options={DENSITIES} />
         </Row>
         <div className="py-3.5">
           <CodeBlock code={SAMPLE} lang="ts" />
@@ -80,7 +84,7 @@ export default function Appearance() {
       </Section>
 
       <Section title="Keyboard">
-        <Row title="Single-letter shortcuts" description="j and k between messages, [ and ] between tool calls, c to write, ? for the list. They only work while you aren't typing; turn them off if they get in the way of a screen reader or voice control." htmlFor="single-keys">
+        <Row title="Single-letter shortcuts" description="Press j or k to move between messages, [ or ] for tool calls, c to write and ? for all shortcuts. You can turn these off for voice control or a screen reader." htmlFor="single-keys">
           <Toggle id="single-keys" label="Single-letter shortcuts" checked={singleKeys} onChange={(on) => writeStorage(SINGLE_KEYS_KEY, on ? "on" : "off")} />
         </Row>
         <Row title="All shortcuts">
@@ -120,19 +124,21 @@ export default function Appearance() {
 function PushRow() {
   const qc = useQueryClient();
   const support = useClientValue(pushSupport, "unsupported");
-  const { data, isLoading } = useQuery({ queryKey: ["push"], queryFn: () => api.get<PushInfo>("/api/push"), enabled: support === "ok" });
+  const { data, isLoading, isError } = useQuery({ queryKey: ["push"], queryFn: pushState, enabled: support === "ok" });
   const [busy, setBusy] = useState<"toggle" | "test" | null>(null);
-  const on = !!data?.subscribed;
+  const enabledHere = useStoredValue(PUSH_KEY) === "1";
+  const on = !!data?.subscribed && enabledHere;
+  const cleanup = !!data?.needsCleanup || (!!data?.subscribed && !on);
   const toggle = async () => {
     setBusy("toggle");
     try {
-      if (on) await disablePush();
+      if (on || cleanup) await disablePush();
       else await enablePush();
-      await qc.invalidateQueries({ queryKey: ["push"] });
-      toast.success(on ? "Push notifications are off on this device" : "Push notifications are on");
+      toast.success(on || cleanup ? "Push notifications are off on this device" : "Push notifications are on");
     } catch (e) {
       toast.error("Couldn't change push notifications", errorMessage(e));
     } finally {
+      await qc.invalidateQueries({ queryKey: ["push"] });
       setBusy(null);
     }
   };
@@ -154,7 +160,7 @@ function PushRow() {
         ? "This browser can't receive push notifications here (they need HTTPS through Tailscale, or localhost)."
         : "Even when ExUI is closed: when Codex needs you (after 20 seconds, so answering at the Mac stays quiet) and when a long task finishes. Encrypted for this device; Apple's or Google's push service only passes it on.";
   return (
-    <Row title="Push notifications" description={description}>
+    <Row title="Push notifications" description={cleanup ? "Push is out of sync. Finish turning it off before enabling it again." : isError ? "Couldn’t verify push. In-page notifications remain available." : description}>
       {support === "ok" && (
         <div className="flex flex-wrap items-center gap-2">
           {on && (
@@ -162,8 +168,8 @@ function PushRow() {
               Send a test
             </Button>
           )}
-          <Button onClick={toggle} variant={on ? "secondary" : "primary"} loading={busy === "toggle" || isLoading} disabled={busy !== null}>
-            {on ? "Turn off" : "Turn on"}
+          <Button onClick={toggle} variant={on || cleanup ? "secondary" : "primary"} loading={busy === "toggle" || isLoading} disabled={busy !== null || isLoading}>
+            {cleanup ? "Retry turn off" : on ? "Turn off" : "Turn on"}
           </Button>
         </div>
       )}

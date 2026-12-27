@@ -36,7 +36,8 @@ pub fn to_markdown(info: &ExportInfo<'_>, records: &[Value]) -> String {
                 {
                     continue;
                 }
-                let Some(text) = user_text(r.pointer("/message/content")) else {
+                let legacy = r.get("turnId").is_none() && r["entrypoint"] != "antigravity";
+                let Some(text) = user_text(r.pointer("/message/content"), legacy) else {
                     continue;
                 };
                 out.push_str("\n## You\n\n");
@@ -125,7 +126,7 @@ pub fn to_markdown(info: &ExportInfo<'_>, records: &[Value]) -> String {
 }
 
 /// A user record's text: typed prompts and slash commands, not tool results or injected context.
-fn user_text(content: Option<&Value>) -> Option<String> {
+fn user_text(content: Option<&Value>, legacy: bool) -> Option<String> {
     let text = match content? {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => {
@@ -137,14 +138,22 @@ fn user_text(content: Option<&Value>) -> Option<String> {
             }
             blocks
                 .iter()
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .filter_map(|b| match b["type"].as_str() {
+                    Some("text") => b["text"]
+                        .as_str()
+                        .filter(|t| !legacy || !super::legacy_context(t)),
+                    Some("image") => Some("[Image attachment]"),
+                    _ => None,
+                })
                 .collect::<Vec<_>>()
                 .join("\n\n")
         }
         _ => return None,
     };
-    if let Some(cmd) = tag(&text, "command-name") {
+    if legacy
+        && super::legacy_command(&text)
+        && let Some(cmd) = tag(&text, "command-name")
+    {
         let args = tag(&text, "command-args").unwrap_or_default();
         let name = if cmd.starts_with('/') {
             cmd
@@ -154,7 +163,9 @@ fn user_text(content: Option<&Value>) -> Option<String> {
         return Some(format!("`{}`", format!("{name} {args}").trim()));
     }
     let t = text.trim();
-    if t.is_empty() || t.starts_with('<') || t.starts_with("[Request interrupted") {
+    if t.is_empty()
+        || (legacy && (super::legacy_context(t) || t.starts_with("[Request interrupted by user")))
+    {
         return None;
     }
     Some(t.to_owned())
@@ -232,6 +243,39 @@ pub fn file_name(title: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn exports_markup_and_image_only_turns_without_attachment_bytes() {
+        let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"PRIVATE_BYTES"}});
+        let reply =
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"Done"}]}});
+        let records = vec![
+            json!({"type":"user","message":{"content":[{"type":"text","text":"<system-reminder>internal</system-reminder>"},{"type":"text","text":"<p>valid</p>"},image]}}),
+            reply.clone(),
+            json!({"type":"user","message":{"content":[image]}}),
+            reply,
+        ];
+        let md = to_markdown(
+            &ExportInfo {
+                title: "Test",
+                session_id: "test",
+                cwd: None,
+                created_at: None,
+                model: None,
+            },
+            &records,
+        );
+        assert!(md.contains("<p>valid</p>"));
+        let markup = json!("<command-name>build</command-name> explain this XML");
+        assert_eq!(user_text(Some(&markup), true).as_deref(), markup.as_str());
+        let native = json!("<command-name>build</command-name>");
+        assert_eq!(user_text(Some(&native), false).as_deref(), native.as_str());
+        assert_eq!(md.matches("## You").count(), 2);
+        assert_eq!(md.matches("## Codex").count(), 2);
+        assert_eq!(md.matches("[Image attachment]").count(), 2);
+        assert!(!md.contains("PRIVATE_BYTES"));
+        assert!(!md.contains("internal"));
+    }
 
     #[test]
     fn exports_prompts_answers_and_tool_lines() {

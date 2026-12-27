@@ -15,6 +15,7 @@ pub mod transcript;
 pub mod translate;
 
 use crate::claude::continuity::{CommandSummary, FileChangeSummary};
+use crate::claude::rewind::WorkspaceEdits;
 use crate::claude::session::MAX_LINE_BYTES;
 use crate::team::ImageAttachment;
 use anyhow::{Context, Result, bail, ensure};
@@ -30,11 +31,14 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use translate::{
-    ExtractedEdit, PendingPermission, extract_command_summary, extract_edits, extract_tool_output,
+    PendingPermission, extract_command_summary, extract_edits, extract_tool_output,
     map_mode_to_acp, normalize_tool, tool_result_frame, tool_use_frame, translate_permission,
 };
 
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
+// A stuck stdin blocks the session actor, including Stop. A partially
+// written JSON-RPC frame cannot safely be retried on this transport.
+const ACP_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const ACP_CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 const STDERR_TAIL_LIMIT: usize = 16 * 1024;
 
@@ -42,6 +46,12 @@ const STDERR_TAIL_LIMIT: usize = 16 * 1024;
 pub enum AgyEvent {
     /// Normalized ExUI UI frame (`stream_event`, `assistant`, `user`, `control_request`, `system`).
     Ui(Value),
+    /// Commit both halves before publishing the completed operation.
+    Tools {
+        turn: String,
+        records: Vec<Value>,
+        edits: Option<WorkspaceEdits>,
+    },
     /// Context / token usage update from ACP `usage_update`.
     UsageUpdated(Value),
     /// Session title emitted by ACP `session_info_update`.
@@ -64,14 +74,11 @@ pub struct AgyTurnOutcome {
     pub steered: bool,
     pub error: Option<String>,
     pub edits: Vec<FileChangeSummary>,
-    pub file_change_items: Vec<Value>,
-    pub unified_diff: Option<String>,
+    pub workspace: WorkspaceEdits,
     pub commands: Vec<CommandSummary>,
     pub command_exits: Vec<Value>,
-    pub denial_notes: Vec<String>,
     pub usage: Option<Value>,
     pub duration_ms: u64,
-    pub transcript_records: Vec<Value>,
 }
 
 struct ActiveTurn {
@@ -83,16 +90,15 @@ struct ActiveTurn {
     text_buf: String,
     thought_buf: String,
     stream_open: Option<&'static str>,
-    seen_tools: HashSet<String>,
-    edits: Vec<ExtractedEdit>,
-    file_change_items: Vec<Value>,
+    tools: HashMap<String, Value>,
+    finished_tools: HashSet<String>,
+    workspace: WorkspaceEdits,
+    edits: Vec<FileChangeSummary>,
     commands: Vec<CommandSummary>,
     command_exits: Vec<Value>,
     usage: Option<Value>,
-    cancelled: bool,
+    cancel_deadline: Option<tokio::time::Instant>,
     steered: bool,
-    denial_notes: Vec<String>,
-    transcript_records: Vec<Value>,
 }
 
 impl ActiveTurn {
@@ -107,16 +113,15 @@ impl ActiveTurn {
             text_buf: String::new(),
             thought_buf: String::new(),
             stream_open: None,
-            seen_tools: HashSet::new(),
+            tools: HashMap::new(),
+            finished_tools: HashSet::new(),
+            workspace: WorkspaceEdits::default(),
             edits: Vec::new(),
-            file_change_items: Vec::new(),
             commands: Vec::new(),
             command_exits: Vec::new(),
             usage: None,
-            cancelled: false,
+            cancel_deadline: None,
             steered: false,
-            denial_notes: Vec::new(),
-            transcript_records: Vec::new(),
         }
     }
 
@@ -143,6 +148,7 @@ pub struct AgyConnectOptions<'a> {
 pub struct AgyRuntime {
     child: Child,
     stdin: ChildStdin,
+    write_pending: bool,
     stdout: FramedRead<ChildStdout, LinesCodec>,
     stderr_tail: Arc<Mutex<String>>,
     _stderr_task: JoinHandle<()>,
@@ -173,9 +179,6 @@ impl AgyRuntime {
         cmd.args(["acp", "--stdio", "--sandbox"]);
         for dir in opts.add_dirs {
             cmd.args(["--add-dir", dir]);
-        }
-        if opts.mode == "bypassPermissions" {
-            cmd.arg("--dangerously-skip-permissions");
         }
         cmd.current_dir(opts.cwd)
             .env_clear()
@@ -221,6 +224,7 @@ impl AgyRuntime {
         let mut rt = Self {
             child,
             stdin,
+            write_pending: false,
             stdout,
             stderr_tail,
             _stderr_task: stderr_task,
@@ -326,9 +330,9 @@ impl AgyRuntime {
         let current_acp_mode = session_res
             .pointer("/modes/currentModeId")
             .and_then(Value::as_str)
-            .unwrap_or("default");
+            .unwrap_or_default();
         if target_acp_mode != current_acp_mode {
-            let _ = self.set_mode(opts.mode).await;
+            self.set_mode(opts.mode).await?;
         }
         Ok(())
     }
@@ -360,33 +364,61 @@ impl AgyRuntime {
         if self.model == model {
             return Ok(());
         }
-        tokio::time::timeout(
-            ACP_CONTROL_TIMEOUT,
-            self.call_sync(
-                "session/set_model",
-                json!({"sessionId": self.session_id, "modelId": model}),
-            ),
+        self.switch(
+            "session/set_model",
+            json!({"sessionId": self.session_id, "modelId": model}),
         )
-        .await
-        .context("Antigravity timed out switching model")??;
+        .await?;
         self.model = model.to_owned();
         Ok(())
     }
 
     pub async fn set_mode(&mut self, exui_mode: &str) -> Result<()> {
-        let acp_mode = map_mode_to_acp(exui_mode);
-        if self.active.is_none() {
-            tokio::time::timeout(
-                ACP_CONTROL_TIMEOUT,
-                self.call_sync(
-                    "session/set_mode",
-                    json!({"sessionId": self.session_id, "modeId": acp_mode}),
-                ),
-            )
-            .await
-            .context("Antigravity timed out changing permission mode")??;
-        }
+        ensure!(
+            !self.is_busy(),
+            "Wait until the current Antigravity turn finishes before changing permissions."
+        );
+        self.switch(
+            "session/set_mode",
+            json!({"sessionId": self.session_id, "modeId": map_mode_to_acp(exui_mode)}),
+        )
+        .await?;
         self.mode = exui_mode.to_owned();
+        Ok(())
+    }
+
+    async fn switch(&mut self, method: &str, params: Value) -> Result<()> {
+        match tokio::time::timeout(ACP_CONTROL_TIMEOUT, self.call_sync(method, params)).await {
+            Ok(Ok(response)) if response.is_object() => Ok(()),
+            Ok(Err(e)) => {
+                self.abort_transport();
+                Err(e)
+            }
+            _ => {
+                // The response was lost or invalid. We cannot assume the old
+                // permissions or model still apply on this session.
+                self.abort_transport();
+                bail!("Antigravity did not confirm {method}. Please reconnect.");
+            }
+        }
+    }
+
+    pub(crate) fn disconnected(&mut self) -> bool {
+        self.write_pending || !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(crate) async fn prepare_prompt(&mut self, model: &str, exui_mode: &str) -> Result<()> {
+        ensure!(!self.is_busy(), "An Antigravity turn is already running.");
+        ensure!(
+            !self.disconnected(),
+            "Antigravity disconnected. Please reconnect."
+        );
+        if !model.is_empty() && model != self.model {
+            self.set_model(model).await?;
+        }
+        if exui_mode != self.mode {
+            self.set_mode(exui_mode).await?;
+        }
         Ok(())
     }
 
@@ -402,16 +434,7 @@ impl AgyRuntime {
         user_text: &str,
         images: &[ImageAttachment],
     ) -> Result<()> {
-        ensure!(
-            self.active.is_none(),
-            "An Antigravity turn is already running."
-        );
-        if !model.is_empty() && model != self.model {
-            self.set_model(model).await?;
-        }
-        if exui_mode != self.mode {
-            let _ = self.set_mode(exui_mode).await;
-        }
+        self.prepare_prompt(model, exui_mode).await?;
 
         let mut prompt = Vec::new();
         if let Some(pre) = preamble.filter(|p| !p.trim().is_empty()) {
@@ -453,18 +476,28 @@ impl AgyRuntime {
         always: bool,
         denial_note: Option<&str>,
     ) -> Result<()> {
+        ensure!(
+            self.active
+                .as_ref()
+                .is_some_and(|turn| turn.cancel_deadline.is_none()),
+            "This Antigravity turn is no longer active."
+        );
         let perm = self
             .pending_permissions
-            .remove(request_id)
+            .get(request_id)
             .context("This Antigravity permission request is no longer pending.")?;
         let chosen = if allow {
-            if always {
-                perm.allow_always.or(perm.allow_once)
+            Some(if always {
+                perm.allow_always
+                    .as_deref()
+                    .context("Antigravity did not offer ongoing permission.")?
             } else {
-                perm.allow_once.or(perm.allow_always)
-            }
+                perm.allow_once
+                    .as_deref()
+                    .context("Antigravity did not offer one-time permission.")?
+            })
         } else {
-            perm.reject_once
+            perm.reject_once.as_deref()
         };
         let outcome = match chosen {
             Some(opt_id) => json!({"outcome": "selected", "optionId": opt_id}),
@@ -476,18 +509,11 @@ impl AgyRuntime {
             "result": {"outcome": outcome}
         }))
         .await?;
-        if !allow
-            && let Some(note) = denial_note.map(str::trim).filter(|n| {
-                !n.is_empty()
-                    && !matches!(
-                        *n,
-                        "The user declined this action." | "The user chose not to answer."
-                    )
-            })
+        self.pending_permissions.remove(request_id);
+        if correction(allow, denial_note).is_some()
             && let Some(turn) = &mut self.active
         {
             turn.steered = true;
-            turn.denial_notes.push(note.to_owned());
         }
         Ok(())
     }
@@ -495,9 +521,17 @@ impl AgyRuntime {
     /// Cancels the currently running ACP turn without killing the warm session.
     pub async fn cancel_turn(&mut self) -> Vec<AgyEvent> {
         let mut events = Vec::new();
-        if let Some(turn) = &mut self.active {
-            turn.cancelled = true;
+        // A completed prompt may still be queued behind its last UI frame.
+        for event in &mut self.pending_events {
+            if let AgyEvent::TurnCompleted(outcome) = event {
+                outcome.stopped = true;
+            }
         }
+        let Some(turn) = &mut self.active else {
+            return events;
+        };
+        turn.cancel_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(3));
         // Unblock any pending permission prompts first so `agy` handles cancel immediately.
         let pending: Vec<_> = self.pending_permissions.drain().collect();
         for (key, perm) in pending {
@@ -521,6 +555,62 @@ impl AgyRuntime {
                     "params": {"sessionId": self.session_id}
                 }))
                 .await;
+        }
+        events
+    }
+
+    /// Stopping the session ends the actor's normal event loop. Drain already
+    /// completed operations and the last reply within the interrupt grace
+    /// period, without accepting more prompts, permissions or team work.
+    pub(in crate::claude) async fn finish_for_stop(&mut self) -> Vec<AgyEvent> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|t| t.cancel_deadline.is_none())
+        {
+            let _ = tokio::time::timeout_at(deadline, self.cancel_turn()).await;
+        }
+        let mut events = Vec::new();
+        loop {
+            let event = if let Some(event) = self.pending_events.pop_front() {
+                event
+            } else if self.active.is_none() {
+                break;
+            } else if tokio::time::Instant::now() >= deadline {
+                self.abort_transport();
+                if let Some(turn) = self.active.take() {
+                    events.push(AgyEvent::TurnCompleted(Box::new(finalize_turn(
+                        turn, false, true, None,
+                    ))));
+                }
+                break;
+            } else {
+                let Ok(event) = tokio::time::timeout_at(deadline, self.next_event()).await else {
+                    continue;
+                };
+                event
+            };
+            match event {
+                AgyEvent::Tools { turn, records, .. } => {
+                    // The terminal outcome carries the cumulative checkpoint.
+                    events.push(AgyEvent::Tools {
+                        turn,
+                        records,
+                        edits: None,
+                    });
+                }
+                AgyEvent::TurnCompleted(mut outcome) => {
+                    outcome.stopped = true;
+                    if let Some(row) = &mut outcome.final_message {
+                        row["incomplete"] = json!(true);
+                    }
+                    events.push(AgyEvent::TurnCompleted(outcome));
+                    break;
+                }
+                AgyEvent::Exited { .. } => break,
+                _ => {}
+            }
         }
         events
     }
@@ -553,7 +643,29 @@ impl AgyRuntime {
             if let Some(ev) = self.pending_events.pop_front() {
                 return ev;
             }
-            match self.stdout.next().await {
+            if self.write_pending {
+                self.abort_transport();
+                return self.on_disconnect(Some("Antigravity disconnected during a write.".into()));
+            }
+            let line = if let Some(deadline) =
+                self.active.as_ref().and_then(|turn| turn.cancel_deadline)
+            {
+                // This absolute deadline also survives select! cancellation
+                // and a provider that keeps writing after session/cancel.
+                if tokio::time::Instant::now() >= deadline {
+                    self.abort_transport();
+                    return self.on_disconnect(Some(
+                        "Antigravity did not confirm cancellation. The process was stopped.".into(),
+                    ));
+                }
+                match tokio::time::timeout_at(deadline, self.stdout.next()).await {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                }
+            } else {
+                self.stdout.next().await
+            };
+            match line {
                 Some(Ok(line)) => {
                     if line.trim().is_empty() {
                         continue;
@@ -592,7 +704,8 @@ impl AgyRuntime {
                     None => "Antigravity process exited during this turn.".into(),
                 })
             });
-            let outcome = finalize_turn(turn, true, false, err_msg.clone());
+            let cancelled = turn.cancel_deadline.is_some();
+            let outcome = finalize_turn(turn, !cancelled, cancelled, err_msg.clone());
             self.pending_events
                 .push_back(AgyEvent::TurnCompleted(Box::new(outcome)));
             return self
@@ -615,7 +728,11 @@ impl AgyRuntime {
 
         // 2. Notification (`method` without `id`).
         if let Some(method) = msg["method"].as_str() {
-            if method == "session/update" {
+            if method == "session/update"
+                && msg["params"]["sessionId"]
+                    .as_str()
+                    .is_none_or(|s| s == self.session_id)
+            {
                 self.handle_session_update(&msg["params"]["update"]);
             }
             return;
@@ -644,7 +761,7 @@ impl AgyRuntime {
                 .as_str()
                 .unwrap_or("Antigravity turn failed.")
                 .to_owned();
-            if turn.cancelled {
+            if turn.cancel_deadline.is_some() {
                 (false, true, None)
             } else {
                 (true, false, Some(err_text))
@@ -653,7 +770,7 @@ impl AgyRuntime {
             let stop_reason = msg
                 .pointer("/result/stopReason")
                 .and_then(Value::as_str)
-                .unwrap_or("end_turn");
+                .unwrap_or("missing stop reason");
             if let Some(usage) = msg.pointer("/result/usage").filter(|v| v.is_object()) {
                 let total = usage["totalTokens"].as_u64().unwrap_or(0);
                 let existing_window = turn
@@ -676,8 +793,22 @@ impl AgyRuntime {
                 turn.usage = Some(normalized_usage.clone());
                 evs.push(AgyEvent::UsageUpdated(normalized_usage));
             }
-            let cancelled = turn.cancelled || stop_reason == "cancelled";
-            (false, cancelled, None)
+            let cancelled = turn.cancel_deadline.is_some() || stop_reason == "cancelled";
+            if cancelled {
+                (false, true, None)
+            } else if stop_reason != "end_turn"
+                || crate::team::ensure_complete(&msg["result"]).is_err()
+            {
+                (
+                    true,
+                    false,
+                    Some(format!(
+                        "Antigravity returned an incomplete reply ({stop_reason}). Check the partial result before continuing."
+                    )),
+                )
+            } else {
+                (false, false, None)
+            }
         };
 
         let outcome = finalize_turn(turn, failed, stopped, error);
@@ -699,10 +830,32 @@ impl AgyRuntime {
                 .await;
             return;
         }
-        let (key, pending, frame) = translate_permission(rpc_id.clone(), params, &self.cwd);
+        let call = params["toolCall"]["toolCallId"]
+            .as_str()
+            .filter(|v| !v.is_empty());
+        let Some((turn, call)) = self.active.as_mut().zip(call).filter(|(turn, _)| {
+            turn.cancel_deadline.is_none()
+                && params["sessionId"] == self.session_id
+                && params["options"].is_array()
+                && !self
+                    .pending_permissions
+                    .contains_key(&format!("agy:{rpc_id}"))
+        }) else {
+            let _ = self.write_json(json!({"jsonrpc":"2.0","id":rpc_id,"result":{"outcome":{"outcome":"cancelled"}}})).await;
+            return;
+        };
+        let tool = turn
+            .tools
+            .entry(call.to_owned())
+            .or_insert_with(|| json!({}));
+        translate::apply_tool_update(tool, &params["toolCall"]);
+        let mut combined = params.clone();
+        combined["toolCall"] = tool.clone();
+        let (key, pending, mut frame) = translate_permission(rpc_id.clone(), &combined, &self.cwd);
+        frame["request"]["tool_use_id"] = json!(translate::tool_id(&turn.turn_id, call));
         // Handle non-interactive permission modes immediately.
         if self.mode == "bypassPermissions" {
-            let opt = pending.allow_once.or(pending.allow_always);
+            let opt = pending.allow_once;
             let outcome = match opt {
                 Some(id) => json!({"outcome": "selected", "optionId": id}),
                 None => json!({"outcome": "cancelled"}),
@@ -836,62 +989,86 @@ impl AgyRuntime {
                     "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thought}}
                 })));
             }
-            "tool_call" => {
+            "tool_call" | "tool_call_update" => {
                 let Some(call_id) = update["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
                     return;
                 };
-                turn.close_stream(&mut evs);
-                let (name, input) = normalize_tool(update, &self.cwd);
-                let frame = tool_use_frame(call_id, &turn.turn_id, &turn.model, &name, input);
-                turn.seen_tools.insert(call_id.to_owned());
-                evs.push(AgyEvent::Ui(frame));
-            }
-            "tool_call_update" => {
-                let Some(call_id) = update["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
-                    return;
-                };
-                let status = update["status"].as_str().unwrap_or_default();
-                let done = matches!(
-                    status,
-                    "completed" | "failed" | "cancelled" | "canceled" | "denied"
-                );
-                if !done {
-                    if turn.seen_tools.insert(call_id.to_owned()) {
-                        turn.close_stream(&mut evs);
-                        let (name, input) = normalize_tool(update, &self.cwd);
-                        evs.push(AgyEvent::Ui(tool_use_frame(
-                            call_id,
-                            &turn.turn_id,
-                            &turn.model,
-                            &name,
-                            input,
-                        )));
-                    }
+                if turn.finished_tools.contains(call_id) {
                     return;
                 }
                 turn.close_stream(&mut evs);
-                let (name, input) = normalize_tool(update, &self.cwd);
+                let merged = turn
+                    .tools
+                    .entry(call_id.to_owned())
+                    .or_insert_with(|| json!({}));
+                translate::apply_tool_update(merged, update);
+                let (name, input) = normalize_tool(merged, &self.cwd);
                 let use_frame = tool_use_frame(call_id, &turn.turn_id, &turn.model, &name, input);
+                let status = update["status"].as_str().unwrap_or_default();
+                if !matches!(
+                    status,
+                    "completed" | "failed" | "cancelled" | "canceled" | "denied" | "declined"
+                ) {
+                    evs.push(AgyEvent::Ui(use_frame));
+                    self.pending_events.extend(evs);
+                    return;
+                }
+                let combined = turn.tools.remove(call_id).expect("inserted above");
+                let update = &combined;
+                let tool_id = translate::tool_id(&turn.turn_id, call_id);
+                turn.finished_tools.insert(call_id.to_owned());
                 let (output, is_error) = extract_tool_output(update);
-                let res_frame = tool_result_frame(call_id, &turn.turn_id, &output, is_error);
+                let mut res_frame = tool_result_frame(call_id, &turn.turn_id, &output, is_error);
+                if name == "Bash" {
+                    let result = &mut res_frame["message"]["content"][0];
+                    result["status"] = json!(status);
+                    result["exitCode"] =
+                        json!(crate::history::codex::command_exit(&update["rawOutput"]));
+                }
 
-                if !is_error {
+                let mut additional = Vec::new();
+                let before = turn.edits.len();
+                if !is_error && translate::conflicting_diffs(update) {
+                    turn.workspace.blocked = true;
+                } else if !is_error {
                     let edits = extract_edits(update, &self.cwd);
-                    for (idx, edit) in edits.into_iter().enumerate() {
+                    let has_primary = matches!(name.as_str(), "Edit" | "Write" | "MultiEdit");
+                    for (n, edit) in edits.into_iter().enumerate() {
+                        let idx = n + usize::from(!has_primary);
                         let item_id = if idx == 0 {
-                            call_id.to_owned()
+                            tool_id.clone()
                         } else {
-                            format!("{call_id}-{idx}")
+                            format!("{tool_id}-file-{idx}")
                         };
-                        turn.file_change_items
-                            .push(edit.as_file_change_item(&item_id));
-                        turn.edits.push(edit);
+                        let change = edit.as_file_change_item(&item_id);
+                        if idx > 0 {
+                            // A raw ACP tool frame describes only its first file.
+                            // Keep the remaining edits in the standalone history too.
+                            let line = json!({"payload":change});
+                            for (key, result) in [
+                                (item_id.clone(), false),
+                                (format!("{item_id}-result"), true),
+                            ] {
+                                if let Some(mut frame) = crate::history::codex::render(
+                                    &line,
+                                    &key,
+                                    Some(&turn.turn_id),
+                                    Some(&turn.model),
+                                    result,
+                                ) {
+                                    frame["agyCallId"] = json!(call_id);
+                                    additional.push(frame);
+                                }
+                            }
+                        }
+                        turn.workspace.push(change, &edit.patch);
+                        turn.edits.push(edit.as_ledger_summary());
                     }
                 }
                 if let Some(cmd) = extract_command_summary(update) {
                     if turn.command_exits.len() < 100 {
                         turn.command_exits.push(json!({
-                            "id": call_id,
+                            "id": tool_id,
                             "exitCode": cmd.exit_code,
                             "status": status
                         }));
@@ -899,10 +1076,14 @@ impl AgyRuntime {
                     turn.commands.push(cmd);
                 }
 
-                turn.transcript_records.push(use_frame.clone());
-                turn.transcript_records.push(res_frame.clone());
-                evs.push(AgyEvent::Ui(use_frame));
-                evs.push(AgyEvent::Ui(res_frame));
+                let mut records = vec![use_frame, res_frame];
+                records.extend(additional);
+                evs.push(AgyEvent::Tools {
+                    turn: turn.turn_id.clone(),
+                    records,
+                    edits: (before != turn.edits.len() || turn.workspace.blocked)
+                        .then(|| turn.workspace.clone()),
+                });
             }
             "plan" => {
                 if let Some(entries) = update["entries"].as_array() {
@@ -990,17 +1171,65 @@ impl AgyRuntime {
         }
     }
 
+    fn abort_transport(&mut self) {
+        self.write_pending = true;
+        if let Some(pid) = self.child.id() {
+            crate::procutil::signal_group(pid as i32, libc::SIGKILL);
+            let _ = self.child.start_kill();
+        }
+    }
+
     async fn write_json(&mut self, v: Value) -> Result<()> {
-        let mut line = serde_json::to_string(&v)?;
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.flush().await?;
-        Ok(())
+        if self.write_pending {
+            self.abort_transport();
+            bail!("Antigravity disconnected during a previous write.");
+        }
+        let mut line = serde_json::to_vec(&v)?;
+        line.push(b'\n');
+        // Leave the flag set even if the future is dropped by select!.
+        self.write_pending = true;
+        let result = tokio::time::timeout(ACP_WRITE_TIMEOUT, async {
+            self.stdin.write_all(&line).await?;
+            self.stdin.flush().await
+        })
+        .await
+        .context("Timed out writing to Antigravity")
+        .and_then(|r| r.context("Failed to write to Antigravity"));
+        if result.is_ok() {
+            self.write_pending = false;
+        } else {
+            self.abort_transport();
+        }
+        result
     }
 }
 
+pub(crate) fn correction(allow: bool, note: Option<&str>) -> Option<&str> {
+    note.map(str::trim).filter(|s| {
+        !allow
+            && !matches!(
+                *s,
+                "" | "The user declined this action." | "The user chose not to answer."
+            )
+    })
+}
+
+/// ACP accepts only a decision. The card explicitly offers to queue any
+/// correction as the next user turn, on the same executor.
+pub(crate) fn correction_message(reason: &str, route: Option<&crate::team::TeamOptions>) -> Value {
+    let mut message = json!({
+        "type":"user", "uuid":uuid::Uuid::new_v4().to_string(), "priority":"now",
+        "message":{"role":"user","content":reason}
+    });
+    if let Some(options) = route {
+        message["team"] = json!(options.direct_followup());
+        message["soloOrigin"] = json!(options.direct_chat == Some(true));
+    }
+    message
+}
+
 fn finalize_turn(
-    mut turn: ActiveTurn,
+    turn: ActiveTurn,
     failed: bool,
     stopped: bool,
     error: Option<String>,
@@ -1013,30 +1242,28 @@ fn finalize_turn(
         blocks.push(json!({"type": "text", "text": turn.text_buf}));
     }
     let final_message = (!blocks.is_empty()).then(|| {
-        let msg = json!({
+        json!({
             "type": "assistant",
             "uuid": turn.message_id,
             "turnId": turn.turn_id,
+            "incomplete": failed || stopped || turn.workspace.blocked,
             "message": {
                 "role": "assistant",
                 "id": turn.message_id,
                 "model": turn.model,
                 "content": blocks
             }
-        });
-        turn.transcript_records.push(msg.clone());
-        msg
+        })
     });
-
-    let mut combined_patch = String::new();
-    let mut ledger_edits = Vec::new();
-    for edit in &turn.edits {
-        if !edit.patch.is_empty() {
-            combined_patch.push_str(&edit.patch);
-        }
-        ledger_edits.push(edit.as_ledger_summary());
-    }
-    let unified_diff = (!combined_patch.is_empty()).then_some(combined_patch);
+    let (failed, error) = if turn.workspace.blocked {
+        let warning = "Conflicting or unsupported file changes prevented a reliable Rewind checkpoint. Inspect the workspace before continuing.";
+        (
+            true,
+            Some(error.map_or_else(|| warning.to_owned(), |e| format!("{e} {warning}"))),
+        )
+    } else {
+        (failed, error)
+    };
 
     AgyTurnOutcome {
         turn_id: turn.turn_id,
@@ -1048,15 +1275,12 @@ fn finalize_turn(
         stopped,
         steered: turn.steered,
         error,
-        edits: ledger_edits,
-        file_change_items: turn.file_change_items,
-        unified_diff,
+        edits: turn.edits,
+        workspace: turn.workspace,
         commands: turn.commands,
         command_exits: turn.command_exits,
-        denial_notes: turn.denial_notes,
         usage: turn.usage,
         duration_ms: turn.started_at.elapsed().as_millis() as u64,
-        transcript_records: turn.transcript_records,
     }
 }
 
@@ -1251,13 +1475,7 @@ for line in sys.stdin:
             "ok:gemini-4-neon-xhigh:turn=1:img=True"
         );
         assert_eq!(outcome.edits.len(), 1);
-        assert!(
-            outcome
-                .unified_diff
-                .as_deref()
-                .unwrap()
-                .contains("+hello\n")
-        );
+        assert!(outcome.workspace.patch().unwrap().contains("+hello\n"));
 
         // Turn 2: Switch to Claude Opus on the SAME live ACP session + interactive permission
         rt.start_prompt(

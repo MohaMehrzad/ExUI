@@ -5,11 +5,12 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { ChevronLeft, ChevronRight, ShieldAlert } from "lucide-react";
+import { ChevronLeft, ChevronRight, Search, ShieldAlert, X } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useEffect, useState, type ComponentType } from "react";
-import { Select, SkeletonRows } from "@/components/control/kit";
+import { useEffect, useRef, useState, type ComponentType } from "react";
+import { ErrorBox, Select, SkeletonRows } from "@/components/control/kit";
+import { SearchGlass } from "@/components/glass";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { usePageHeader } from "@/components/shell/header-slot";
 import { Button } from "@/components/ui";
@@ -20,7 +21,7 @@ import { useApp, useCan } from "@/lib/store";
 import { errorMessage, toast } from "@/lib/toast";
 import type { Workspace } from "@/lib/types";
 import { controlHref, useControlNav, type SectionId } from "@/features/control/nav";
-import { GROUPS, sectionDef } from "@/features/control/registry";
+import { availableSection, matchingSections, sectionDef } from "@/features/control/registry";
 
 export { GROUPS, SECTIONS, sectionDef, type SectionDef } from "@/features/control/registry";
 
@@ -52,61 +53,82 @@ const COMPONENTS: Record<SectionId, ComponentType<SectionProps>> = {
   advanced: dynamic(() => import("@/features/control/sections/advanced"), { loading }),
 };
 
-function SectionNav({ active, project }: { active: SectionId | null; project: string | null }) {
+/** One directory for desktops and phones, including the current project in every link. */
+function SectionNav({ active, project, canConfigure }: { canConfigure: boolean; active: SectionId | null; project: string | null }) {
+  const [filter, setFilter] = useState("");
+  const search = useRef<HTMLInputElement>(null);
+  const results = useRef<HTMLDivElement>(null);
+  const groups = matchingSections(filter, canConfigure);
+  const count = groups.reduce((n, group) => n + group.items.length, 0);
+  const clear = () => {
+    setFilter("");
+    search.current?.focus();
+  };
   return (
-    <nav aria-label="Control Center" className="space-y-4">
-      {GROUPS.map((g, i) => (
-        <div key={i}>
-          {g.label && <p className="mb-1 px-2.5 text-xs font-medium text-fg-muted">{g.label}</p>}
-          <ul>
-            {g.items.map((s) => (
-              <li key={s.id}>
-                <Link
-                  href={controlHref(s.id, project)}
-                  aria-current={active === s.id ? "page" : undefined}
-                  className={clsx(
-                    "flex h-8 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-accent",
-                    active === s.id ? "bg-press font-medium text-fg" : "text-fg-muted hover:bg-hover hover:text-fg",
-                  )}
-                >
-                  <s.icon className="size-4 shrink-0" aria-hidden />
-                  <span className="truncate">{s.label}</span>
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ))}
+    <nav aria-label="Control Center" className="flex min-h-0 flex-1 flex-col">
+      <h1 className="mb-4 text-[1.85rem] font-semibold tracking-[-.04em] @3xl/workspace:hidden">Control Center</h1>
+      <div data-glass-host="" className="settings-search mx-0.5 mb-4 flex shrink-0 items-center gap-2 rounded-full pl-3.5 pr-3 text-fg-muted">
+        <SearchGlass filled={!!filter} />
+        <Search className="size-4 shrink-0" aria-hidden />
+        <input
+          type="search" ref={search} value={filter}
+          placeholder="Find a setting" aria-label="Find a setting"
+          className="min-h-10 min-w-0 flex-1 text-sm text-fg outline-none placeholder:text-fg-faint pointer-coarse:text-base [&::-webkit-search-cancel-button]:hidden"
+          onChange={(e) => {
+            setFilter(e.target.value);
+            if (results.current) results.current.scrollTop = 0;
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Escape" && filter) {
+              e.preventDefault();
+              clear();
+            } else if (e.key === "ArrowDown" || (e.key === "Enter" && filter.trim())) {
+              const link = results.current?.querySelector("a");
+              if (!link) return;
+              e.preventDefault();
+              if (e.key === "Enter") link.click();
+              else link.focus();
+            }
+          }}
+        />
+        <button type="button" aria-label="Clear search" onClick={clear} data-glass-drop=""
+          aria-hidden={!filter || undefined} disabled={!filter} className="clear-search">
+          <X className="size-4" aria-hidden />
+        </button>
+      </div>
+      <div ref={results} className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-0.5 pb-8">
+        <p role="status" className="sr-only">{filter && `${count} matching ${count === 1 ? "section" : "sections"}`}</p>
+        {!count && (
+          <div className="px-2 py-5 text-center text-sm text-fg-muted">
+            <p>No settings found.</p>
+            <p className="mt-1.5 text-[.82rem]">Try “theme” or “permissions”.</p>
+            <Button variant="ghost" size="sm" className="mt-2" onClick={clear}>Show all settings</Button>
+          </div>
+        )}
+        {groups.map((g) => (
+          <div key={g.label ?? "overview"}>
+            {g.label && <h2 className="mb-1.5 px-2.5 text-xs font-semibold tracking-normal text-fg-faint">{g.label}</h2>}
+            <ul className="rounded-well border border-edge bg-(--pane-bg) @3xl/workspace:space-y-0.5 @3xl/workspace:border-0 @3xl/workspace:bg-transparent">
+              {g.items.map((s) => (
+                <li key={s.id} className="border-b border-edge last:border-0 @3xl/workspace:border-0">
+                  <Link href={controlHref(s.id, project)}
+                    aria-current={active === s.id ? "page" : undefined}
+                    className="nav-item min-h-11 py-3 @3xl/workspace:min-h-9 @3xl/workspace:py-1.5 @3xl/workspace:pointer-coarse:min-h-11">
+                    <s.icon className="size-[17px] shrink-0" aria-hidden />
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-semibold @3xl/workspace:text-[.85rem] @3xl/workspace:font-[inherit]">{s.label}</span>
+                      <span className="mt-0.5 block text-[.81rem] font-normal leading-relaxed text-fg-muted @3xl/workspace:hidden">{s.blurb}</span>
+                    </span>
+                    <ChevronRight className="size-4 shrink-0 text-fg-faint @3xl/workspace:hidden" aria-hidden />
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
     </nav>
-  );
-}
-
-/** Phone: the section list as its own page (like iOS Settings). */
-function SectionList({ project }: { project: string | null }) {
-  return (
-    <div className="space-y-5">
-      {GROUPS.map((g, i) => (
-        <div key={i}>
-          {g.label && <p className="mb-1.5 px-1 text-xs font-medium text-fg-muted">{g.label}</p>}
-          <ul className="glass-pane overflow-hidden rounded-well border border-edge">
-            {g.items.map((s) => (
-              <li key={s.id} className="border-b border-edge last:border-0">
-                <Link href={controlHref(s.id, project)} className="flex items-center gap-3 px-3.5 py-3 active:bg-hover">
-                  <span className="flex size-7 shrink-0 items-center justify-center rounded-control bg-hover text-fg-muted">
-                    <s.icon className="size-4" aria-hidden />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-[14px] font-medium">{s.label}</span>
-                    <span className="block truncate text-[12.5px] text-fg-muted">{s.blurb}</span>
-                  </span>
-                  <ChevronRight className="size-4 shrink-0 text-fg-faint" aria-hidden />
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ))}
-    </div>
   );
 }
 
@@ -116,11 +138,11 @@ export function ScopeSwitcher({ project, onChange }: { project: string | null; o
   const options = (workspaces ?? []).filter((w) => w.exists);
   const known = !project || options.some((w) => w.path === project);
   return (
-    <div className="mb-5 flex flex-wrap items-center gap-2">
-      <label htmlFor="cc-scope" className="text-[12.5px] text-fg-muted">
+    <div className="mb-5 flex flex-wrap items-center gap-2.5">
+      <label htmlFor="cc-scope" className="text-[.82rem] font-semibold text-fg-muted">
         Applies to
       </label>
-      <Select id="cc-scope" value={project ?? ""} onChange={(e) => onChange(e.target.value || null)} className="!h-8 w-auto max-w-[min(420px,100%)] !text-[13px]">
+      <Select id="cc-scope" value={project ?? ""} onChange={(e) => onChange(e.target.value || null)} className="w-auto max-w-[min(420px,100%)] rounded-full">
         <option value="">All projects</option>
         {!known && project && <option value={project}>{project}</option>}
         {options.map((w) => (
@@ -162,7 +184,7 @@ function TrustGate({ folder }: { folder: Workspace }) {
             Trust {folder.name} first?
           </h2>
           <p className="mt-1 text-[13.5px] leading-relaxed text-fg-muted">
-            To show this folder&apos;s setup, ExUI asks Codex, which starts in the folder and runs its hooks, MCP servers and settings. Only trust folders whose files you trust.
+            Opening project settings starts Codex in this folder. Its hooks and connected tools can run commands on your Mac. Continue only if you trust the files here.
           </p>
           <p className="mt-1.5 break-all font-mono text-[12px] text-fg-faint">{folder.displayPath}</p>
           {canTrust ? (
@@ -184,21 +206,23 @@ export function ControlCenter() {
   const active = section ?? "overview";
   const def = sectionDef(active);
   const canConfigure = useApp((s) => s.me?.can.includes("configure") === true);
-  const restricted = !canConfigure && ["models", "permissions", "memory", "hooks", "skills", "agents", "plugins", "mcp", "advanced", "account"].includes(active);
+  const restricted = !availableSection(active, canConfigure);
   const Component = COMPONENTS[active];
-  const { data: workspaces } = useWorkspaces();
+  const { data: workspaces, error: workspaceError, refetch } = useWorkspaces();
+  const home = project ? `/control?project=${encodeURIComponent(project)}` : "/control";
   const scopedProject = def.scoped ? project : null;
   const folder = scopedProject ? workspaces?.find((w) => w.path === scopedProject) : undefined;
 
   usePageHeader(
-    <div className="flex min-w-0 items-center gap-1.5 px-1 text-[14px]">
-      <Link href="/control" className={clsx("font-medium", section && "hidden text-fg-muted hover:text-fg @2xl/workspace:inline")}>
+    <div className="flex min-w-0 items-center gap-1.5 px-1 text-sm">
+      <Link href={home} className="flex min-h-10 items-center gap-1 font-semibold hover:text-fg-muted">
+        {section && <ChevronLeft className="size-4 @3xl/workspace:hidden" aria-hidden />}
         Control Center
       </Link>
       {section && (
         <>
-          <ChevronRight className="hidden size-3.5 text-fg-faint @2xl/workspace:block" aria-hidden />
-          <span className="truncate font-medium">{def.label}</span>
+          <ChevronRight className="hidden size-3.5 shrink-0 text-fg-faint @3xl/workspace:block" aria-hidden />
+          <span className="hidden truncate text-fg-muted @3xl/workspace:inline">{def.label}</span>
         </>
       )}
     </div>,
@@ -210,29 +234,20 @@ export function ControlCenter() {
 
   return (
     <div className="flex min-h-0 flex-1">
-      {/* The section nav shows whenever the workspace has room for it (whatever the window or sidebar). */}
-      <aside className="hidden w-[232px] shrink-0 overflow-y-auto border-r border-edge px-3 py-4 @2xl/workspace:block">
-        <SectionNav active={active} project={project} />
+      <aside className={clsx("min-h-0 w-full flex-col px-3.5 pt-5 @3xl/workspace:flex @3xl/workspace:w-[243px] @3xl/workspace:shrink-0", section ? "hidden" : "flex")}>
+        <SectionNav active={active} project={project} canConfigure={canConfigure} />
       </aside>
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-3xl px-4 pb-24 pt-4 @2xl/workspace:px-8 @2xl/workspace:pt-7">
-          {/* Narrow: the list first, then one section at a time (like iOS Settings). */}
-          <div className={clsx("@2xl/workspace:hidden", section && "hidden")}>
-            <h1 className="mb-4 text-[24px] font-semibold tracking-[-0.015em]">Control Center</h1>
-            <SectionList project={project} />
-          </div>
-          <div className={clsx(!section && "hidden @2xl/workspace:block")}>
-            {section && (
-              <Link href={project ? `/control?project=${encodeURIComponent(project)}` : "/control"} className="-ml-1 mb-3 inline-flex items-center gap-0.5 rounded-md px-1 py-0.5 text-[13px] text-accent @2xl/workspace:hidden">
-                <ChevronLeft className="size-4" aria-hidden /> Control Center
-              </Link>
-            )}
-            {def.scoped && <ScopeSwitcher project={project} onChange={setProject} />}
+      <div key={active} className={clsx("min-h-0 min-w-0 flex-1 overflow-y-auto @3xl/workspace:block", !section && "hidden")}>
+        <div className="@container/settings mx-auto w-full max-w-[832px] px-4 pb-24 pt-5 @3xl/workspace:px-8 @3xl/workspace:pt-7">
+          <div className="min-w-0">
+            {!restricted && def.scoped && <ScopeSwitcher project={project} onChange={setProject} />}
             {restricted ? (
               <section className="glass-pane rounded-well border border-edge p-5">
                 <h2 className="text-[15px] font-semibold">View only</h2>
                 <p className="mt-2 text-[13px] text-fg-muted">Open these controls on your Mac, or allow full control under Devices.</p>
               </section>
+            ) : scopedProject && workspaceError && !workspaces ? (
+              <ErrorBox title="Couldn’t load this project" error={workspaceError} retry={() => void refetch()} />
             ) : scopedProject && !workspaces ? (
               loading()
             ) : folder && !folder.trusted ? (

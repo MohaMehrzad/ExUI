@@ -4,6 +4,12 @@ export const USAGE_POLL_MS = 30_000;
 export const usageKey = ["control", "usage"] as const;
 const MINUTE = 60_000;
 
+export function historyWindow(now: number) {
+  const day = (stamp: number) => new Date(stamp).toISOString().slice(0, 10);
+  // Both bounds are inclusive UTC dates.
+  return { since: day(now - 29 * 86_400_000), through: day(now) };
+}
+
 export function usageTime(timestamp: number, full = false) {
   return new Date(timestamp).toLocaleString(undefined, {
     weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
