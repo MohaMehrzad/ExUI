@@ -46,7 +46,7 @@ fn astra_workspace_requires_an_explicit_highest_effort() {
 }
 
 #[test]
-fn direct_followups_cannot_enable_astra_or_advisors() {
+fn team_followups_keep_astra_and_effort_without_enabling_advisors() {
     let mut opts = options(TeamLead::Neon);
     opts.workers = vec![ASTRA.into()];
     opts.share_mentions = true;
@@ -56,10 +56,12 @@ fn direct_followups_cannot_enable_astra_or_advisors() {
     });
     let mut direct = opts.direct_followup();
     direct.validate().unwrap();
-    assert!(direct.workspace.is_none() && direct.workers.is_empty() && !direct.share_mentions);
-    direct.workspace = opts.workspace;
+    assert_eq!(direct.workspace, opts.workspace);
+    assert!(direct.workers.is_empty() && !direct.share_mentions);
+    assert_eq!(direct.direct_followup(), direct);
+    direct.workspace.as_mut().unwrap().effort = Some("high".into());
     assert!(direct.validate().is_err());
-    direct.workspace = None;
+    direct.workspace = opts.workspace;
     direct.share_changes = Some(true);
     assert!(direct.validate().is_err());
 }
@@ -74,7 +76,7 @@ fn with_executor(model: &str) -> TeamOptions {
 }
 
 #[test]
-fn direct_chat_is_explicit_and_never_carries_astra_into_followups() {
+fn direct_chat_is_explicit_and_keeps_astra_and_effort_for_followups() {
     let mut opts = with_executor(NEON).direct_followup();
     opts.direct_chat = Some(true);
     opts.validate().unwrap();
@@ -96,7 +98,8 @@ fn direct_chat_is_explicit_and_never_carries_astra_into_followups() {
     opts.validate().unwrap();
     let followup = opts.direct_followup();
     followup.validate().unwrap();
-    assert!(followup.direct_chat.is_none() && followup.workspace.is_none());
+    assert!(followup.direct_chat.is_none());
+    assert_eq!(followup.workspace, opts.workspace);
 }
 
 #[test]

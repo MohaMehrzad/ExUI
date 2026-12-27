@@ -44,7 +44,7 @@ export function TeamPicker(props: Props) {
           </button>
           {(props.executor === ASTRA || team.workers.includes(ASTRA) || team.fallback) && (
             <span role="status" className="basis-full px-1.5 pb-1 text-warn">
-              {props.executor === ASTRA && "Astra 6.3 will execute this message only. "}
+              {props.executor === ASTRA && "Astra 6.3 stays selected until you change the executor. "}
               {team.workers.includes(ASTRA) && "Astra 6.3 is a saved specialist."}
               {team.fallback && "Astra 6.3 can take over if Neon is unavailable."}
             </span>
@@ -134,7 +134,8 @@ function TeamEditor({ project, team, selectTeam, scope, running, close }: Props 
     else delete efforts[model];
     update({ efforts: Object.keys(efforts).length ? efforts : undefined });
   };
-  const choice = withWorkers({ ...draft, limit }, manual ? draft.workers : []);
+  // The executor can change in another tab while this roster is open.
+  const choice = withWorkers({ ...draft, limit, workspace: team?.workspace }, manual ? draft.workers : []);
   if (manual) {
     delete choice.roleIds;
     delete choice.fallback;
@@ -252,7 +253,7 @@ function TeamEditor({ project, team, selectTeam, scope, running, close }: Props 
           ) : (
             <>
               <p className="text-[12.5px] leading-relaxed text-fg-muted">
-                Automatic assignments exclude Astra 6.3. For a complex task, choose Astra in the Executor menu for one message. GPT models share your Codex allowance.
+                Automatic assignments exclude Astra 6.3. You can choose it as the executor for this chat. GPT models share your Codex allowance.
               </p>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label htmlFor="exui-specialist-limit">Maximum specialists</label>

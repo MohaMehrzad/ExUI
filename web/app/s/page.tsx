@@ -218,7 +218,7 @@ function SessionView({ id }: { id: string }) {
       executorUsesAntigravity={executor.routedThroughAntigravity} executorStatus={executor.status}
       selectTeam={selectTeam} />
   ) : null;
-  const nativeChoice = !team && pickerModel.solo?.startsWith("gpt-") ? pickerModel.solo : null;
+  const nativeChoice = pickerModel.nativeSolo;
   const tuning = {
     model: nativeChoice ?? s.model ?? (s.effort ? selectedModel?.value ?? null : null),
     effort: nativeChoice && model !== nativeChoice ? null : s.effort,

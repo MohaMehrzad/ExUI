@@ -36,12 +36,13 @@ async function open(team: TeamOptions | null = null, catalog = google, models = 
     if (path === "/api/control/models") return { models };
     throw new Error("Unexpected model request");
   });
-  render(<QueryClientProvider client={client}>
-    <TeamPicker scope="session" project={null} team={team} selectTeam={select} />
-  </QueryClientProvider>);
+  const picker = (current: TeamOptions | null) => <QueryClientProvider client={client}>
+    <TeamPicker scope="session" project={null} team={current} selectTeam={select} />
+  </QueryClientProvider>;
+  const { rerender } = render(picker(team));
   fireEvent.click(button(/^Agent team/));
   await screen.findByText(/GPT · \d+ Gemini · \d+ Claude/);
-  return select;
+  return Object.assign(select, { updateTeam: (current: TeamOptions) => rerender(picker(current)) });
 }
 
 afterEach(() => {
@@ -57,7 +58,16 @@ describe("Antigravity specialists", () => {
     expect(screen.getByRole("status").textContent).toContain("Neon XHigh is unavailable.");
     rerender(<TeamPicker scope="session" project={null} team={teamDefaults} selectTeam={vi.fn()} executor={ASTRA} />);
     expect(screen.queryByText(/workspace context through Antigravity/)).toBeNull();
-    expect(screen.getByRole("status").textContent).toContain("will execute this message only");
+    expect(screen.getByRole("status").textContent).toContain("stays selected until you change the executor");
+  });
+
+  it("does not overwrite a new executor when saving an open team editor", async () => {
+    const select = await open(teamDefaults);
+    fireEvent.click(button(/^Astra 6.3/));
+    const workspace = { model: ASTRA, effort: "xhigh" };
+    select.updateTeam({ ...teamDefaults, workspace });
+    fireEvent.click(button("Save team"));
+    expect(select).toHaveBeenCalledWith({ ...teamDefaults, lead: "astra", workspace });
   });
 
   it("shows independent quotas and keeps the chosen Claude models while filtering or switching leads", async () => {

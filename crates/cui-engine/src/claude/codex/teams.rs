@@ -706,7 +706,7 @@ impl Bridge {
                     let mut use_agy = false;
                     if t.original.is_some() {
                         // Only multi-agent Team turns hold a directory-tree writer lease and
-                        // team recovery marker. Solo direct chats (Antigravity or one-shot Astra)
+                        // team recovery marker. Solo direct chats (Antigravity or Astra)
                         // run freely alongside other sessions just like solo Codex chats.
                         if run.bypass.is_none() {
                             t.writer = Some(team::Writer::acquire(

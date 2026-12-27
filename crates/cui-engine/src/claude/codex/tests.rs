@@ -404,10 +404,18 @@ async fn team_executor_is_per_message_and_does_not_inherit_astra() {
 }
 
 async fn activate_team(b: &mut Bridge) -> tempfile::TempDir {
+    activate_team_with_executor(b, crate::team::SOL, "medium").await
+}
+
+async fn activate_team_with_executor(
+    b: &mut Bridge,
+    model: &str,
+    effort: &str,
+) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     b.cwd = dir.path().to_owned();
     let mut request = team_request("team-client");
-    request["team"]["workspace"] = json!({"model":crate::team::SOL,"effort":"medium"});
+    request["team"]["workspace"] = json!({"model":model,"effort":effort});
     b.enqueue(request);
     let mut run = b.team.as_ref().unwrap().run.clone();
     run.phase = crate::team::TeamPhase::Executing;
@@ -620,13 +628,18 @@ async fn update_waits_for_internal_follow_up_after_plan_approval() {
 }
 
 #[tokio::test]
-async fn approved_team_plan_cannot_reactivate_an_inherited_astra_setting() {
+async fn approved_team_plan_keeps_the_explicit_executor_independent_of_solo() {
+    check_plan_executor(crate::team::ASTRA, crate::team::SOL, "medium").await;
+    check_plan_executor(crate::team::SOL, crate::team::ASTRA, "ultra").await;
+}
+
+async fn check_plan_executor(solo: &str, model: &str, effort: &str) {
     let mut b = session();
     b.settings.mode = "plan".into();
-    b.settings.model = crate::team::ASTRA.into();
+    b.settings.model = solo.into();
     b.models
-        .push(json!({"value":crate::team::SOL,"supportedEffortLevels":["medium"]}));
-    let _dir = activate_team(&mut b).await;
+        .push(json!({"value":model,"supportedEffortLevels":[effort]}));
+    let _dir = activate_team_with_executor(&mut b, model, effort).await;
     b.receive(r#"{"method":"item/completed","params":{"turnId":"t","item":{"type":"plan","id":"p","text":"Plan"}}}"#).await.unwrap();
     b.receive(r#"{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}"#)
         .await
@@ -646,14 +659,13 @@ async fn approved_team_plan_cannot_reactivate_an_inherited_astra_setting() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(params["model"], crate::team::SOL);
-    assert_eq!(params["effort"], "medium");
-    assert_eq!(
-        params["collaborationMode"]["settings"]["model"],
-        crate::team::SOL
-    );
+    assert_eq!(params["model"], model);
+    assert_eq!(params["effort"], effort);
+    let settings = &params["collaborationMode"]["settings"];
+    assert_eq!(settings["model"], model);
+    assert_eq!(settings["reasoning_effort"], effort);
     assert_eq!(params["additionalContext"], json!({}));
-    assert_eq!(b.settings.model, crate::team::ASTRA);
+    assert_eq!(b.settings.model, solo);
 }
 #[tokio::test]
 async fn reads_question_by_id_and_avoids_mixing_questions() {

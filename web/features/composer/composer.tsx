@@ -361,7 +361,7 @@ export function Composer(props: ComposerProps) {
           ) : executorMenu.routedThroughAntigravity ? (
             <p className="px-4 pt-2 text-xs text-fg-muted">Native Antigravity session · chat context syncs when switching models.</p>
           ) : props.model === ASTRA ? (
-            <p className="px-4 pt-2 text-xs text-fg-muted">Astra will run this message only.</p>
+            <p className="px-4 pt-2 text-xs text-fg-muted">Astra stays selected until you change the model.</p>
           ) : null
         )}
         {menu && menu.items.length > 0 && (
@@ -538,7 +538,7 @@ export function Composer(props: ComposerProps) {
                         const selected = m.value === props.model && !executorMenu.defaultSelected;
                         return (
                           <Menu.Item key={m.value} onSelect={() => props.onModelChange!(m.value)} disabled={unavailable}
-                            hint={unavailable ? "Unavailable" : selected ? "✓" : m.value === ASTRA ? "One message" : undefined}>
+                            hint={unavailable ? "Unavailable" : selected ? "✓" : undefined}>
                             <span className="block truncate" title={m.description || m.value}>{m.displayName || m.value}</span>
                           </Menu.Item>
                         );

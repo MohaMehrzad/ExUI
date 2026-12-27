@@ -1,7 +1,12 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
 import { openHome, project, signedInTest as test, watchConsole } from "../e2e/helpers";
+
+function workspaceRoutes(...turns: string[]) {
+  return readFileSync(join(process.env.EXUI_E2E_DIR!, "team-routes.jsonl"), "utf8").trim().split("\n")
+    .map((line) => JSON.parse(line)).filter((r) => r.stage === "workspace" && turns.includes(r.which));
+}
 
 // Run against native-harness.mjs only. Both provider paths terminate in disposable fixtures.
 test("a Neon team delegates to GPT, Sonnet and Opus and manages scoped evidence", async ({ page }) => {
@@ -125,7 +130,54 @@ test("a Neon team delegates to GPT, Sonnet and Opus and manages scoped evidence"
   check();
 });
 
-test("direct workspace choices preserve Neon by default and use Astra for a single message", async ({ page }) => {
+test("Astra selected on Home survives trust cancellation and a queued send keeps its original effort", async ({ page }) => {
+  test.setTimeout(90_000);
+  expect(process.env.EXUI_NATIVE_E2E).toBe("1");
+  const check = watchConsole(page);
+  const folder = mkdtempSync(join(project(), "executor-home-"));
+  const button = (name: string | RegExp) => page.getByRole("button", { name, exact: true });
+  const astra = button(/Workspace model · .*6\.3[- ]Astra/i);
+  const box = page.getByRole("textbox", { name: "Message team" });
+  const workspace = { model: "gpt-6.3-astra", effort: "ultra" };
+  const requests: unknown[] = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /\/(sessions|messages)$/.test(r.url())) requests.push(r.postDataJSON().team?.workspace);
+  });
+  await page.goto("/?cwd=" + encodeURIComponent(folder));
+  await button("Agent team").click();
+  await button(/^Astra 6.3/).click();
+  await button("Use team").click();
+  await button(/Workspace model · .*Neon.*Default/i).click();
+  await page.getByRole("menuitem", { name: /6\.3[- ]Astra/i }).click();
+  await button("Reasoning effort: xhigh").click();
+  await page.getByRole("menuitem", { name: "Ultra", exact: true }).click();
+  await box.fill("EXUI-TEAM-DELAY Check the example.");
+  await button("Send message").click();
+  await button("Cancel").click();
+  await expect(astra).toBeVisible();
+  await expect(button("Reasoning effort: ultra")).toBeVisible();
+  expect(requests).toEqual([]);
+  await button("Send message").click();
+  await button("Trust and start").click();
+  await page.waitForURL(/\/s\?id=/);
+  await expect(astra).toBeVisible();
+  await expect(button("Reasoning effort: ultra")).toBeVisible();
+  await box.fill("EXUI-TEAM-QUEUED Check the next example.");
+  await button("Queue message").click();
+  await expect.poll(() => requests).toEqual([workspace, workspace]);
+  await astra.click();
+  await page.getByRole("menuitem", { name: /6\.2[- ]Sol/i }).click();
+  const sol = button(/Workspace model · .*6\.2[- ]Sol/i);
+  await expect(sol).toBeVisible();
+  await expect(page.getByText(/approved team answer for QUEUED/)).toBeVisible({ timeout: 40_000 });
+  await expect(sol).toBeVisible();
+  const routes = workspaceRoutes("DELAY", "QUEUED");
+  expect(routes.map((r) => [r.which, r.model])).toEqual([["DELAY", workspace.model], ["QUEUED", workspace.model]]);
+  expect(requests).toHaveLength(2);
+  check();
+});
+
+test("team executor keeps Astra across sends and reload until explicitly changed", async ({ page }) => {
   test.setTimeout(90_000);
   page.setDefaultTimeout(12_000);
   expect(process.env.EXUI_NATIVE_E2E).toBe("1");
@@ -133,6 +185,8 @@ test("direct workspace choices preserve Neon by default and use Astra for a sing
   const folder = mkdtempSync(join(project(), "executor-"));
   const button = (name: string | RegExp) => page.getByRole("button", { name, exact: true });
   const defaultNeon = button(/Workspace model · .*Neon.*Default/i);
+  const astra = button(/Workspace model · .*6\.3[- ]Astra/i);
+  const workspace = { model: "gpt-6.3-astra", effort: "xhigh" };
   const sol = button(/Workspace model · .*6\.2[- ]Sol/i);
   const claude = button(/Workspace model · .*Sonnet.*Medium/i);
   const box = page.getByRole("textbox", { name: "Message team" });
@@ -152,27 +206,35 @@ test("direct workspace choices preserve Neon by default and use Astra for a sing
   await expect(page.getByRole("menuitem", { name: /Opus.*Low/i })).toBeEnabled();
   await expect(page.getByRole("menuitem", { name: /6\.1[- ]Terra/i })).toBeEnabled();
   await expect(page.getByRole("menuitem", { name: /Orchestrator/i })).toHaveCount(0);
-  await page.getByRole("menuitem", { name: /6\.3[- ]Astra/i }).click();
+  const astraItem = page.getByRole("menuitem", { name: /6\.3[- ]Astra/i });
+  await expect(astraItem).not.toContainText("One message");
+  await astraItem.click();
   await expect(button("Reasoning effort: xhigh")).toBeVisible();
-  await expect(page.getByText(/will execute this message only/)).toBeVisible();
+  await expect(page.getByText(/stays selected until you change the executor/)).toBeVisible();
   await button("Reasoning effort: xhigh").click();
   await expect(page.getByRole("menuitem", { name: "Medium", exact: true })).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await box.fill("EXUI-TEAM-HARD Resolve the cross-module race.");
-  await page.screenshot({ path: join(process.env.EXUI_E2E_DIR!, "executor-once.png"), animations: "disabled" });
-  const sent = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/messages"));
-  await button("Send message").click();
-  expect((await sent).postDataJSON().team.workspace).toEqual({ model: "gpt-6.3-astra", effort: "xhigh" });
-  await expect(defaultNeon).toBeVisible();
-  await expect(button(/^Reasoning effort:/)).toHaveCount(0);
-  await expect(page.getByText(/approved team answer for HARD/)).toBeVisible({ timeout: 35_000 });
+  const sendWithAstra = async (turn: string) => {
+    await box.fill("EXUI-TEAM-" + turn + " Check the cross-module race.");
+    const sent = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/messages"));
+    await button("Send message").click();
+    expect((await sent).postDataJSON().team.workspace).toEqual(workspace);
+    await expect(astra).toBeVisible();
+    await expect(page.getByText("approved team answer for " + turn)).toBeVisible({ timeout: 35_000 });
+    await expect(button("Reasoning effort: xhigh")).toBeVisible();
+  };
+  await sendWithAstra("HARD");
+  await sendWithAstra("CONTINUE");
+  await page.screenshot({ path: join(process.env.EXUI_E2E_DIR!, "executor-astra.png"), animations: "disabled" });
+  await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
-  await expect(defaultNeon).toBeVisible();
-  await expect(page.getByText(/approved team answer for HARD/)).toBeVisible();
-  await expect(page.getByText(/will execute this message only/)).toHaveCount(0);
-  await page.screenshot({ path: join(process.env.EXUI_E2E_DIR!, "executor-reset.png"), animations: "disabled" });
-  await defaultNeon.click();
+  await expect(astra).toBeVisible();
+  await expect(button("Reasoning effort: xhigh")).toBeVisible();
+  await expect(page.getByText(/approved team answer for CONTINUE/)).toBeVisible();
+  await page.screenshot({ path: join(process.env.EXUI_E2E_DIR!, "executor-restored.png"), animations: "disabled" });
+  await sendWithAstra("RESTORED");
+  await astra.click();
   const picker = page.getByRole("menu");
   await expect(picker).toBeVisible();
   await expect(picker.getByText("GPT · Codex")).toBeAttached();
@@ -184,9 +246,20 @@ test("direct workspace choices preserve Neon by default and use Astra for a sing
   await expect(picker.getByRole("menuitem").last()).toBeInViewport();
   await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 1280, height: 820 });
+  await astra.click();
+  await page.getByRole("menuitem", { name: /Use default.*Neon XHigh/i }).click();
+  await expect(defaultNeon).toBeVisible();
+  await expect(button(/^Reasoning effort:/)).toHaveCount(0);
   await box.fill("EXUI-TEAM-ACTION Make the sample change.");
   await button("Send message").click();
   await expect(page.getByText(/approved team answer for ACTION/)).toBeVisible({ timeout: 35_000 });
+  const routes = workspaceRoutes("HARD", "CONTINUE", "RESTORED", "ACTION");
+  expect(routes.map((r) => [r.which, r.model, r.effort])).toEqual([
+    ["HARD", workspace.model, workspace.effort],
+    ["CONTINUE", workspace.model, workspace.effort],
+    ["RESTORED", workspace.model, workspace.effort],
+    ["ACTION", "gemini-4-neon-xhigh", null],
+  ]);
   await page.reload();
   await expect(button("Review")).toBeVisible();
   await expect(page.getByText(/Model metadata .* not found/)).toHaveCount(0);

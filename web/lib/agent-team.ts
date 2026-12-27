@@ -48,10 +48,8 @@ export function parseTeam(raw: string | null): TeamOptions | null {
     if (!Number.isInteger(limit) || limit < 1 || limit > 6 || !Array.isArray(workers) || workers.length > limit) return null;
     if (new Set(workers).size !== workers.length || workers.some((id) => typeof id !== "string" || !specialistId.test(id) || id === (lead === "astra" ? ASTRA : NEON))) return null;
     const next: TeamOptions = { lead, limit, workers, shareMentions };
-    // Only routine workspace choices may survive a reload. An executor
-    // selected for one message must never be restored as a saved override.
     const w = value.workspace;
-    if (w && typeof w.model === "string" && w.model !== ASTRA && isDirectSpecialist(w.model)) {
+    if (w && typeof w.model === "string" && isDirectSpecialist(w.model)) {
       if (w.model.startsWith("gpt-")) {
         if (w.effort === null || (typeof w.effort === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(w.effort))) {
           next.workspace = { model: w.model, effort: w.effort };
@@ -105,7 +103,7 @@ function subscribe(callback: () => void) {
 
 export function rememberTeam(id: string, value: TeamOptions | null) {
   const key = keyFor(id);
-  const raw = JSON.stringify(value?.workspace?.model === ASTRA ? { ...value, workspace: undefined } : value);
+  const raw = JSON.stringify(value);
   try {
     if (value) localStorage.setItem(key, raw);
     else localStorage.removeItem(key);
@@ -126,9 +124,18 @@ export function useTeamSettings(id = "home") {
 // picker. Only restore choices made here, independently of the team roster.
 const soloKey = (id: string) => `exui-solo-model-v1:${id}`;
 
-export function rememberSolo(id: string, model: string | null) {
+export type Executor = NonNullable<TeamOptions["workspace"]>;
+
+export function nativeSoloModel(choice: Executor | null) {
+  return choice?.model.startsWith("gpt-") && choice.model !== ASTRA ? choice.model : null;
+}
+
+export function rememberSolo(id: string, workspace: Executor | null) {
   const key = soloKey(id);
-  const choice = model && model !== ASTRA && isDirectSpecialist(model) ? model : "";
+  // Other models use a plain id. Only Astra has a separate direct-chat effort.
+  const choice = workspace && isDirectSpecialist(workspace.model)
+    ? workspace.model === ASTRA ? JSON.stringify({ model: ASTRA, effort: workspace.effort }) : workspace.model
+    : "";
   try {
     if (choice) localStorage.setItem(key, choice);
     else localStorage.removeItem(key);
@@ -139,10 +146,22 @@ export function rememberSolo(id: string, model: string | null) {
   window.dispatchEvent(new Event("exui-team"));
 }
 
-export function useSoloModel(id: string) {
+export function useSoloModel(id: string): Executor | null {
   const key = soloKey(id);
   const value = useSyncExternalStore(subscribe, () => temporary.get(key) ?? readStorage(key), () => null);
-  return value && value !== ASTRA && isDirectSpecialist(value) ? value : null;
+  if (!value) return null;
+  if (isDirectSpecialist(value)) return { model: value, effort: null };
+  try {
+    const saved = JSON.parse(value);
+    if (saved?.model === ASTRA) {
+      // Keep Astra visible if the saved effort is invalid. The picker blocks
+      // sending until a supported effort is selected.
+      return { model: ASTRA, effort: typeof saved.effort === "string" ? saved.effort : null };
+    }
+  } catch {
+    // Ignore corrupt preferences.
+  }
+  return null;
 }
 
 export function directChat(model: string, effort: string | null = null): TeamOptions {

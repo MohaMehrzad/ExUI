@@ -40,7 +40,7 @@ test("native Codex turns survive reload, resume and full-text search without dup
     await expect(effort(label.toLowerCase())).toBeVisible();
   };
   await page.getByRole("button", { name: /^Model: / }).click();
-  // Sol is a persistent native choice. Astra is reserved for a single turn.
+  // Sol uses native session controls. Astra uses direct chat.
   await page.getByRole("menuitem", { name: /6\.2[- ]Sol/i }).click();
   await chooseEffort("default", "Ultra");
   await box.fill(first);

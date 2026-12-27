@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ASTRA, NEON, parseTeam, rememberTeam, teamDefaults, useTeamSettings } from "@/lib/agent-team";
+import { ASTRA, NEON, directChat, nativeSoloModel, parseTeam, rememberSolo, rememberTeam, teamDefaults, useSoloModel, useTeamSettings } from "@/lib/agent-team";
 import { useTeamExecutor } from "@/lib/team-executor";
 import type { TeamCatalog } from "@/lib/types";
 
@@ -38,19 +38,55 @@ describe("team workspace", () => {
     expect(result.current.forTurn(null, "solo")).toBeUndefined();
   });
 
-  it("snapshots one high-effort Astra choice and returns to the previous executor", () => {
-    const { result } = renderHook(() => useTeamExecutor(gpt, { google, preferred: { model: sol.value, effort: "low" } }));
-    act(() => result.current.choose(ASTRA));
-    expect(result.current.effort).toBe("xhigh");
-    act(() => result.current.tune("high"));
-    expect(result.current.effort).toBe("xhigh");
-    act(() => result.current.tune("ultra"));
-    const queued = result.current.forTurn(teamDefaults, "resolve a cross-module race");
-    expect(() => result.current.forTurn(teamDefaults, "concurrent edit")).toThrow("already selected");
-    act(() => result.current.clearOverride());
-    expect(queued?.workspace).toEqual({ model: ASTRA, effort: "ultra" });
-    expect(parseTeam(JSON.stringify(queued))).toEqual(teamDefaults);
-    expect(result.current.forTurn(teamDefaults, "thanks")?.workspace).toEqual({ model: sol.value, effort: "low" });
+  it("keeps Astra across sends and reloads until switched, preserving queued requests", () => {
+    const session = renderHook(() => useSavedExecutor("chat"));
+    const { result } = session;
+    act(() => result.current.executor.choose(ASTRA));
+    expect(result.current.executor.effort).toBe("xhigh");
+    act(() => result.current.executor.tune("high"));
+    expect(result.current.executor.effort).toBe("xhigh");
+    act(() => result.current.executor.tune("ultra"));
+    const workspace = { model: ASTRA, effort: "ultra" };
+    const queued = result.current.executor.forTurn(result.current.saved, "first");
+    expect(queued?.workspace).toEqual(workspace);
+    expect(result.current.executor.forTurn(result.current.saved, "second")).toEqual(queued);
+    expect(parseTeam(JSON.stringify(queued))).toEqual(queued);
+    session.unmount();
+
+    const reopened = renderHook(() => useSavedExecutor("chat")).result;
+    expect(reopened.current.executor.id).toBe(ASTRA);
+    expect(reopened.current.executor.forTurn(reopened.current.saved, "third")).toEqual(queued);
+    act(() => reopened.current.executor.choose(sol.value));
+    expect(reopened.current.executor.forTurn(reopened.current.saved, "fourth")?.workspace).toEqual({ model: sol.value, effort: "medium" });
+    expect(queued?.workspace).toEqual(workspace);
+    act(() => reopened.current.executor.choose(ASTRA));
+    expect(reopened.current.saved.workspace).toEqual({ model: ASTRA, effort: "xhigh" });
+    act(() => reopened.current.executor.reset());
+    expect(reopened.current.executor.forTurn(reopened.current.saved, "reset")?.workspace).toEqual(routine);
+  });
+
+  it("blocks a restored Astra choice while its model or effort is unavailable", () => {
+    const workspace = { model: ASTRA, effort: "ultra" };
+    rememberTeam("chat", { ...teamDefaults, workspace });
+    const { result, rerender } = renderHook((models: typeof gpt) => {
+      const { team } = useTeamSettings("chat");
+      return useTeamExecutor(models, { google, preferred: team?.workspace });
+    }, { initialProps: [sol] });
+    expect(result.current.id).toBe(ASTRA);
+    expect(() => result.current.forTurn(teamDefaults, "first")).toThrow("unavailable");
+    rerender([{ ...astra, supportedEffortLevels: ["xhigh"] }, sol]);
+    expect(() => result.current.forTurn(teamDefaults, "retry")).toThrow("no longer offers ultra");
+    rerender(gpt);
+    expect(result.current.forTurn(teamDefaults, "retry")?.workspace).toEqual(workspace);
+  });
+
+  it.each([null, "high"])("requires a valid Astra effort when restoring %s", (effort) => {
+    const { result } = renderHook(() => useSavedExecutor("chat"));
+    act(() => rememberTeam("chat", { ...teamDefaults, workspace: { model: ASTRA, effort } }));
+    expect(result.current.executor.id).toBe(ASTRA);
+    expect(() => result.current.executor.forTurn(result.current.saved, "hello")).toThrow("Extra high");
+    act(() => result.current.executor.tune("xhigh"));
+    expect(result.current.executor.forTurn(result.current.saved, "hello")?.workspace).toEqual({ model: ASTRA, effort: "xhigh" });
   });
 
   it("offers direct variants and GPT while excluding orchestrators and aliases", () => {
@@ -89,13 +125,41 @@ describe("team workspace", () => {
     expect(reopened.result.current.saved.workspace).toEqual(routine);
   });
 
-  it("ignores a late acknowledgement after a new Astra selection", () => {
-    const { result } = renderHook(() => useTeamExecutor(gpt, { google }));
+  it("keeps the solo selection and effort for queued sends, retries and reopening a chat", () => {
+    const useSavedSolo = (id: string) => {
+      const saved = useSoloModel(id);
+      return useTeamExecutor(gpt, {
+        google, preferred: saved ?? undefined, save: (choice) => rememberSolo(id, choice ?? null),
+      });
+    };
+    const { result, unmount } = renderHook(() => useSavedSolo("solo"));
     act(() => result.current.choose(ASTRA));
-    const acknowledge = result.current.clearOverride;
+    expect(result.current.effort).toBe("xhigh");
     act(() => result.current.tune("ultra"));
-    act(acknowledge);
-    expect(result.current.effort).toBe("ultra");
+    const queued = result.current.forTurn(directChat(ASTRA), "first");
+    expect(queued).toEqual(directChat(ASTRA, "ultra"));
+    expect(result.current.forTurn(directChat(ASTRA), "second")).toEqual(queued);
+    unmount();
+    const { result: reopened } = renderHook(() => useSavedSolo("solo"));
+    expect(reopened.current.id).toBe(ASTRA);
+    expect(reopened.current.effort).toBe("ultra");
+    expect(reopened.current.forTurn(directChat(ASTRA), "retry")).toEqual(queued);
+    act(() => reopened.current.choose(NEON));
+    expect(reopened.current.id).toBe(NEON);
+    expect(queued?.workspace).toEqual({ model: ASTRA, effort: "ultra" });
+    act(() => reopened.current.reset());
+    expect(reopened.current.defaultSelected).toBe(true);
+  });
+
+  it("reads existing solo model ids and keeps Astra separate from native GPT controls", () => {
+    localStorage.setItem("exui-solo-model-v1:solo", sol.value);
+    const { result } = renderHook(() => useSoloModel("solo"));
+    expect(nativeSoloModel(result.current)).toBe(sol.value);
+    act(() => rememberSolo("solo", { model: ASTRA, effort: "xhigh" }));
+    expect(nativeSoloModel(result.current)).toBeNull();
+    act(() => rememberTeam("solo", { ...teamDefaults, workspace: routine }));
+    expect(result.current).toEqual({ model: ASTRA, effort: "xhigh" });
+    expect(renderHook(() => useSoloModel("other")).result.current).toBeNull();
   });
 
   it("preserves an unavailable choice until the user explicitly selects another executor", () => {

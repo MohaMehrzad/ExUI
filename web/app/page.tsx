@@ -50,7 +50,7 @@ function Home({ fromUrl }: { fromUrl: string | null }) {
   const models = (catalog?.models ?? []).filter((m) => m.value && m.value !== "default");
   const pickerModel = useComposerModel("home", canChat && canMode, models, ways === 1);
   const { team, executor, selectTeam } = pickerModel;
-  const nativeModel = pickerModel.solo?.startsWith("gpt-") && pickerModel.combined ? pickerModel.solo : model;
+  const nativeModel = pickerModel.nativeSolo ?? model;
   const selectedModel = modelFor(models, nativeModel || catalog?.configuredModel);
   const tuning = { model: nativeModel || null, effort: effort && effortsFor(selectedModel).some((e) => e.value === effort) ? effort : null };
   const [mode, setMode] = useState("default");

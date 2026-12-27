@@ -148,7 +148,7 @@ impl TeamOptions {
             lead: self.lead,
             limit: 1,
             workspace_only: Some(true),
-            workspace: self.workspace.clone().filter(|w| w.model != ASTRA),
+            workspace: self.workspace.clone(),
             ..Default::default()
         }
     }
@@ -163,14 +163,9 @@ impl TeamOptions {
         if self.workspace_only == Some(true) {
             let mut direct = self.direct_followup();
             direct.direct_chat = self.direct_chat;
-            if self.direct_chat == Some(true) {
-                // An explicit single message can request Astra. The effort
-                // check below still applies and plan approvals still drop it.
-                direct.workspace.clone_from(&self.workspace);
-            }
             ensure!(
                 self == &direct,
-                "Direct follow-ups require a routine workspace executor and no advisor settings."
+                "Direct follow-ups cannot include advisor settings."
             );
         }
         if let Some(w) = &self.workspace {
@@ -194,7 +189,7 @@ impl TeamOptions {
                         w.effort.as_deref(),
                         Some("xhigh" | "max" | "ultra" | "persistent")
                     ),
-                "Reserve Astra 6.3 for complex tasks. Choose Extra high or above for this message."
+                "Choose Extra high or above for Astra 6.3."
             );
         }
         ensure!(

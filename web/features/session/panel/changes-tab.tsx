@@ -8,7 +8,7 @@ import { Notice } from "@/components/control/kit";
 import { Button, Dialog, EmptyState, Spinner } from "@/components/ui";
 import { DiffView } from "@/features/chat/diff-view";
 import { relPath } from "@/features/chat/tool-call";
-import { useSoloModel, useTeamSettings } from "@/lib/agent-team";
+import { nativeSoloModel, useSoloModel, useTeamSettings } from "@/lib/agent-team";
 import { changesModel } from "@/lib/composer-model";
 import { useTeamCatalog } from "@/lib/control/queries";
 import { control, loadOlder, sendMessage } from "@/lib/session-controller";
@@ -181,7 +181,8 @@ function ShipActions({ sessionId, files }: { sessionId: string; files: string[] 
   const ask = async (a: (typeof actions)[number]) => {
     setSending(a.id);
     try {
-      if (!team && solo?.startsWith("gpt-") && getSession(sessionId).model !== solo) {
+      const nativeModel = nativeSoloModel(solo);
+      if (!team && nativeModel && getSession(sessionId).model !== nativeModel) {
         throw new Error("Select the model again before sending.");
       }
       // These shortcuts stay on the workspace, even in a cross-provider team.
