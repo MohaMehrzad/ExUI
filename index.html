@@ -22,7 +22,7 @@
 <meta name="twitter:description" content="Pick a fix in a free browser sample. No account or installation needed.">
 <meta name="twitter:image" content="https://mohamehrzad.github.io/ExUI/ExUI-GitHub.png">
 <link rel="icon" href="icon.png">
-<link rel="stylesheet" href="site.css">
+<link rel="stylesheet" href="site.css?v=2">
 </head>
 <body>
 <div class="wrap">
@@ -37,25 +37,25 @@
   <p class="small">No sign-in or download needed for this sample.</p>
  </div>
  <section class="demo" id="sample" tabindex="-1" aria-labelledby="sample-title">
-   <div class="head"><span>Interactive sample &nbsp; / &nbsp; cart.js</span><button type="button" id="reset">Reset</button></div>
+   <div class="head"><span>Interactive sample &nbsp; / &nbsp; cart.js</span><button type="button" id="reset" disabled>Reset</button></div>
    <h2 id="sample-title">Which fix would you keep?</h2>
    <p>Our cart turns 0 items into 1. We only want a default of 1 when the quantity is missing.</p>
    <code class="removed">− return qty || 1;</code>
    <div class="options" role="group" aria-label="Pick a proposed fix">
-     <button class="pick" type="button" data-id="0" aria-pressed="false" aria-label="Keep A, an explicit check" aria-describedby="code-a"><span class="row">A &nbsp; Explicit check<span class="choose">Keep A</span></span><code id="code-a">+ if (qty === null) return 1;
+     <button class="pick" type="button" disabled data-id="0" aria-pressed="false" aria-label="Keep A, an explicit check" aria-describedby="code-a"><span class="row">A &nbsp; Explicit check<span class="choose">Keep A</span></span><code id="code-a">+ if (qty === null) return 1;
 + if (qty === undefined) return 1;
 + return qty;</code></button>
-     <button class="pick" type="button" data-id="1" aria-pressed="false" aria-label="Keep B, a one-line fallback" aria-describedby="code-b"><span class="row">B &nbsp; One-line fallback<span class="choose">Keep B</span></span><code id="code-b">+ return qty ?? 1;</code></button>
+     <button class="pick" type="button" disabled data-id="1" aria-pressed="false" aria-label="Keep B, a one-line fallback" aria-describedby="code-b"><span class="row">B &nbsp; One-line fallback<span class="choose">Keep B</span></span><code id="code-b">+ return qty ?? 1;</code></button>
    </div>
-   <div class="status" id="result" role="status" aria-live="polite" aria-atomic="true">Select a fix to test zero, missing values and a cart with three items.</div>
+   <div class="status" id="result" role="status" aria-live="polite" aria-atomic="true">Both fixes keep zero and default missing values to one.</div>
    <a href="https://github.com/MohaMehrzad/ExUI/discussions/1" class="post" hidden>Tell us which fix you picked ↗</a>
-   <noscript>Both fixes keep zero and use one only when the quantity is missing. Enable JavaScript to try the controls.</noscript>
+   <noscript>Enable JavaScript to try the controls. You can still watch the video and read its transcript.</noscript>
    <p class="small">Simulated replies. Your files stay untouched. Feedback on GitHub is public.</p>
  </section>
 </section>
 <section class="how" id="film" aria-labelledby="watch">
  <div><p class="label">Inside the app · 22 seconds</p><h2 id="watch">From one prompt to a patch you can review.</h2>
- <ol><li>Open a clean Git project. Choose <strong>Compare</strong>, then <strong>2 ways, side by side</strong>.</li>
+ <ol><li>Open a clean Git project. Turn off <strong>Team</strong> and pick a GPT model. Choose <strong>Compare</strong>, then <strong>2 ways, side by side</strong>.</li>
  <li>Each Codex run works in its own Git worktree, starting from the last commit. Unsaved or uncommitted changes stay out of those copies.</li>
  <li>Open both diffs. Choose <strong>Keep this one</strong> and confirm. The selected change lands in your working tree for you to test and commit.</li></ol>
  <p class="small">The video shows ExUI 0.5.6 with sample replies. Real runs use your Codex account and may produce different results. Running two attempts can use more of your quota.</p>
@@ -67,15 +67,25 @@
 <section class="install" id="mac" aria-labelledby="get">
  <div><p class="label">Mac preview · v0.5.6</p><h2 id="get">Try your own bug.</h2>
  <p>For this workflow you need an Apple silicon Mac, Git and a signed-in <a href="https://github.com/openai/codex">Codex CLI</a>. ExUI runs on your Mac and opens in your browser. The selected provider can receive prompts, code and tool output. Start with a disposable project.</p>
- <p class="note"><strong>Before you download</strong> &nbsp;v0.5.6 is signed locally and has no Apple notarization. macOS may block it. If that happens, use the browser sample or review the <a href="https://github.com/MohaMehrzad/ExUI#quick-start">source build instructions</a>.</p>
- <a class="btn primary" href="https://github.com/MohaMehrzad/ExUI/releases/tag/v0.5.6">Get the Mac preview on GitHub ↗</a>
+ <p class="note"><strong>Use the sample or build from source.</strong> The v0.5.6 ZIP contains an ad hoc signed app with no Apple notarization. Gatekeeper rejected it on our test Mac. Keep your security settings on.</p>
+ <details id="build"><summary>Build ExUI on your Mac</summary>
+ <p>Use a fresh folder with Git, Apple Command Line Tools, Rust 1.92+, Node 22+ and pnpm 9.15+. <a href="https://github.com/MohaMehrzad/ExUI/tree/v0.5.6">Review the source</a> before building.</p>
+ <pre id="steps">git clone --branch v0.5.6 --depth 1 https://github.com/<wbr>MohaMehrzad/<wbr>ExUI.git &amp;&amp;
+cd ExUI &amp;&amp;
+make bundle</pre>
+ <div class="copy" hidden><button type="button" aria-controls="steps">Copy build commands</button><span role="status"></span></div>
+ <p>Git may report a detached HEAD because you’re building a specific version. After the build succeeds, open <strong>ExUI.app</strong> in that folder. Keep any existing copy until you’ve tested the new one. See the <a href="https://github.com/MohaMehrzad/ExUI#quick-start">setup guide</a> for sign-in and permissions.</p>
+ </details>
+ <p class="small mac-links"><a href="#sample">Try it in your browser</a> &nbsp; · &nbsp; <a href="https://github.com/MohaMehrzad/ExUI/releases/tag/v0.5.6">Preview files and checksums ↗</a></p>
  </div>
  <div><h3>Recreate the example</h3><p>In a new, trusted Git repository, save this file as <code>cart.js</code> and commit it. Leave the working tree clean.</p>
- <pre>export function quantity(qty) {
+ <pre id="example">export function quantity(qty) {
   return qty || 1;
 }</pre>
+ <div class="copy" hidden><button type="button" aria-controls="example">Copy cart.js</button><span role="status"></span></div>
  <p>Choose that folder in ExUI and use the two-way comparison above with this prompt.</p>
- <pre>Rewrite cart.js so a quantity of 0 stays 0. Only missing values should default to 1.</pre>
+ <pre id="prompt">Rewrite cart.js so a quantity of 0 stays 0. Only missing values should default to 1.</pre>
+ <div class="copy" hidden><button type="button" aria-controls="prompt">Copy prompt</button><span role="status"></span></div>
  <p class="small">Confirm the folder path before granting access. Read each change before applying it. Test 0, null, undefined and 3.</p>
  </div>
 </section>
@@ -87,5 +97,5 @@
 </main>
 <footer><span>ExUI · An independent project · No analytics on this page</span><div><a href="https://github.com/MohaMehrzad/ExUI/blob/v0.5.6/LICENSE">License ↗</a><a href="https://github.com/MohaMehrzad/ExUI/blob/v0.5.6/docs/SECURITY.md">Data and permissions ↗</a></div></footer>
 </div>
-<script src="sample.js" defer></script>
+<script src="sample.js?v=2" defer></script>
 </body></html>
