@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="Give Codex one bug on your Mac, compare two patches, and decide which one to keep. Try an interactive sample with no download or account.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>ExUI for Mac · Compare Codex fixes side by side</title>
+<link rel="canonical" href="https://mohamehrzad.github.io/ExUI/">
+<link rel="preload" href="plus-jakarta.woff2" as="font" type="font/woff2" crossorigin>
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://mohamehrzad.github.io/ExUI/">
+<meta property="og:title" content="ExUI for Mac · One bug. Two fixes. You pick.">
+<meta property="og:description" content="Try a tiny cart bug in your browser. Compare two Codex patches on your Mac and keep one.">
+<meta property="og:image" content="https://mohamehrzad.github.io/ExUI/ExUI-GitHub.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="ExUI shows a cart quantity bug and two possible changes side by side.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="ExUI for Mac · One bug. Two fixes. You pick.">
+<meta name="twitter:description" content="Pick a fix in a free browser sample. No account or installation needed.">
+<meta name="twitter:image" content="https://mohamehrzad.github.io/ExUI/ExUI-GitHub.png">
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<div class="wrap">
+<header><div class="brand"><img src="icon.png" alt="" width="38" height="38">ExUI</div><nav aria-label="Main"><a href="#film">Watch 22s</a><a href="https://github.com/MohaMehrzad/ExUI">GitHub ↗</a></nav></header>
+<main>
+<section class="hero" aria-labelledby="title">
+ <div>
+  <p class="label">Codex on Apple silicon</p>
+  <h1 id="title">One bug.<br><em>Two fixes.</em><br>You pick.</h1>
+  <p class="lead">Ask Codex once. ExUI runs two approaches in separate copies of your project on your Mac. Compare the changes and keep the one you prefer.</p>
+  <div class="actions"><a class="btn primary" href="#sample">Try the sample ↓</a><a class="btn" href="#mac">Get ExUI for Mac</a></div>
+  <p class="small">No sign-in or download needed for this sample.</p>
+ </div>
+ <section class="demo" id="sample" tabindex="-1" aria-labelledby="sample-title">
+   <div class="head"><span>Interactive sample &nbsp; / &nbsp; cart.js</span><button type="button" id="reset">Reset</button></div>
+   <h2 id="sample-title">Which fix would you keep?</h2>
+   <p>Our cart turns 0 items into 1. We only want a default of 1 when the quantity is missing.</p>
+   <code class="removed">− return qty || 1;</code>
+   <div class="options" role="group" aria-label="Pick a proposed fix">
+     <button class="pick" type="button" data-id="0" aria-pressed="false" aria-label="Keep A, an explicit check" aria-describedby="code-a"><span class="row">A &nbsp; Explicit check<span class="choose">Keep A</span></span><code id="code-a">+ if (qty === null) return 1;
++ if (qty === undefined) return 1;
++ return qty;</code></button>
+     <button class="pick" type="button" data-id="1" aria-pressed="false" aria-label="Keep B, a one-line fallback" aria-describedby="code-b"><span class="row">B &nbsp; One-line fallback<span class="choose">Keep B</span></span><code id="code-b">+ return qty ?? 1;</code></button>
+   </div>
+   <div class="status" id="result" role="status" aria-live="polite" aria-atomic="true">Select a fix to test zero, missing values and a cart with three items.</div>
+   <a href="https://github.com/MohaMehrzad/ExUI/discussions/1" class="post" hidden>Tell us which fix you picked ↗</a>
+   <noscript>Both fixes keep zero and use one only when the quantity is missing. Enable JavaScript to try the controls.</noscript>
+   <p class="small">Simulated replies. Your files stay untouched. Feedback on GitHub is public.</p>
+ </section>
+</section>
+<section class="how" id="film" aria-labelledby="watch">
+ <div><p class="label">Inside the app · 22 seconds</p><h2 id="watch">From one prompt to a patch you can review.</h2>
+ <ol><li>Open a clean Git project. Choose <strong>Compare</strong>, then <strong>2 ways, side by side</strong>.</li>
+ <li>Each Codex run works in its own Git worktree, starting from the last commit. Unsaved or uncommitted changes stay out of those copies.</li>
+ <li>Open both diffs. Choose <strong>Keep this one</strong> and confirm. The selected change lands in your working tree for you to test and commit.</li></ol>
+ <p class="small">The video shows ExUI 0.5.6 with sample replies. Real runs use your Codex account and may produce different results. Running two attempts can use more of your quota.</p>
+ <p id="video-help" hidden>Video unavailable here. <a href="ExUI-22s.mp4">Open the MP4</a> or use the transcript.</p>
+ <details><summary>Read the video transcript</summary><p>A cart has a bug. A saved zero becomes one. In ExUI, a developer asks Codex to keep zero and default missing quantities to one. They select two ways, review an explicit check and a one-line fallback, and keep the shorter change. The cart now returns zero for zero, one for a missing quantity and three for three. The edit is ready to commit. The closing screen points to GitHub and lists the Mac, Git, Codex and signing requirements.</p></details>
+ </div>
+ <video controls playsinline muted preload="none" width="1440" aria-label="ExUI comparison walkthrough with on-screen captions and no audio" poster="cart.png" src="ExUI-22s.mp4">Use the written steps beside this video.</video>
+</section>
+<section class="install" id="mac" aria-labelledby="get">
+ <div><p class="label">Mac preview · v0.5.6</p><h2 id="get">Try your own bug.</h2>
+ <p>For this workflow you need an Apple silicon Mac, Git and a signed-in <a href="https://github.com/openai/codex">Codex CLI</a>. ExUI runs on your Mac and opens in your browser. The selected provider can receive prompts, code and tool output. Start with a disposable project.</p>
+ <p class="note"><strong>Before you download</strong> &nbsp;v0.5.6 is signed locally and has no Apple notarization. macOS may block it. If that happens, use the browser sample or review the <a href="https://github.com/MohaMehrzad/ExUI#quick-start">source build instructions</a>.</p>
+ <a class="btn primary" href="https://github.com/MohaMehrzad/ExUI/releases/tag/v0.5.6">Get the Mac preview on GitHub ↗</a>
+ </div>
+ <div><h3>Recreate the example</h3><p>In a new, trusted Git repository, save this file as <code>cart.js</code> and commit it. Leave the working tree clean.</p>
+ <pre>export function quantity(qty) {
+  return qty || 1;
+}</pre>
+ <p>Choose that folder in ExUI and use the two-way comparison above with this prompt.</p>
+ <pre>Rewrite cart.js so a quantity of 0 stays 0. Only missing values should default to 1.</pre>
+ <p class="small">Confirm the folder path before granting access. Read each change before applying it. Test 0, null, undefined and 3.</p>
+ </div>
+</section>
+<section class="pilot" id="pilot" aria-labelledby="pilot-title">
+  <div><h2 id="pilot-title">When would you try a second fix?</h2>
+  <p>We’re looking for ten Mac developers who use Codex CLI. Tell us about a task you’d try twice, or which cart fix you prefer. No install required. Replies on GitHub are public, so leave out private details and code.</p></div>
+  <a class="btn primary" href="https://github.com/MohaMehrzad/ExUI/discussions/1">Join the pilot on GitHub ↗</a>
+</section>
+</main>
+<footer><span>ExUI · An independent project · No analytics on this page</span><div><a href="https://github.com/MohaMehrzad/ExUI/blob/v0.5.6/LICENSE">License ↗</a><a href="https://github.com/MohaMehrzad/ExUI/blob/v0.5.6/docs/SECURITY.md">Data and permissions ↗</a></div></footer>
+</div>
+<script src="sample.js" defer></script>
+</body></html>
