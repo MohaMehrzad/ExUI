@@ -2,24 +2,65 @@
 
 <img src="web/public/icon-192.png" alt="ExUI icon" width="76" height="76" />
 
-# ExUI
+# ExUI for Mac
 
-**A native macOS web workspace for Codex and Google Antigravity — with native `agy acp`, seamless cross-model continuity, and multi-model Agent Teams (Gemini, GPT, Claude).**
+**One bug. Two fixes. You pick.**
 
-[![CI](https://github.com/MohaMehrzad/ExUI/actions/workflows/ci.yml/badge.svg)](https://github.com/MohaMehrzad/ExUI/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/MohaMehrzad/ExUI?display_name=tag)](https://github.com/MohaMehrzad/ExUI/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-1b1b19?logo=apple&logoColor=white)](#quick-start)
-[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange?logo=rust&logoColor=white)](#development--architecture)
-[![Next.js](https://img.shields.io/badge/next.js-16-000000?logo=next.js&logoColor=white)](#development--architecture)
-[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
+Ask Codex once. Compare two patches side by side and keep the one you prefer. ExUI runs on your Mac, opens in your browser and also works with Google Antigravity.
 
-[Quick Start](#quick-start) · [Features](#features) · [Agent Teams](#how-agent-teams-work) · [Screenshots](#screenshots) · [CLI](#cli-commands) · [Development](#development--architecture) · [License](#license)
+**[Try the interactive sample](https://mohamehrzad.github.io/ExUI/)** · [Watch the 22-second demo](https://mohamehrzad.github.io/ExUI/ExUI-22s.mp4) · [Get the Mac preview](#quick-start)
+
+[![Try the cart example in your browser. Which fix would you keep?](docs/previews/glass/compare.png)](https://mohamehrzad.github.io/ExUI/)
+
+<sub>The sample and video use simulated replies. Try the sample without an account, a download or access to your files.</sub>
+
+[![CI](https://github.com/MohaMehrzad/ExUI/actions/workflows/ci.yml/badge.svg)](https://github.com/MohaMehrzad/ExUI/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/MohaMehrzad/ExUI?display_name=tag)](https://github.com/MohaMehrzad/ExUI/releases/latest) [![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-1b1b19?logo=apple&logoColor=white)](#quick-start) [![Rust](https://img.shields.io/badge/rust-1.92%2B-orange?logo=rust&logoColor=white)](#development--architecture) [![Next.js](https://img.shields.io/badge/next.js-16-000000?logo=next.js&logoColor=white)](#development--architecture) [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
+
+[Quick Start](#quick-start) · [Features](#features) · [Agent Teams](#how-agent-teams-work) · [Screenshots](#screenshots) · [CLI](#cli-commands) · [Development](#development--architecture) · [Join the pilot](https://github.com/MohaMehrzad/ExUI/discussions/1)
 
 </div>
 
-![ExUI Home with Choose folder and three editable example tasks](docs/previews/glass/home.png)
+## Quick Start
 
-<p align="center"><sub>These previews show the local 0.5.6 build with simulated responses. ExUI runs locally on your Mac with a single self-contained binary and embedded web UI.</sub></p>
+### Check your Mac
+
+You need an **Apple silicon Mac** and at least one of these tools installed and signed in.
+
+- **[Codex CLI](https://github.com/openai/codex)** for GPT and the comparison below. Sign in with `codex login`. The comparison also needs Git.
+- **Google Antigravity CLI** for Gemini and Claude. Sign in with `agy login`.
+
+Either works on its own. Install both to switch between providers in a conversation. Your providers can receive prompts, code and tool output. Review [data access and permissions](docs/SECURITY.md) before using a private project.
+
+### Download the Mac preview
+
+**Version 0.5.6 was built locally from the tagged source. It has an ad hoc signature and has not been notarized by Apple.** macOS may block the download from opening. You can [try the browser sample](https://mohamehrzad.github.io/ExUI/) without changing any security settings.
+
+1. Open [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases/latest) and read the signing notes. Download the ZIP ending in `macos-arm64.zip` and `SHA256SUMS.txt` from the same release.
+2. In a folder containing those two files, run `shasum -a 256 -c SHA256SUMS.txt` in Terminal. Continue only if the ZIP reports `OK`. This checks the file against the published checksum.
+3. Unzip the app and move **ExUI.app** into **Applications**. If an older copy is there, keep it until you have verified the new one. Open ExUI. If macOS blocks it, use the sample above or build the app yourself.
+4. ExUI opens a one-time sign-in link in your default browser on port `7700`. Keep the link private. For a standalone window in Safari, choose **File → Add to Dock**.
+
+<details>
+<summary>Build from source instead</summary>
+
+Use a fresh folder with Rust 1.92+, Node 22+, pnpm 9.15+, Git and the Apple Command Line Tools.
+
+```bash
+git clone https://github.com/MohaMehrzad/ExUI.git
+cd ExUI
+make bundle
+open ExUI.app
+```
+
+</details>
+
+### Compare two fixes
+
+1. Choose a trusted Git folder with a clean working tree. Use a disposable project for your first run. Turn off **Team** and choose a GPT model in **Model**.
+2. Choose **Compare → 2 ways, side by side**. Describe one bug and send your prompt. Each attempt starts from the last commit in its own Git worktree. Uncommitted edits stay out of those copies. Both runs can use your provider quota.
+3. Open **Show the diff** for each attempt. Choose **Keep this one** and confirm. The chosen change is applied to your working tree, ready to test and commit. You can also discard both.
+
+[Recreate the cart example](https://mohamehrzad.github.io/ExUI/#mac) or [tell us when a second attempt would help](https://github.com/MohaMehrzad/ExUI/discussions/1). Replies on GitHub are public. Leave out private code and account details.
 
 ---
 
@@ -60,6 +101,10 @@ See [docs/AGENT-TEAMS.md](docs/AGENT-TEAMS.md) for quotas, data sharing boundari
 
 ## Screenshots
 
+![ExUI Home with Choose folder and three editable example tasks](docs/previews/glass/home.png)
+
+<p align="center"><sub>These previews show the local 0.5.6 build with simulated responses.</sub></p>
+
 | [Getting started](docs/previews/glass/guide.png) | [Board](docs/previews/glass/board.png) |
 | --- | --- |
 | ![Guide to folders, questions and file access](docs/previews/glass/guide.png) | ![Sessions grouped by status](docs/previews/glass/board.png) |
@@ -82,39 +127,7 @@ See [docs/AGENT-TEAMS.md](docs/AGENT-TEAMS.md) for quotas, data sharing boundari
 
 ---
 
-## Quick Start
-
-### Prerequisites
-
-- **macOS** on Apple Silicon
-- At least one supported CLI signed in on your Mac:
-  - **[Codex CLI](https://github.com/openai/codex)** (`codex login`) for GPT models and Codex features
-  - **Google Antigravity CLI** (`agy login`) for native Gemini and Claude models
-  - Install **both** for full dual-engine cross-model switching and 3-family Agent Teams (Gemini + GPT + Claude)
-
-### Option 1 — Download from GitHub Releases
-
-1. Download `ExUI-v0.5.0-macos-arm64.zip` from [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases/latest) (built cleanly on GitHub Actions with SHA-256 checksums in `SHA256SUMS.txt`).
-2. Unzip `ExUI.app` and move it where you like (e.g., `/Applications`).
-3. Because the launcher is ad hoc signed for local use, clear the macOS quarantine attribute on first launch:
-   ```bash
-   xattr -dr com.apple.quarantine ExUI.app
-   open ExUI.app
-   ```
-4. ExUI starts the local server on port `7700` and opens a one-time sign-in link in your default browser. For a standalone window, open the site in Safari and choose **File → Add to Dock**.
-
-### Option 2 — Build from Source
-
-Requires **Rust 1.92+**, **Node 22+**, **pnpm 9.15+**, Git, and the Apple Command Line Tools:
-
-```bash
-git clone https://github.com/MohaMehrzad/ExUI.git
-cd ExUI
-make bundle
-open ExUI.app
-```
-
-### First Session
+## First Session
 
 1. Click **Choose folder** and select a project on your Mac. Check the full path. Only trust folders you know because local hooks, tools and MCP servers can run programs.
 2. Select **Explain the project** for a draft you can edit, or type your own question. For a first look without edits, choose **Read-only** in the permission menu. Open **Options** if you don’t see the menu.
@@ -156,9 +169,11 @@ If opening fails, run `exui doctor` and inspect `~/Library/Logs/ExUI/background.
 - **Bulk cleanup** — Click **Select** in the sidebar to move selected transcripts to the macOS Trash and remove their ExUI checkpoints while leaving project files intact.
 - **Sandbox modes** — Workspace mode allows edits in the sandbox and prompts for escalations; Plan and Read-only prohibit writes; Automatic blocks escalations; Full access removes the sandbox (local Mac only).
 - **Phone access** — Route a private HTTPS origin (for example, Tailscale Serve) to loopback port `7700`, open it on your phone, add it to Home Screen, and approve its pairing code from the Mac. Review remote permissions before pairing; Web Push is opt-in per device.
-- **Automatic signed updates** — Manage updates under **Control Center → Advanced → ExUI updates**. ExUI verifies Ed25519 signatures, waits for ten quiet seconds with no active chats/jobs/terminals, snapshots `app.db`, and rolls back automatically if startup checks fail. See [docs/UPDATES.md](docs/UPDATES.md).
+- **Updates** — Check [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases/latest) for new public builds. The separate signed updater in **Control Center → Advanced → ExUI updates** uses a private feed on the Mac. See [updates and recovery](docs/UPDATES.md).
 
 ---
+
+<a name="storage-and-development"></a>
 
 ## Development & Architecture
 
