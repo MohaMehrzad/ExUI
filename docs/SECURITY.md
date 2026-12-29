@@ -16,7 +16,9 @@ Trust a folder only after reviewing the project configuration. Hooks, MCP server
 
 ExUI creates private application and log directories. SQLite search data, checkpoints, settings history and logs can contain private information. The full shell environment is kept in memory. Codex manages sign-in. Remote devices authorized to configure MCP can have access to server credentials. Push is opt-in, tied to the device and limited to supported push service endpoints.
 
-The application is signed locally with an ad hoc signature. Public redistribution would require a separate release process including Developer ID signing and notarization. No production server, external forwarding, login item or push subscription is installed by building the app.
+In [ExUI Native](../macos/README.md#full-access), **No prompts** keeps workspace restrictions. **Full access** allows commands, network access and edits outside the project without approval prompts. Only enable it for trusted work. The Mac asks for confirmation, and folder trust is a separate decision. Return to **Workspace** or **Read-only** in **Options** to turn it off. Agent permissions do not change macOS privacy settings.
+
+The native DMG and browser ZIP contain locally signed preview apps. Neither app has Developer ID signing or Apple notarization. macOS may block them. Use the matching checksum from each release to detect a damaged or different download. See [Apple’s guidance](https://support.apple.com/en-us/102445) and the [local build instructions](../README.md#quick-start). Building an app does not install a production server, external forwarding, a login item or a push subscription.
 
 ## Agent teams
 

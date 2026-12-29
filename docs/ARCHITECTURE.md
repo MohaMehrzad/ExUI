@@ -1,6 +1,12 @@
 # ExUI architecture
 
-ExUI uses the ClaudeUI improvements branch at `3a25262dc32ad79e7021393d5e3f4e4dbe590388` as its UI and session-management baseline. The original directory names, Cargo package names and some internal event fields are retained for compatibility with its test corpus. Production sessions use Codex.
+ExUI uses the ClaudeUI improvements branch at `3a25262dc32ad79e7021393d5e3f4e4dbe590388` as its UI and session-management baseline. The original directory names, Cargo package names and some internal event fields are retained for compatibility with its test corpus. Sessions use Codex or Antigravity.
+
+## Two Mac clients, one Rust service
+
+**ExUI.app** opens the browser client. [**ExUI Native.app**](../macos/README.md) renders a SwiftUI window with AppKit and Apple Liquid Glass on macOS 26 or later. It bundles the same Rust CLI and calls `exui open --print` to start or find the service. The Swift client exchanges the one-time token over loopback, keeps its own login in memory and uses authenticated HTTP and WebSocket connections. The server owns the sessions, permissions and database.
+
+Quitting the native app normally revokes its login. Other clients and active work can continue. See [native design](../macos/Design.md) and [connection code](../macos/Core/Backend.swift).
 
 ## Runtime
 

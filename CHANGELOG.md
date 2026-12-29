@@ -2,7 +2,13 @@
 
 All notable changes to ExUI are documented in this file.
 
-## [0.5.6] — Unreleased
+## [ExUI Native 0.1.1](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.1) — 2026-12-29
+
+- First public SwiftUI preview for Apple silicon Macs running macOS 26 or later. [Install the DMG](macos/README.md#install-the-dmg) alongside the browser launcher. The app is ad hoc signed and has no Apple notarization.
+- Use Apple Liquid Glass controls for chat, search, the board, agent teams, project memory, comparisons and rewind. The native app connects to the same ExUI 0.5.6 Rust service and saved conversations as the browser.
+- Choose **Full access** with explicit confirmation in the local permission picker. **No prompts** retains workspace limits. See [permissions](macos/README.md#full-access) and [current limitations](macos/README.md#scope-and-limitations).
+
+## [0.5.6](https://github.com/MohaMehrzad/ExUI/releases/tag/v0.5.6) — 2026-12-27
 
 ### Interface
 

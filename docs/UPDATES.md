@@ -1,6 +1,12 @@
 # ExUI releases and recovery
 
-## Using the updater
+## ExUI Native
+
+[Native previews](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.1) use tags beginning with `native-v` and ship as disk images. The native app version and the Rust service version are independent. **ExUI Native 0.1.1** includes the **0.5.6** service. The server updater cannot replace the SwiftUI app.
+
+To update, save drafts, quit **ExUI Native**, keep a backup of the previous app and [install the new DMG](../macos/README.md#install-the-dmg). Reopen a saved chat to check its history. If the new app fails, quit it and restore the previous copy. This replaces just the app bundle. Leave the shared data directory and **ExUI.app** in place.
+
+## Using the Rust updater
 
 On the Mac, open **Control Center → Advanced → ExUI updates**. The switch controls both periodic checks and automatic installation. **Check for updates** fetches the signed manifest once. With automatic updates off, it leaves the current app in place. Enabling the switch starts a fresh check. Only a local signed-in device can access these controls.
 

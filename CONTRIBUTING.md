@@ -8,6 +8,7 @@ Thank you for contributing to ExUI! Because ExUI is a macOS application that int
 - **Rust** `1.92.0` (`rustfmt` and `clippy` components)
 - **Node.js** `22+` and **pnpm** `9.15.0`
 - **Git** and Apple Command Line Tools
+- **For the SwiftUI app** — macOS 26 or newer and full Xcode with the macOS 26 SDK or newer
 - **Optional (for native integration tests):** `codex` CLI, `agy` CLI, Python 3, and Google Chrome
 
 ## Repository Layout
@@ -20,10 +21,13 @@ Thank you for contributing to ExUI! Because ExUI is a macOS application that int
 | `crates/cui-app` | `exui` CLI binary and LaunchAgent management |
 | `tools/fake-claude` | Offline fixture CLI used by CI and E2E tests (no paid API calls) |
 | `web/` | Next.js 16 static-export frontend (React 19, Tailwind CSS v4, Vitest, Playwright) |
+| `macos/` | ExUI Native Xcode project, SwiftUI views, Rust service client, tests and DMG packaging |
 | `scripts/` | macOS bundling, native harness, team smoke tests, and local update tooling |
 | `fixtures/` | Recorded offline protocol fixtures |
 
 ## Development Loop
+
+For [ExUI Native](macos/README.md#build-from-source), run `macos/Scripts/build.sh` and open `macos/ExUIMac.xcodeproj` with scheme **ExUIMac**. Update `macos/project.yml` and regenerate with XcodeGen when changing target membership. Follow the [native test guide](macos/Verification.md#run-the-checks). The existing `make native` checks exercise CLI integrations separately.
 
 Run the web dev server proxied behind the Rust backend:
 

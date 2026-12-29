@@ -1,5 +1,9 @@
 # ExUI local release verification
 
+## ExUI Native 0.1.1
+
+See the [native verification record](../macos/Verification.md) for the Apple silicon build, comparison screenshots, disposable service tests, permission checks and test limits. The [disk image instructions](../macos/README.md#install-the-dmg) cover the separate native download.
+
 ## 0.5.5 Liquid Glass
 
 The local Apple silicon bundle served build `a23f6a36d38c` on December 27, 2026 UTC. The previous Glass bundle served `8df366b5b116`. Tests used disposable profiles and local responses. The original app, active server, accounts and production update feed stayed in place.

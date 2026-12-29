@@ -6,13 +6,15 @@
 
 **One bug. Two fixes. You pick.**
 
-Ask Codex once. Compare two patches side by side and keep the one you prefer. ExUI runs on your Mac, opens in your browser and also works with Google Antigravity.
+Ask Codex once. Compare two patches and keep the one you prefer. Work in a native Mac window with Apple Liquid Glass or in your browser. Both clients use the same local Rust service and also work with Google Antigravity.
 
-**[Try the interactive sample](https://mohamehrzad.github.io/ExUI/)** · [Watch the 22-second demo](https://mohamehrzad.github.io/ExUI/ExUI-22s.mp4) · [Get the Mac preview](#quick-start)
+**[Download ExUI Native 0.1.1 · DMG](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/ExUI-Native-0.1.1-arm64.dmg)** · [Installation and checksum](#exui-native-011) · [Browser edition](#exui-056) · [Try the interactive sample](https://mohamehrzad.github.io/ExUI/)
+
+<sub>Native preview for Apple silicon and macOS 26 or later. Gatekeeper rejected this ad hoc signed build on the test Mac. [Build in Xcode](macos/README.md#build-from-source)</sub>
 
 [![Try the cart example in your browser. Which fix would you keep?](docs/previews/glass/compare.png)](https://mohamehrzad.github.io/ExUI/)
 
-<sub>The sample and video use simulated replies. Try the sample without an account, a download or access to your files.</sub>
+<sub>The sample and [22-second demo](https://mohamehrzad.github.io/ExUI/ExUI-22s.mp4) use simulated replies. Try the sample without an account, a download or access to your files.</sub>
 
 [![CI](https://github.com/MohaMehrzad/ExUI/actions/workflows/ci.yml/badge.svg)](https://github.com/MohaMehrzad/ExUI/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/MohaMehrzad/ExUI?display_name=tag)](https://github.com/MohaMehrzad/ExUI/releases/latest) [![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-1b1b19?logo=apple&logoColor=white)](#quick-start) [![Rust](https://img.shields.io/badge/rust-1.92%2B-orange?logo=rust&logoColor=white)](#development--architecture) [![Next.js](https://img.shields.io/badge/next.js-16-000000?logo=next.js&logoColor=white)](#development--architecture) [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
 
@@ -31,11 +33,25 @@ You need an **Apple silicon Mac** and at least one of these tools installed and 
 
 Either works on its own. Install both to switch between providers in a conversation. Your providers can receive prompts, code and tool output. Review [data access and permissions](docs/SECURITY.md) before using a private project.
 
-### Download the Mac preview
+### ExUI Native 0.1.1
+
+**Apple silicon · macOS 26+ · SwiftUI and Apple Liquid Glass**
+
+[Download the DMG](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/ExUI-Native-0.1.1-arm64.dmg) · [SHA256SUMS.txt](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/SHA256SUMS.txt) · [Release notes](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.1)
+
+1. Download both files into the same folder. In Terminal, run `shasum -a 256 -c SHA256SUMS.txt` there. Continue only if `ExUI-Native-0.1.1-arm64.dmg` reports `OK`.
+2. Open the DMG, drag **ExUI Native.app** to **Applications**, eject the disk image and open **ExUI Native** from Applications. You can keep **ExUI.app** alongside it.
+3. Choose a folder or reopen a saved conversation. **Options → Permissions** controls what the agent can do. [Full access](macos/README.md#full-access) requires a separate confirmation and allows edits outside the project.
+
+This preview is ad hoc signed and has no Apple notarization. Gatekeeper rejected the app copied from the DMG on the test Mac. If macOS blocks it, [build from source in Xcode](macos/README.md#build-from-source) or [try the sample](https://mohamehrzad.github.io/ExUI/). A checksum verifies the downloaded file against this release. It does not establish publisher identity.
+
+Native includes the ExUI 0.5.6 Rust service. Use **Help → Open ExUI in Browser** for integrated terminals, device administration and full settings. See the [native guide](macos/README.md) for shortcuts, screenshots and limitations.
+
+### ExUI 0.5.6
 
 **Version 0.5.6 was built locally from the tagged source. It has an ad hoc signature and has not been notarized by Apple.** macOS may block the download from opening. You can [try the browser sample](https://mohamehrzad.github.io/ExUI/) without changing any security settings.
 
-1. Open [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases/latest) and read the signing notes. Download the ZIP ending in `macos-arm64.zip` and `SHA256SUMS.txt` from the same release.
+1. Open the [browser edition release](https://github.com/MohaMehrzad/ExUI/releases/tag/v0.5.6) and read the signing notes. Download the ZIP ending in `macos-arm64.zip` and its own `SHA256SUMS.txt` into a separate folder.
 2. In a folder containing those two files, run `shasum -a 256 -c SHA256SUMS.txt` in Terminal. Continue only if the ZIP reports `OK`. This checks the file against the published checksum.
 3. Unzip the app and move **ExUI.app** into **Applications**. If an older copy is there, keep it until you have verified the new one. Open ExUI. If macOS blocks it, use the sample above or build the app yourself.
 4. ExUI opens a one-time sign-in link in your default browser on port `7700`. Keep the link private. For a standalone window in Safari, choose **File → Add to Dock**.
@@ -55,6 +71,8 @@ open ExUI.app
 </details>
 
 ### Compare two fixes
+
+These steps show the browser controls. In [ExUI Native](macos/Previews/Compare.png), choose **Compare → 2 ways, side by side** in a new solo session.
 
 1. Choose a trusted Git folder with a clean working tree. Use a disposable project for your first run. Turn off **Team** and choose a GPT model in **Model**.
 2. Choose **Compare → 2 ways, side by side**. Describe one bug and send your prompt. Each attempt starts from the last commit in its own Git worktree. Uncommitted edits stay out of those copies. Both runs can use your provider quota.
@@ -101,6 +119,18 @@ See [docs/AGENT-TEAMS.md](docs/AGENT-TEAMS.md) for quotas, data sharing boundari
 
 ## Screenshots
 
+### Native Mac window
+
+[![ExUI Native on macOS with the project chooser, sidebar and composer](macos/Previews/Home.png)](macos/Previews/Home.png)
+
+| [Compare attempts](macos/Previews/Compare.png) | [Session permissions](macos/Previews/PermissionMenu.png) |
+| --- | --- |
+| ![Native comparison of two Git worktrees](macos/Previews/Compare.png) | ![Native permission menu with Full access](macos/Previews/PermissionMenu.png) |
+
+[Native and browser windows side by side](macos/Verification.md#rendered-interface) · [Dark mode](macos/Previews/Dark.png) · [Conversation](macos/Previews/Conversation.png) · [Team](macos/Previews/Team.png)
+
+### Browser and mobile
+
 ![ExUI Home with Choose folder and three editable example tasks](docs/previews/glass/home.png)
 
 <p align="center"><sub>These previews show the local 0.5.6 build with simulated responses.</sub></p>
@@ -131,12 +161,12 @@ See [docs/AGENT-TEAMS.md](docs/AGENT-TEAMS.md) for quotas, data sharing boundari
 
 1. Click **Choose folder** and select a project on your Mac. Check the full path. Only trust folders you know because local hooks, tools and MCP servers can run programs.
 2. Select **Explain the project** for a draft you can edit, or type your own question. For a first look without edits, choose **Read-only** in the permission menu. Open **Options** if you don’t see the menu.
-3. Click the up arrow to send. If ExUI asks you to trust the folder, check the path again before clicking **Trust and start**. Read any requested action before allowing it.
+3. Click the up arrow to send. If ExUI asks you to trust the folder, check the path again. For a solo session, choose **Trust and send** in the native app or **Trust and start** in the browser. Read any requested action before allowing it.
 4. Reopen the conversation from **Sessions**. The **Board** shows which sessions need attention.
 
-**Getting started** explains the controls for your level of access. To change the model or work with a team, use the model picker or **Team** in the message box. Use **⌘K** to search, **@** to mention files, **/** for commands and skills, and **?** for keyboard shortcuts.
+To change the model or work with a team, use the model picker or **Team** in the message box. Use **⌘K** to search and **@** to mention files. In ExUI Native, open **Help → Getting Started** or see the [Mac shortcuts](macos/README.md#first-session-and-shortcuts). In the browser, use **/** for commands and skills and **?** for keyboard shortcuts.
 
-In **Control Center → Appearance**, choose a theme, code size, spacing and how [Liquid Glass UI](https://liquidglass.onemorethink.dev/) looks on this device. **Auto** uses a soft center with a clear rim and follows your device’s transparency setting. Choose **Liquid** for clearer glass, **Frosted** for more blur or **Solid** to turn glass off. You can click an option, drag the lens along a row or use the arrow keys.
+In the native app, press **⌘,** to customize Apple Liquid Glass in **Appearance**. In the browser, use **Control Center → Appearance** to choose a theme, code size, spacing and how [Liquid Glass UI](https://liquidglass.onemorethink.dev/) looks on this device. **Auto** uses a soft center with a clear rim and follows your device’s transparency setting. Choose **Liquid** for clearer glass, **Frosted** for more blur or **Solid** to turn glass off. You can click an option, drag the lens along a row or use the arrow keys.
 
 The sidebar, usage meter, tools and message box float over one background. As you scroll, messages fade at the controls. The browser handles the blur. The [glass renderer](web/vendor/liquid-glass/README.md) samples only decorative artwork for refraction. It never receives your drafts, messages or files. The controls also work without WebGL2.
 
@@ -167,9 +197,9 @@ If opening fails, run `exui doctor` and inspect `~/Library/Logs/ExUI/background.
 
 - **Indexed history** — Searches local Codex CLI threads, compressed transcripts, and archived conversations. Threads held open by another process remain read-only until released.
 - **Bulk cleanup** — Click **Select** in the sidebar to move selected transcripts to the macOS Trash and remove their ExUI checkpoints while leaving project files intact.
-- **Sandbox modes** — Workspace mode allows edits in the sandbox and prompts for escalations; Plan and Read-only prohibit writes; Automatic blocks escalations; Full access removes the sandbox (local Mac only).
+- **Sandbox modes** — Workspace allows edits in the sandbox and prompts for escalations. Plan mode and Read-only prohibit writes. No prompts keeps workspace limits. Full access removes the sandbox and approval prompts and can only be enabled locally on the Mac.
 - **Phone access** — Route a private HTTPS origin (for example, Tailscale Serve) to loopback port `7700`, open it on your phone, add it to Home Screen, and approve its pairing code from the Mac. Review remote permissions before pairing; Web Push is opt-in per device.
-- **Updates** — Check [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases/latest) for new public builds. The separate signed updater in **Control Center → Advanced → ExUI updates** uses a private feed on the Mac. See [updates and recovery](docs/UPDATES.md).
+- **Updates** — Check [GitHub Releases](https://github.com/MohaMehrzad/ExUI/releases) for native previews and browser releases. Replace the native app manually. The Rust updater in the browser uses a private feed on the Mac. See [updates and recovery](docs/UPDATES.md).
 
 ---
 
@@ -181,6 +211,8 @@ ExUI stores its databases in `~/Library/Application Support/ExUI` and logs in `~
 
 | Target | Effect |
 |---|---|
+| `macos/Scripts/build.sh` | Build the SwiftUI app and Rust helper with Xcode and Cargo |
+| `macos/Scripts/package-dmg.sh` | Build and verify a native preview DMG and checksum in `target/native-dist/` |
 | `make bundle` | Build the static web export, locked Rust release, and ad hoc signed `ExUI.app` |
 | `make release` | Build the standalone executable (`target/release/exui`) |
 | `make dev` | Run Next.js dev server proxied through the Rust backend on port `7700` |
@@ -195,6 +227,8 @@ ExUI stores its databases in `~/Library/Application Support/ExUI` and logs in `~
 
 ### Documentation
 
+- [ExUI Native for Mac](macos/README.md) — Installation, shortcuts, permissions and Xcode setup
+- [Native verification](macos/Verification.md) — Mac screenshots, tests and remaining gaps
 - [Agent Teams Guide](docs/AGENT-TEAMS.md) — Direct chat, routing, quotas, memory, and limits
 - [Architecture](docs/ARCHITECTURE.md) — Workspace crates, backend, and frontend design
 - [Protocol Reference](docs/PROTOCOL.md) — Codex & Antigravity wire details and API surface

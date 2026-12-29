@@ -12,7 +12,9 @@ A clear and concise description of what went wrong.
 
 ## Environment
 
-- **ExUI version / build ID** (Control Center → Advanced → ExUI updates):
+- **Client** (ExUI Native, browser, phone or CLI):
+- **Native app version** (Finder → ExUI Native → Get Info, if applicable):
+- **Rust service version / build ID** (browser → Control Center → Advanced → ExUI updates):
 - **macOS version & chip** (e.g. macOS 15.x, Apple Silicon M3):
 - **`codex --version`**:
 - **`agy --version`** (if applicable):
