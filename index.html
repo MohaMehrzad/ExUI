@@ -65,10 +65,15 @@
  <video controls playsinline muted preload="none" width="1440" aria-label="ExUI comparison walkthrough with on-screen captions and no audio" poster="cart.png" src="ExUI-22s.mp4">Use the written steps beside this video.</video>
 </section>
 <section class="install" id="mac" aria-labelledby="get">
- <div><p class="label">Mac preview · v0.5.6</p><h2 id="get">Try your own bug.</h2>
- <p>For this workflow you need an Apple silicon Mac, Git and a signed-in <a href="https://github.com/openai/codex">Codex CLI</a>. ExUI runs on your Mac and opens in your browser. The selected provider can receive prompts, code and tool output. Start with a disposable project.</p>
- <p class="note"><strong>Use the sample or build from source.</strong> The v0.5.6 ZIP contains an ad hoc signed app with no Apple notarization. Gatekeeper rejected it on our test Mac. Keep your security settings on.</p>
- <details id="build"><summary>Build ExUI on your Mac</summary>
+ <div><p class="label">Mac previews · Apple silicon</p><h2 id="get">Try your own bug.</h2>
+ <p>To compare fixes, install Git and sign in to <a href="https://github.com/openai/codex">Codex CLI</a>. Start with a disposable project. Your provider can receive prompts, code and tool output.</p>
+ <h3>ExUI Native 0.1.1</h3>
+ <p>Open a SwiftUI window with Apple Liquid Glass on macOS 26 or later. The native and browser apps share your local Rust service and conversations.</p>
+ <div class="actions"><a class="btn primary" href="https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/ExUI-Native-0.1.1-arm64.dmg">Download DMG</a><a class="btn" href="https://github.com/MohaMehrzad/ExUI/blob/native-v0.1.1/macos/README.md#install-the-dmg">Install guide</a></div>
+ <p class="small mac-links"><a href="https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/SHA256SUMS.txt">SHA-256 checksum</a> · <a href="https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.1">Native release notes ↗</a></p>
+ <p class="note">Both previews are ad hoc signed without Apple notarization. Gatekeeper rejected them on the test Mac. Keep your security settings on. You can <a href="https://github.com/MohaMehrzad/ExUI/blob/native-v0.1.1/macos/README.md#build-from-source">build Native in Xcode</a> or try the sample above.</p>
+ <h3>ExUI 0.5.6 for the browser</h3>
+ <details id="build"><summary>Build the browser launcher on your Mac</summary>
  <p>Use a fresh folder with Git, Apple Command Line Tools, Rust 1.92+, Node 22+ and pnpm 9.15+. <a href="https://github.com/MohaMehrzad/ExUI/tree/v0.5.6">Review the source</a> before building.</p>
  <pre id="steps">git clone --branch v0.5.6 --depth 1 https://github.com/<wbr>MohaMehrzad/<wbr>ExUI.git &amp;&amp;
 cd ExUI &amp;&amp;
@@ -76,7 +81,7 @@ make bundle</pre>
  <div class="copy" hidden><button type="button" aria-controls="steps">Copy build commands</button><span role="status"></span></div>
  <p>Git may report a detached HEAD because you’re building a specific version. After the build succeeds, open <strong>ExUI.app</strong> in that folder. Keep any existing copy until you’ve tested the new one. See the <a href="https://github.com/MohaMehrzad/ExUI#quick-start">setup guide</a> for sign-in and permissions.</p>
  </details>
- <p class="small mac-links"><a href="#sample">Try it in your browser</a> &nbsp; · &nbsp; <a href="https://github.com/MohaMehrzad/ExUI/releases/tag/v0.5.6">Preview files and checksums ↗</a></p>
+ <p class="small mac-links"><a href="#sample">Try the sample</a> &nbsp; · &nbsp; <a href="https://github.com/MohaMehrzad/ExUI/releases/tag/v0.5.6">Browser ZIP and checksum ↗</a></p>
  </div>
  <div><h3>Recreate the example</h3><p>In a new, trusted Git repository, save this file as <code>cart.js</code> and commit it. Leave the working tree clean.</p>
  <pre id="example">export function quantity(qty) {
