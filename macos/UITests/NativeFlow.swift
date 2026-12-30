@@ -24,20 +24,44 @@ final class NativeFlow: XCTestCase {
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
         let window = app.windows.firstMatch
         Thread.sleep(forTimeInterval: 0.6)
-        let bounds = try XCTUnwrap(NSScreen.screens.first?.frame)
-        guard app.state == .runningForeground, window.exists, bounds.contains(window.frame),
+        let main = try XCTUnwrap(NSScreen.screens.first?.frame)
+        let screens = NSScreen.screens.map {
+            CGRect(x: $0.frame.minX, y: main.maxY - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height)
+        }
+        guard app.state == .runningForeground, window.exists,
+            screens.contains(where: { $0.contains(window.frame) }),
             window.frame.width >= 800, window.frame.height >= 500
         else {
-            throw NSError(domain: "Window lost focus or left the main display", code: 2)
+            throw NSError(domain: "Window lost focus or left its display", code: 2)
         }
-        let image = window.screenshot()
-        let attachment = XCTAttachment(screenshot: image)
+        let attachment: XCTAttachment
+        if let index = screens.firstIndex(where: { $0.contains(window.frame) }), index != 0 {
+            // XCUITest can return a strip of the wrong display for a portrait window.
+            // Keep only the tested window on its actual display.
+            let display = screens[index]
+            let screen = try XCTUnwrap(XCUIScreen.screens.dropFirst(index).first)
+            let pixels = screen.screenshot().image
+            guard pixels.size == display.size,
+                let source = pixels.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            else { throw NSError(domain: "Test display mismatch", code: 3) }
+            let local = window.frame.offsetBy(dx: -display.minX, dy: -display.minY)
+            let crop = local.applying(
+                .init(scaleX: CGFloat(source.width) / display.width, y: CGFloat(source.height) / display.height))
+            let captured = try XCTUnwrap(source.cropping(to: crop))
+            attachment = XCTAttachment(image: NSImage(cgImage: captured, size: window.frame.size))
+        } else {
+            attachment = XCTAttachment(screenshot: window.screenshot())
+        }
+        print("Captured \(name) at \(window.frame)")
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
     }
 
-    private func launch(theme: String, surface: String = "Auto", standalone: Bool = false) throws {
+    private func launch(
+        theme: String, surface: String = "Auto", standalone: Bool = false, size: String? = nil,
+        pasteboard: NSPasteboard? = nil
+    ) throws {
         guard temporary.path.hasPrefix("/private/tmp/exui-mac-"),
             ProcessInfo.processInfo.environment["EXUI_TEST_BUNDLE"] == testBundle,
             NSRunningApplication.runningApplications(withBundleIdentifier: testBundle).isEmpty,
@@ -46,7 +70,7 @@ final class NativeFlow: XCTestCase {
             throw NSError(domain: "Run Scripts/ui-test.sh to start the isolated service", code: 1)
         }
         app.launchEnvironment = [
-            "EXUI_TEST_WINDOW": theme == "Dark" ? "compact" : "desktop",
+            "EXUI_TEST_WINDOW": size ?? (theme == "Dark" ? "compact" : "desktop"),
             "EXUI_DATA_DIR": temporary.appending(path: "data").path,
             "EXUI_LOG_DIR": temporary.appending(path: "logs").path,
             "CODEX_HOME": temporary.appending(path: "codex").path,
@@ -54,6 +78,7 @@ final class NativeFlow: XCTestCase {
                 ? "" : root.appending(path: "target/native-rust/aarch64-apple-darwin/release/fake-claude").path,
             "EXUI_AGY_BIN": temporary.appending(path: "agy-fixture").path, "SHELL": "/bin/sh",
         ]
+        if let pasteboard { app.launchEnvironment["EXUI_TEST_PASTEBOARD"] = pasteboard.name.rawValue }
         app.launchArguments = ["-theme", theme, "-surface", surface, "-ApplePersistenceIgnoreState", "YES"]
         app.launch()
         ownedApplication = try XCTUnwrap(
@@ -69,6 +94,18 @@ final class NativeFlow: XCTestCase {
             .firstMatch
     }
 
+    private func settledY(_ element: XCUIElement) -> CGFloat {
+        var last = element.frame.minY
+        for _ in 0..<10 {
+            Thread.sleep(forTimeInterval: 0.12)
+            let next = element.frame.minY
+            if abs(next - last) < 0.5 { return next }
+            last = next
+        }
+        XCTFail("Disclosure did not settle")
+        return last
+    }
+
     private func type(_ string: String, into identifier: String = "messageField") {
         let field = app.descendants(matching: .any).matching(identifier: identifier).firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5))
@@ -82,12 +119,21 @@ final class NativeFlow: XCTestCase {
         app.typeKey(.return, modifierFlags: [])
         let review = app.buttons["Review request"].firstMatch
         XCTAssertTrue(review.waitForExistence(timeout: 10))
+        checkWaitingActivity()
         review.click()
         XCTAssertTrue(app.staticTexts["Which color do you prefer?"].waitForExistence(timeout: 5))
         app.buttons["Blue"].firstMatch.click()
         try screenshot("Question")
         app.buttons["Submit answers"].firstMatch.click()
         XCTAssertTrue(containsText("You picked").waitForExistence(timeout: 8))
+    }
+
+    private func checkWaitingActivity() {
+        let group = app.buttons["activityGroup"].firstMatch
+        XCTAssertTrue(group.waitForExistence(timeout: 5))
+        XCTAssertTrue(group.label.contains("waiting for you"), group.label)
+        XCTAssertFalse(containsText("Working…").exists)
+        XCTAssertTrue(app.buttons["Stop turn"].firstMatch.isHittable)
     }
 
     private func mentionFlow() throws {
@@ -102,6 +148,284 @@ final class NativeFlow: XCTestCase {
         app.typeKey("a", modifierFlags: .command)
         app.typeKey(.delete, modifierFlags: [])
         XCTAssertFalse(app.buttons["sendMessage"].firstMatch.isEnabled)
+    }
+
+    func testTranscript() throws {
+        continueAfterFailure = false
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            finishLaunch()
+            board.releaseGlobally()
+        }
+        try launch(theme: "Dark", size: "portrait", pasteboard: board)
+        let session = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Offline map tiles"))
+            .firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 10))
+        session.click()
+        XCTAssertTrue(containsText("tile cache").waitForExistence(timeout: 10))
+        let groups = app.buttons.matching(identifier: "activityGroup")
+        XCTAssertTrue(groups.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertTrue(groups.element(boundBy: 1).label.contains("1 failed"))
+        try screenshot("Transcript")
+        app.buttons["copyCode"].firstMatch.click()
+        let code = try XCTUnwrap(board.string(forType: .string))
+        XCTAssertTrue(code.hasPrefix("actor TileStore {\n    private var inFlight"))
+        XCTAssertTrue(code.hasSuffix("return data\n    }\n}"))
+        let inlineWidth = app.descendants(matching: .any).matching(identifier: "codeSource").firstMatch.frame.width
+        app.buttons["openCodeViewer"].firstMatch.click()
+        let viewer = app.descendants(matching: .any).matching(identifier: "fullCodeText").firstMatch
+        XCTAssertTrue(viewer.waitForExistence(timeout: 5))
+        XCTAssertEqual(viewer.value as? String, code)
+        try screenshot("CodeReader")
+        XCTAssertGreaterThan(viewer.frame.width, inlineWidth)
+        let viewport = viewer.frame
+        app.buttons["findCode"].firstMatch.click()
+        XCTAssertTrue(
+            app.searchFields.firstMatch.waitForExistence(timeout: 4)
+                || viewer.frame.minY > viewport.minY, "Open AppKit's Find bar.")
+        app.buttons["Done"].firstMatch.click()
+        XCTAssertTrue(viewer.waitForNonExistence(timeout: 5))
+        let first = groups.element(boundBy: 0)
+        let steps = app.buttons.matching(identifier: "activityStep")
+        let firstY = first.frame.minY
+        first.click()
+        XCTAssertTrue(steps.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(first.frame.minY, firstY, accuracy: 3)
+        steps.firstMatch.click()
+        let load = app.buttons["Load full output"].firstMatch
+        XCTAssertTrue(load.waitForExistence(timeout: 8))
+        let preview = app.buttons.matching(NSPredicate(format: "label == 'Copy preview'")).firstMatch
+        XCTAssertTrue(preview.exists)
+        preview.click()
+        let partial = try XCTUnwrap(board.string(forType: .string))
+        XCTAssertTrue(partial.hasPrefix("Sources/TileStore.swift"))
+        XCTAssertFalse(partial.contains("End of saved output"))
+        load.click()
+        let open = app.buttons.matching(NSPredicate(format: "label == 'Open full text'")).firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 8))
+        XCTAssertFalse(preview.exists)
+        app.buttons.matching(identifier: "copyCode").element(boundBy: 1).click()
+        XCTAssertEqual(
+            board.string(forType: .string),
+            String(repeating: "Sources/TileStore.swift:18: func fetchTile\n", count: 1800) + "End of saved output")
+        open.click()
+        XCTAssertTrue(viewer.waitForExistence(timeout: 5))
+        XCTAssertTrue((viewer.value as? String)?.hasSuffix("End of saved output") == true)
+        app.buttons["Done"].firstMatch.click()
+        first.click()
+        let second = groups.element(boundBy: 1)
+        second.click()
+        XCTAssertTrue(steps.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(steps.count, 7)
+        steps.firstMatch.click()
+        XCTAssertTrue(containsText("Output · Exit 1").waitForExistence(timeout: 5))
+        try screenshot("TranscriptDetails")
+        steps.firstMatch.click()
+        let edit = steps.element(boundBy: 3)
+        let editY = settledY(edit)
+        let checks = steps.element(boundBy: 5)
+        let checksY = settledY(checks)
+        XCTAssertTrue(checks.label.contains("swift test, Result available"), checks.label)
+        XCTAssertEqual(checks.value as? String, "Collapsed")
+        edit.click()
+        XCTAssertTrue(containsText("Before").waitForExistence(timeout: 5))
+        XCTAssertTrue(containsText("After").exists)
+        XCTAssertEqual(settledY(edit), editY, accuracy: 3)
+        try screenshot("TranscriptEdit")
+        app.buttons["Show full input"].firstMatch.click()
+        let hideInput = app.buttons["Hide full input"].firstMatch
+        XCTAssertTrue(hideInput.waitForExistence(timeout: 5))
+        edit.click()
+        XCTAssertTrue(hideInput.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(settledY(checks), checksY, accuracy: 2)
+        checks.click()
+        let expand = app.buttons["expandCode"].firstMatch
+        XCTAssertTrue(expand.waitForExistence(timeout: 5))
+        XCTAssertEqual(checks.value as? String, "Expanded")
+        XCTAssertEqual(expand.label, "Show all 48 lines")
+        expand.click()
+        XCTAssertTrue(
+            app.buttons.matching(NSPredicate(format: "label == 'Show less'")).firstMatch
+                .waitForExistence(timeout: 5))
+        expand.click()
+        second.click()
+        let wrap = app.buttons["toggleCodeWrap"].firstMatch
+        XCTAssertTrue(wrap.waitForExistence(timeout: 5))
+        wrap.click()
+        XCTAssertEqual(wrap.label, "Wrap lines")
+        wrap.click()
+        XCTAssertEqual(wrap.label, "Turn off line wrapping")
+        let folderButton = app.buttons["Atlas"].firstMatch
+        let folderY = settledY(folderButton)
+        let extra = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Transit map colors"))
+            .firstMatch
+        XCTAssertFalse(extra.exists)
+        let sizeControl = app.descendants(matching: .any).matching(identifier: "folderSessionLimit").firstMatch
+        XCTAssertEqual(sizeControl.label, "Show 1 more in Atlas")
+        sizeControl.click()
+        XCTAssertTrue(extra.waitForExistence(timeout: 4))
+        XCTAssertTrue(extra.isHittable)
+        folderButton.click()
+        XCTAssertTrue(extra.waitForNonExistence(timeout: 4))
+        folderButton.click()
+        XCTAssertTrue(extra.waitForExistence(timeout: 4))
+        XCTAssertEqual(settledY(folderButton), folderY, accuracy: 2)
+        XCTAssertEqual(sizeControl.label, "Show fewer in Atlas")
+        sizeControl.click()
+        XCTAssertTrue(extra.waitForNonExistence(timeout: 4))
+        let cart = app.buttons["Cart"].firstMatch
+        cart.click()
+        XCTAssertEqual(cart.value as? String, "Collapsed")
+        app.typeKey("s", modifierFlags: [.command, .control])
+        XCTAssertTrue(app.buttons["Show sidebar"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(cart.exists)
+        app.buttons["Show sidebar"].firstMatch.click()
+        XCTAssertTrue(cart.waitForExistence(timeout: 5))
+        XCTAssertEqual(cart.value as? String, "Collapsed")
+        XCTAssertEqual(groups.count, 2)
+        finishLaunch()
+        try launch(theme: "Light")
+        XCTAssertTrue(session.waitForExistence(timeout: 8))
+        session.click()
+        XCTAssertTrue(containsText("tile cache").waitForExistence(timeout: 8))
+        try screenshot("TranscriptLight")
+        let answer = containsText("concurrent request test")
+        XCTAssertTrue(answer.isHittable, "Saved chats should open at the last reply.")
+        let conversation = app.scrollViews["Conversation"].firstMatch
+        conversation.scroll(byDeltaX: 0, deltaY: 420)
+        let jump = app.buttons["Jump to latest message"].firstMatch
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        jump.click()
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(answer.isHittable)
+    }
+
+    func testLongHistory() throws {
+        continueAfterFailure = false
+        defer { finishLaunch() }
+        try launch(theme: "Dark", size: "compact")
+        let session = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Importer history"))
+            .firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 10))
+        session.click()
+        let last = containsText("Finished milestone 90.")
+        XCTAssertTrue(last.waitForExistence(timeout: 12))
+        XCTAssertTrue(last.isHittable, "Open at the end even when many messages contain code.")
+        try screenshot("LongHistoryEnd")
+        let conversation = app.scrollViews["Conversation"].firstMatch
+        conversation.scroll(byDeltaX: 0, deltaY: 48_000)
+        let earlier = app.buttons["Load earlier messages"].firstMatch
+        XCTAssertTrue(earlier.waitForExistence(timeout: 8))
+        XCTAssertTrue(earlier.isHittable)
+        let anchor = containsText("Review milestone 16 in")
+        XCTAssertTrue(anchor.isHittable)
+        let before = settledY(anchor)
+        earlier.click()
+        XCTAssertTrue(earlier.waitForNonExistence(timeout: 8))
+        try screenshot("HistoryPage")
+        XCTAssertTrue(anchor.isHittable, "Keep the point where previous history was requested.")
+        XCTAssertEqual(settledY(anchor), before, accuracy: 65)
+        conversation.scroll(byDeltaX: 0, deltaY: 10_000)
+        XCTAssertTrue(containsText("Review milestone 1 in").waitForExistence(timeout: 6))
+        XCTAssertTrue(containsText("Review milestone 1 in").isHittable)
+        let jump = app.buttons["Jump to latest message"].firstMatch
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        jump.click()
+        try screenshot("HistoryJump")
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(last.isHittable)
+        let build = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Build checks")).firstMatch
+        build.click()
+        let group = app.buttons["activityGroup"].firstMatch
+        XCTAssertTrue(group.waitForExistence(timeout: 8))
+        XCTAssertTrue(group.label.contains("27 commands") && group.label.contains("1 failed"))
+        XCTAssertTrue(containsText("module 25 failed").isHittable)
+        group.click()
+        let steps = app.buttons.matching(identifier: "activityStep")
+        XCTAssertTrue(steps.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(steps.count, 12)
+        app.buttons["Only show failures"].firstMatch.click()
+        XCTAssertTrue(app.buttons["Show all actions"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(steps.count, 1)
+        steps.firstMatch.click()
+        XCTAssertTrue(containsText("Output · Exit 2").waitForExistence(timeout: 5))
+        try screenshot("FilteredIssue")
+        steps.firstMatch.click()
+        app.buttons["Show all actions"].firstMatch.click()
+        let more = app.buttons["Show 15 more actions"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        conversation.scroll(byDeltaX: 0, deltaY: -430)
+        more.click()
+        XCTAssertTrue(more.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(steps.count, 27)
+    }
+
+    func testLiveTranscript() throws {
+        continueAfterFailure = false
+        defer { finishLaunch() }
+        try launch(theme: "Dark", size: "desktop")
+        app.buttons["chooseFolder"].firstMatch.click()
+        openPanel(folder)
+        type("Show a small example")
+        app.buttons["sendMessage"].firstMatch.click()
+        let trust = app.buttons["Trust and send"].firstMatch
+        XCTAssertTrue(trust.waitForExistence(timeout: 8))
+        trust.click()
+        let stop = app.buttons["Stop turn"].firstMatch
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        let wrap = app.buttons["toggleCodeWrap"].firstMatch
+        XCTAssertTrue(wrap.waitForExistence(timeout: 20))
+        XCTAssertTrue(stop.exists, "Code should be rendered during streaming.")
+        try screenshot("StreamingCode")
+        wrap.click()
+        XCTAssertEqual(wrap.label, "Wrap lines")
+        XCTAssertTrue(stop.exists, "Change the reading option before the final response.")
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 15))
+        XCTAssertTrue(wrap.waitForExistence(timeout: 5))
+        XCTAssertEqual(wrap.label, "Wrap lines", "A committed reply should retain its reading controls.")
+        try screenshot("CommittedCode")
+        type("task")
+        app.typeKey(.return, modifierFlags: [])
+        let activity = app.buttons["activityGroup"].firstMatch
+        XCTAssertTrue(activity.waitForExistence(timeout: 8))
+        XCTAssertTrue(stop.exists)
+        let anchorY = settledY(activity)
+        activity.click()
+        XCTAssertTrue(containsText("Assignment").waitForExistence(timeout: 5))
+        let jump = app.buttons["Jump to latest message"].firstMatch
+        XCTAssertTrue(jump.waitForExistence(timeout: 4))
+        XCTAssertTrue(stop.exists)
+        try screenshot("InspectingLiveActivity")
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 12))
+        XCTAssertEqual(settledY(activity), anchorY, accuracy: 5)
+        XCTAssertTrue(jump.exists, "A new answer should not pull an open activity away.")
+        activity.click()
+        if jump.waitForExistence(timeout: 1), jump.isHittable { jump.click() }
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
+        type("slow")
+        app.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        XCTAssertTrue(containsText("Line 65 of").waitForExistence(timeout: 14))
+        let conversation = app.scrollViews["Conversation"].firstMatch
+        try screenshot("Following")
+        XCTAssertFalse(jump.exists)
+        let scrollBar = conversation.scrollBars.firstMatch
+        let endPosition = try XCTUnwrap((scrollBar.value as? NSNumber)?.doubleValue)
+        XCTAssertGreaterThan(endPosition, 0.96)
+        conversation.scroll(byDeltaX: 0, deltaY: 440)
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        try screenshot("ReadingBack")
+        let anchor = containsText("Line 1 of").frame.minY
+        XCTAssertTrue(containsText("Line 135 of").waitForExistence(timeout: 12))
+        XCTAssertTrue(jump.exists, "Stream updates should preserve reading position.")
+        XCTAssertEqual(containsText("Line 1 of").frame.minY, anchor, accuracy: 6)
+        jump.click()
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 20))
+        try screenshot("JumpedToEnd")
+        XCTAssertTrue(containsText("Line 200 of").waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(try XCTUnwrap((scrollBar.value as? NSNumber)?.doubleValue), 0.96)
     }
 
     func testFileRewind() throws {
@@ -250,6 +574,7 @@ final class NativeFlow: XCTestCase {
         session.click()
         let review = app.buttons["Review request"].firstMatch
         XCTAssertTrue(review.waitForExistence(timeout: 8))
+        checkWaitingActivity()
         type("Check 6")
         app.typeKey(.return, modifierFlags: [])
         let queue = app.scrollViews["messageQueue"].firstMatch
@@ -342,7 +667,11 @@ final class NativeFlow: XCTestCase {
         XCTAssertTrue(showFirst.waitForExistence(timeout: 12) && showSecond.waitForExistence(timeout: 12))
         showFirst.click()
         showSecond.click()
-        XCTAssertTrue(containsText("Prefer the smallest change").waitForExistence(timeout: 8))
+        let source = app.descendants(matching: .any).matching(
+            NSPredicate(
+                format: "identifier == 'codeSource' AND value CONTAINS %@", "Prefer the smallest change"))
+        XCTAssertTrue(source.firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.buttons.matching(identifier: "copyCode").count, 2)
         try screenshot("Compare")
         let keep = app.buttons["keepAttempt2"].firstMatch
         XCTAssertTrue(keep.isEnabled)

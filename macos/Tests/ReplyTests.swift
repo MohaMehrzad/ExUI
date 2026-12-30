@@ -1,6 +1,16 @@
 import XCTest
 
 final class ReplyTests: XCTestCase {
+    func testSoftBreaksAndHardBreaksSurviveInOneParagraph() throws {
+        let input = "**Source**\nMap.swift  \nTile.swift\n`Cache.swift`"
+        guard case .prose(let content, _) = ReplyBlock.parse(input).first else {
+            return XCTFail("Missing reply")
+        }
+        XCTAssertEqual(String(content.characters), "Source\nMap.swift\nTile.swift\nCache.swift")
+        XCTAssertTrue(content.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+        XCTAssertTrue(content.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true })
+    }
+
     func testStructureSurvivesMarkupAndNestedLists() throws {
         let source = """
             ## Results

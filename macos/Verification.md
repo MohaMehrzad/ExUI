@@ -1,8 +1,38 @@
 # Native verification
 
-The [public DMG](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.1) contains **ExUI Native 0.1.1 (3)** and **ExUI 0.5.6**. It uses the same Rust sources as `e6f2824`. The host ran macOS 27.2.1 on Apple silicon, Xcode 27.3, Swift 6.4.4 in Swift 6 language mode, Cargo 1.92.0, Node 24.12.0 and pnpm 9.15.0.
+## Native chat in 0.1.2
 
-## Disk image
+The [native preview](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.2) is **0.1.2 (build 5)** for Apple silicon with the existing **0.5.6** Rust service. The two Xcode captures below show the same example conversation at the end of the chat in a 1080 × 1890 window. The session names, code, test results and quota readings are synthetic.
+
+| Previous native view | New native view |
+| --- | --- |
+| [![Separate tool cards push earlier prose above the viewport](Previews/TranscriptBefore.png)](Previews/TranscriptBefore.png) | [![Two compact activity summaries leave the question, answer and Swift code visible](Previews/Transcript.png)](Previews/Transcript.png) |
+
+Thirteen recorded calls and thirteen results occupy two expandable summaries. The second shows one failure even when closed. [Open the failing command](Previews/TranscriptDetails.png) · [Inspect an edit](Previews/TranscriptEdit.png) · [Open the code viewer](Previews/CodeReader.png) · [Light appearance](Previews/TranscriptLight.png)
+
+| Check | Observed result |
+| --- | --- |
+| Unit tests | 68 passed. Tests include reversed results, duplicate IDs, steering, a 1,000-call group, pending requests, saved decision fallbacks, interrupted Antigravity text segments, Unicode excerpts and partial code fences. |
+| Mac interface | All nine Xcode flows passed. They covered the message queue, teams, rewind, project memory, Full access, saved chats, streaming, history and the workspace. The run produced 52 named window captures. |
+| Motion | Frame inspection of the portrait test window caught tool details and sidebar items drawing over the next row. After clipping the reveals, the next row stayed clear. Closing an edit and its full input returned the `swift test` row to within two points of its original position. |
+| Saved transcript | The window kept an edit under the pointer and preserved a closed folder across a sidebar toggle. The larger viewer was wider than the inline code and its Find bar opened. Copy excluded line numbers. A private pasteboard contained the preview first and all 77,419 characters after loading the full log. |
+| Live transcript | A wrapping choice made during streaming survived the final record. Inspecting an action kept its location. A 200-line reply followed to the end, paused while reading earlier text and resumed after jumping. |
+| Portrait replay | A separate Xcode run replayed the 13 calls and 13 results through the packaged Rust service using a temporary local provider. The live view produced the same two summaries as the saved chat. Dragging across two lines selected the Swift text and left the gutter clear. Pressing ⌘F in the viewer opened AppKit’s search field. |
+| Long history | The compact window opened on message 180. Prepending 30 earlier messages kept the previous page boundary visible. A jump from the first prompt reached the final reply. A separate 27-command group exposed the failure at action 25 before expanding the full list. |
+| Service | The Rust helper extracted from the DMG passed 142 integration assertions, including checks for team behavior, approval, Full access, rewind and comparison. The local Codex harness passed 24 checks with a credential-free loopback provider. A separate fixture passed 12 checks for errors and retries. |
+| Installed app | Seven checks passed against the app in Applications. It joined an isolated service without creating a conversation. On a normal quit it revoked its own login, exited cleanly and left the other client connected. |
+
+The package was built in an isolated source copy, mounted read-only and compared with the installed copy. It uses ad hoc signing. Both code signatures validated locally. Gatekeeper rejected the copied application. The new build has no Developer ID signature or notarization.
+
+The macOS 27.2.1 runs used Xcode 27.3. They exercised synthetic sessions and local provider fixtures. No real provider account was used. VoiceOver and the system Reduce Motion setting were not exercised. The minimum supported macOS 26 release remains untested. During a reconnect, the server can provide only the current streaming segment until the saved answer arrives.
+
+The SHA-256 digest of `ExUI-Native-0.1.2-arm64.dmg` is `9a639823e33687ebe9de8bfb94c65b67a2767cc794d586d2bd38683c7312c794`.
+
+## Previous preview · 0.1.1
+
+The [0.1.1 DMG](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.1) contains **ExUI Native 0.1.1 (3)** and **ExUI 0.5.6**. It uses the same Rust sources as `e6f2824`. The host ran macOS 27.2.1 on Apple silicon, Xcode 27.3, Swift 6.4.4 in Swift 6 language mode, Cargo 1.92.0, Node 24.12.0 and pnpm 9.15.0.
+
+### Disk image
 
 The [packaging script](Scripts/package-dmg.sh) rebuilt the app from the staged sources with remapped build paths and the repository license. It verified the image checksum, mounted it read-only and checked the Applications shortcut. The copied app matched the build and passed strict signature checks for both executables. Both are arm64 with a macOS 26.0 minimum. The Rust helper reported 0.5.6.
 
@@ -14,7 +44,7 @@ The SHA-256 digest of `ExUI-Native-0.1.1-arm64.dmg` is `58d933dd4d3276a8416694b6
 
 An early check failed when Rust indexed a transcript before its first complete row. A disposable provider with an 85 ms delay reproduced the missing folder twice. Both runs passed after the Swift client began rechecking missing folder metadata on a stopped session. It makes at most six reads with 2.5 seconds of total backoff. A different folder, missing final path or unexpected live process still blocks the resume. No message or branch request is replayed.
 
-## Results
+### Results
 
 | Check | What was verified |
 | --- | --- |
@@ -66,7 +96,7 @@ macos/Scripts/check-release.sh "$app"
 macos/Scripts/ui-test.sh
 ```
 
-The Codex check needs the CLI on PATH. The test first verifies the temporary configuration is credential-free and uses the loopback provider. Individual UI runs accept `permissions`, `queue`, `team`, `rewind`, `memory` or `workspace` as the last argument. The default runs all six. The scripts use separate data directories, private control sockets, temporary projects and ephemeral ports. Cancelling the fixture runner was also exercised. Its private probe and server exited and its temporary home was removed.
+The Codex check needs the CLI on PATH. The test first verifies the temporary configuration is credential-free and uses the loopback provider. Individual UI runs accept `permissions`, `queue`, `team`, `rewind`, `memory`, `transcript`, `live`, `history` or `workspace` as the last argument. The default runs all nine. The scripts use separate data directories, private control sockets, temporary projects and ephemeral ports. Cancelling the fixture runner was also exercised. Its private probe and server exited and its temporary home was removed.
 
 XCTest records are available locally under `target/native-xcode/Logs/Test` and `target/native-ui/run.*/Test.xcresult`. Named window captures and their original manifests are exported into each UI run’s `screenshots` directory. These generated files are ignored by Git. The selected preview PNGs are unedited copies of app-window captures.
 

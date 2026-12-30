@@ -3,7 +3,6 @@ import SwiftUI
 struct ChangesView: View {
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("codeSize") private var codeSize = 13
     let sessionID: String
     let folder: String?
     let changes: SessionChanges
@@ -117,10 +116,7 @@ struct ChangesView: View {
                         ForEach(changes.files) { file in
                             DisclosureGroup {
                                 ForEach(Array(file.edits.enumerated()), id: \.offset) { _, edit in
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        if let before = edit.before { excerpt("Before", before, .red) }
-                                        excerpt("After", edit.after, .green)
-                                    }.padding(.top, 10)
+                                    EditPreview(edit: edit, path: file.id).padding(.top, 10)
                                 }
                             } label: {
                                 HStack {
@@ -140,19 +136,6 @@ struct ChangesView: View {
                 Text("A running, idle session is needed to preview a rewind.").foregroundStyle(.secondary)
             }
         }.frame(maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    private func excerpt(_ label: String, _ text: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(Brand.font(11, .semibold)).foregroundStyle(.secondary)
-            Text(verbatim: text.isEmpty ? "(empty)" : String(text.prefix(8000)))
-                .font(.custom("GeistMono-Regular", size: CGFloat(codeSize)))
-                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            if text.utf8.count > 8000 && text.count > 8000 {
-                Text("Showing the first 8,000 characters.").font(.caption)
-            }
-        }.padding(9).frame(maxWidth: .infinity, alignment: .leading)
-            .background(color.opacity(0.08), in: .rect(cornerRadius: 9))
     }
 
     private var prompts: some View {

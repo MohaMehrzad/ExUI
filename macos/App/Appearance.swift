@@ -103,34 +103,3 @@ struct AppearancePanel: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
-
-struct CodeBlock: View {
-    @AppStorage("codeSize") private var codeSize = 13
-    @AppStorage("compact") private var compact = false
-    @State private var copied = false
-    let text, language: String
-    var body: some View {
-        VStack(spacing: compact ? 5 : 9) {
-            HStack {
-                Text(language).font(.custom("GeistMono-Regular", size: 12)).foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    NSPasteboard.general.clearContents()
-                    copied = NSPasteboard.general.setString(text, forType: .string)
-                } label: {
-                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                }.buttonStyle(.borderless)
-            }
-            Divider()
-            ScrollView(.horizontal) {
-                Text(verbatim: text).font(.custom("GeistMono-Regular", size: CGFloat(codeSize)))
-                    .textSelection(.enabled).lineSpacing(compact ? 1 : 4)
-            }
-        }.padding(compact ? 9 : 14).card(14)
-            .task(id: copied) {
-                guard copied else { return }
-                try? await Task.sleep(for: .seconds(2))
-                if !Task.isCancelled { copied = false }
-            }
-    }
-}

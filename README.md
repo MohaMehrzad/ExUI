@@ -8,7 +8,7 @@
 
 Ask Codex once. Compare two patches and keep the one you prefer. Work in a native Mac window with Apple Liquid Glass or in your browser. Both clients use the same local Rust service and also work with Google Antigravity.
 
-**[Download ExUI Native 0.1.1 · DMG](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/ExUI-Native-0.1.1-arm64.dmg)** · [Installation and checksum](#exui-native-011) · [Browser edition](#exui-056) · [Try the interactive sample](https://mohamehrzad.github.io/ExUI/)
+**[Download ExUI Native 0.1.2 · DMG](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.2/ExUI-Native-0.1.2-arm64.dmg)** · [Installation and checksum](#exui-native-012) · [Browser edition](#exui-056) · [Try the interactive sample](https://mohamehrzad.github.io/ExUI/)
 
 <sub>Native preview for Apple silicon and macOS 26 or later. Gatekeeper rejected this ad hoc signed build on the test Mac. [Build in Xcode](macos/README.md#build-from-source)</sub>
 
@@ -33,13 +33,13 @@ You need an **Apple silicon Mac** and at least one of these tools installed and 
 
 Either works on its own. Install both to switch between providers in a conversation. Your providers can receive prompts, code and tool output. Review [data access and permissions](docs/SECURITY.md) before using a private project.
 
-### ExUI Native 0.1.1
+### ExUI Native 0.1.2
 
 **Apple silicon · macOS 26+ · SwiftUI and Apple Liquid Glass**
 
-[Download the DMG](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/ExUI-Native-0.1.1-arm64.dmg) · [SHA256SUMS.txt](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/SHA256SUMS.txt) · [Release notes](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.1)
+[Download the DMG](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.2/ExUI-Native-0.1.2-arm64.dmg) · [SHA256SUMS.txt](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.2/SHA256SUMS.txt) · [Release notes](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.2)
 
-1. Download both files into the same folder. In Terminal, run `shasum -a 256 -c SHA256SUMS.txt` there. Continue only if `ExUI-Native-0.1.1-arm64.dmg` reports `OK`.
+1. Download both files into the same folder. In Terminal, run `shasum -a 256 -c SHA256SUMS.txt` there. Continue only if `ExUI-Native-0.1.2-arm64.dmg` reports `OK`.
 2. Open the DMG, drag **ExUI Native.app** to **Applications**, eject the disk image and open **ExUI Native** from Applications. You can keep **ExUI.app** alongside it.
 3. Choose a folder or reopen a saved conversation. **Options → Permissions** controls what the agent can do. [Full access](macos/README.md#full-access) requires a separate confirmation and allows edits outside the project.
 
@@ -121,13 +121,15 @@ See [docs/AGENT-TEAMS.md](docs/AGENT-TEAMS.md) for quotas, data sharing boundari
 
 ### Native Mac window
 
+ExUI Native 0.1.2 adds [compact tool activity and a searchable code viewer](macos/README.md#reading-code-and-tool-activity). [Compare the same conversation before and after](macos/Verification.md#native-chat-in-012).
+
 [![ExUI Native on macOS with the project chooser, sidebar and composer](macos/Previews/Home.png)](macos/Previews/Home.png)
 
 | [Compare attempts](macos/Previews/Compare.png) | [Session permissions](macos/Previews/PermissionMenu.png) |
 | --- | --- |
 | ![Native comparison of two Git worktrees](macos/Previews/Compare.png) | ![Native permission menu with Full access](macos/Previews/PermissionMenu.png) |
 
-[Native and browser windows side by side](macos/Verification.md#rendered-interface) · [Dark mode](macos/Previews/Dark.png) · [Conversation](macos/Previews/Conversation.png) · [Team](macos/Previews/Team.png)
+[Native and browser windows side by side](macos/Verification.md#rendered-interface) · [Dark mode](macos/Previews/Dark.png) · [Conversation](macos/Previews/Transcript.png) · [Code viewer](macos/Previews/CodeReader.png) · [Team](macos/Previews/Team.png)
 
 ### Browser and mobile
 

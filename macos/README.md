@@ -2,7 +2,7 @@
 
 This is a separate Apple silicon app for macOS 26 and later. It opens a SwiftUI window, uses Apple’s Liquid Glass and connects to the existing ExUI Rust service. Opening the original **ExUI.app** still launches the browser client. Both clients can follow the same local conversations.
 
-**[Download 0.1.1 for Apple silicon](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/ExUI-Native-0.1.1-arm64.dmg)** · [Checksum](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.1/SHA256SUMS.txt) · [Release notes](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.1)
+**[Download 0.1.2 for Apple silicon](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.2/ExUI-Native-0.1.2-arm64.dmg)** · [Checksum](https://github.com/MohaMehrzad/ExUI/releases/download/native-v0.1.2/SHA256SUMS.txt) · [Release notes](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.2)
 
 This preview uses an ad hoc signature. It has no Developer ID signature or Apple notarization. Gatekeeper rejected the copied app on the test Mac. Read [Apple’s guidance](https://support.apple.com/en-us/102445) or [build locally](#build-from-source).
 
@@ -10,12 +10,12 @@ This preview uses an ad hoc signature. It has no Developer ID signature or Apple
 
 ## Install the DMG
 
-1. Download the DMG and checksum above into a folder together, separate from any browser release. In Terminal, change to that folder and run `shasum -a 256 -c SHA256SUMS.txt`. Stop if the result differs from `ExUI-Native-0.1.1-arm64.dmg: OK`.
+1. Download the DMG and checksum above into a folder together, separate from any browser release. In Terminal, change to that folder and run `shasum -a 256 -c SHA256SUMS.txt`. Stop if the result differs from `ExUI-Native-0.1.2-arm64.dmg: OK`.
 2. Double-click the DMG. Drag **ExUI Native.app** onto **Applications**, then eject **ExUI Native**. Leave **ExUI.app** in place if you also use the browser launcher.
 3. Sign in to at least one [supported CLI](../README.md#check-your-mac) and open **ExUI Native** from Applications. Xcode and Rust are only needed to build from source.
 4. To check the connection without using provider quota, open a saved session. Choose **Help → Open ExUI in Browser** and compare its history. On a fresh installation, you can open **Options** and inspect the permissions without sending a prompt.
 
-The app version is **0.1.1 (build 3)**. Its bundled Rust service reports **0.5.6**. See [updating the Mac app](../docs/UPDATES.md#exui-native) for replacement and rollback.
+This DMG contains **ExUI Native 0.1.2 (build 5)** with the [new conversation view](#reading-code-and-tool-activity) and the **0.5.6** Rust service. See [updating the Mac app](../docs/UPDATES.md#exui-native) for replacement and rollback.
 
 ## First session and shortcuts
 
@@ -47,6 +47,17 @@ On the Mac, open **Options** in the composer (or click the current model or mode
 
 The composer distinguishes a choice for the next launch from an active session. Folder trust remains separate. A new branch needs its own confirmation. For a comparison, choose the number of sessions first. Changing that count, changing folders or leaving the draft clears the pending choice. Starting a new session never copies Full access from the previous one. A stopped process needs a fresh choice to resume with Full access.
 
+### Reading code and tool activity
+
+[See the same chat before and after](Verification.md#native-chat-in-012).
+
+- **Check progress.** Click an activity summary between messages. Each command, search or edit opens with its own result. Failures stay visible when the group is closed. For groups over 12 actions, **Only show failures** filters the list when a failure exists.
+- **Answer a request.** A raised hand means the session is waiting for you. Choose **Review request** to respond. You can still queue another message or stop the turn.
+- **Read code.** Use **Wrap** to switch between wrapping and horizontal scrolling. Drag across lines to select text. **Copy** copies the whole block without line numbers, even when some lines are folded. The expand icon opens a larger viewer. Press **⌘F** there to find text.
+- **Review edits.** Open an edit for its before and after snippets. Choose **Show full input** for the original arguments. The **Changes** window uses the same snippets for successful edits.
+- **Inspect long results.** When the server supplies a partial result, **Copy preview** copies only that portion. Choose **Load full output** to request the saved record, then **Open full text** to read a large result separately.
+- **Keep your place.** Scroll up to pause following. Use the down arrow to return to the latest reply. The app respects the Mac’s Reduce Motion setting for custom animations.
+
 ### Working alongside the browser
 
 For a first check without sending a message, open an existing session in both windows and compare its title and saved history. **Changes** lists completed edits reported by that chat. **Session details** shows the project and Git status. Closing the native window leaves running turns available in the browser. Save any unsent text before quitting.
@@ -60,7 +71,7 @@ If another client changes permissions, review the current mode in **Options** be
 Use a full Xcode installation with the macOS 26 SDK or newer selected, the Apple silicon Rust toolchain, Git, Node 22+ and pnpm 9.15+. The repository expects Rust 1.92+. No paid provider account is needed to build. For the published preview, start in a fresh directory. Skip the first two commands if you already have a checkout.
 
 ```sh
-git clone --branch native-v0.1.1 --depth 1 https://github.com/MohaMehrzad/ExUI.git
+git clone --branch native-v0.1.2 --depth 1 https://github.com/MohaMehrzad/ExUI.git
 cd ExUI
 macos/Scripts/build.sh
 open "target/native-app/ExUI Native.app"
@@ -80,7 +91,7 @@ From a clean checkout, run `macos/Scripts/package-dmg.sh`. It rebuilds the web e
 
 ## Scope and limitations
 
-The first native build covers the home view, sessions, sidebar, search, board, archive, streamed chat, Markdown and code, images, file mentions, questions, approvals, team reports and feedback, project memory, branches, comparisons, rewind, exports, usage and appearance. See [the captured windows](Verification.md#rendered-interface).
+The native preview covers the home view, sessions, sidebar, search, board, archive, streamed chat, Markdown and code, images, file mentions, questions, approvals, team reports and feedback, project memory, branches, comparisons, rewind, exports, usage and appearance. See [the captured windows](Verification.md#rendered-interface).
 
 The default surface uses system Liquid Glass. **Liquid** switches the custom surfaces to clear glass, **Frosted** uses regular material and **Solid** uses an opaque background. Increased contrast or reduced transparency overrides custom glass. The window supports a compact layout and a collapsible sidebar. Native menus, alerts, sheet sizes and traffic lights differ from the web client.
 

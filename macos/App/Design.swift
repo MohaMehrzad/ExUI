@@ -52,6 +52,12 @@ enum Brand {
         return Image(nsImage: icon).renderingMode(.original)
     }
     static let muted = Color.primary.opacity(0.72)
+    static let warning = Color(
+        nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(srgbRed: 1, green: 0.70, blue: 0.34, alpha: 1)
+                : NSColor(srgbRed: 0.64, green: 0.28, blue: 0.01, alpha: 1)
+        })
     static let accent = Color(red: 0.09, green: 0.38, blue: 0.82)
     static let gauge = Color(red: 0.15, green: 0.44, blue: 0.86)
     static let weekly = Color(red: 0.08, green: 0.53, blue: 0.47)
@@ -146,13 +152,21 @@ struct ActionStyle: ButtonStyle {
         let configuration: ButtonStyleConfiguration
         let selected: Bool
         @State private var hover = false
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.colorSchemeContrast) private var contrast
         var body: some View {
             configuration.label.contentShape(Rectangle())
-                .background(
-                    .primary.opacity(configuration.isPressed ? 0.13 : (hover || selected ? 0.07 : 0)),
-                    in: RoundedRectangle(cornerRadius: 13)
-                )
-                .onHover { hover = $0 }
+                .background {
+                    let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    shape.fill(Color.accentColor.opacity(selected ? 0.17 : 0))
+                        .overlay(shape.fill(.primary.opacity(configuration.isPressed ? 0.12 : hover ? 0.06 : 0)))
+                        .overlay(shape.strokeBorder(.tint.opacity(selected && contrast == .increased ? 0.85 : 0)))
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: configuration.isPressed)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: selected)
+                        .allowsHitTesting(false)
+                }
+                .onHover { if hover != $0 { hover = $0 } }
         }
     }
 }

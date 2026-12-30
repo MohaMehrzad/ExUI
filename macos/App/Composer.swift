@@ -83,6 +83,7 @@ struct HomeView: View {
 struct Composer: View {
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focused: Bool
     @State private var showOptions: SettingsReview?
     @State private var showTeam: SettingsReview?
@@ -104,7 +105,7 @@ struct Composer: View {
             }
             if let accessNotice {
                 Label(accessNotice, systemImage: "exclamationmark.shield")
-                    .font(Brand.font(13, .medium)).foregroundStyle(.orange)
+                    .font(Brand.font(13, .medium)).foregroundStyle(Brand.warning)
                     .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 10)
             }
             if let team = store.draft.team, team.directChat != true {
@@ -215,14 +216,20 @@ struct Composer: View {
                     ZStack {
                         let ready = store.canSend && !loadingImages
                         Circle().fill(
-                            ready ? (scheme == .dark ? Color.white : Color.black) : Color.primary.opacity(0.10))
+                            ready ? (scheme == .dark ? Color.white : Color.black) : Color.primary.opacity(0.10)
+                        )
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: ready)
                         if store.submitting {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: store.conversation?.busy == true ? "text.append" : "arrow.up")
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(
-                                    ready ? (scheme == .dark ? Color.black : Color.white) : Brand.muted)
+                                    ready ? (scheme == .dark ? Color.black : Color.white) : Brand.muted
+                                )
+                                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                                .animation(
+                                    reduceMotion ? nil : .smooth(duration: 0.18), value: store.conversation?.busy)
                         }
                     }
                     .frame(width: 38, height: 38)
@@ -235,7 +242,11 @@ struct Composer: View {
             }
         }
         .padding(12).floating(home ? 30 : 24)
-        .overlay(RoundedRectangle(cornerRadius: home ? 30 : 24).strokeBorder(.tint.opacity(focused ? 0.5 : 0)))
+        .overlay {
+            RoundedRectangle(cornerRadius: home ? 30 : 24).strokeBorder(.tint.opacity(focused ? 0.5 : 0))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: focused)
+                .allowsHitTesting(false)
+        }
         .disabled(store.submitting)
         .sheet(item: $showOptions) { OptionsView(review: $0) }
         .sheet(item: $showTeam) { AgentTeamEditor(review: $0) }

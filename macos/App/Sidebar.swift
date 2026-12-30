@@ -2,6 +2,7 @@ import SwiftUI
 
 struct Sidebar: View {
     @Environment(WorkspaceStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var collapsed: Set<String> = []
     @State private var expanded: Set<String> = []
     @State private var pendingArchive: Session?
@@ -34,7 +35,7 @@ struct Sidebar: View {
                 Text("Sessions").font(Brand.font(12, .semibold)).foregroundStyle(Brand.muted)
                 Spacer()
                 if store.listing { ProgressView().controlSize(.small) }
-            }.padding(.horizontal, 12).padding(.top, 22).padding(.bottom, 8)
+            }.frame(height: 18).padding(.horizontal, 12).padding(.top, 22).padding(.bottom, 8)
             ScrollView {
                 LazyVStack(spacing: 4) {
                     let active = store.sessions.filter(\.active).sorted {
@@ -43,7 +44,9 @@ struct Sidebar: View {
                     if !active.isEmpty {
                         Text("Active").font(Brand.font(12, .medium)).foregroundStyle(Brand.muted)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12)
-                        ForEach(active) { session in row(session, active: true) }
+                        ForEach(active) { session in
+                            row(session, active: true).id("active-\(session.id)")
+                        }
                     }
                     ForEach(SessionGroup.grouped(store.sessions, in: store.folders)) { group in
                         folder(group)
@@ -112,29 +115,45 @@ struct Sidebar: View {
             .accessibilityLabel(name).accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
-    @ViewBuilder private func folder(_ group: SessionGroup) -> some View {
+    private func folder(_ group: SessionGroup) -> some View {
         let closed = collapsed.contains(group.id)
-        Button {
-            if closed { collapsed.remove(group.id) } else { collapsed.insert(group.id) }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: closed ? "chevron.right" : "chevron.down").font(.system(size: 10))
-                Image(systemName: "folder")
-                Text(group.name).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-            }.padding(.horizontal, 10).frame(minHeight: 32)
-        }.buttonStyle(ActionStyle()).font(Brand.font(13, .medium)).help(group.id)
-            .accessibilityValue(closed ? "Collapsed" : "Expanded")
-        if !closed {
-            let more = expanded.contains(group.id)
-            ForEach(group.sessions.prefix(more ? group.sessions.count : 4)) { row($0, active: false) }
-            if group.sessions.count > 4 {
-                Button(more ? "Show fewer" : "Show \(group.sessions.count - 4) more") {
-                    if more { expanded.remove(group.id) } else { expanded.insert(group.id) }
-                }.buttonStyle(.link).font(Brand.font(12)).frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 28).padding(.vertical, 4)
+        return VStack(spacing: 4) {
+            Button {
+                revealInPlace(reduceMotion: reduceMotion) {
+                    if closed { collapsed.remove(group.id) } else { collapsed.insert(group.id) }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
+                        .rotationEffect(.degrees(closed ? 0 : 90))
+                    Image(systemName: "folder")
+                    Text(group.name).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }.padding(.horizontal, 10).frame(minHeight: 32)
+            }.buttonStyle(ActionStyle()).font(Brand.font(13, .semibold)).help(group.id)
+                .accessibilityLabel(group.name)
+                .accessibilityValue(closed ? "Collapsed" : "Expanded")
+            if !closed {
+                let more = expanded.contains(group.id)
+                LazyVStack(spacing: 4) {
+                    ForEach(group.sessions.prefix(more ? group.sessions.count : 4)) { row($0, active: false) }
+                }
+                .clipped()
+                if group.sessions.count > 4 {
+                    let label = more ? "Show fewer" : "Show \(group.sessions.count - 4) more"
+                    Button(label) {
+                        revealInPlace(reduceMotion: reduceMotion) {
+                            if more { expanded.remove(group.id) } else { expanded.insert(group.id) }
+                        }
+                    }.buttonStyle(.link).contentTransition(.identity)
+                        .font(Brand.font(12)).frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 28).padding(.vertical, 4)
+                        .accessibilityLabel("\(label) in \(group.name)")
+                        .accessibilityIdentifier("folderSessionLimit")
+                }
             }
         }
+        .clipped()
     }
 
     private func row(_ item: Session, active: Bool) -> some View {
@@ -152,10 +171,13 @@ struct Sidebar: View {
                     )
                     .font(.system(size: 12)).foregroundStyle(active ? Color.accentColor : .secondary)
                 }
-                Text(item.name).lineLimit(1).truncationMode(.tail)
+                Text(item.name).font(Brand.font(13, store.route.id == item.id ? .medium : .regular))
+                    .lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
                 if let date = item.updated {
-                    Text(date, style: .relative).font(.caption2).foregroundStyle(Brand.muted).lineLimit(1)
+                    Text(.currentDate, format: .offset(to: date, maxFieldCount: 1, sign: .never))
+                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(Brand.muted)
+                        .lineLimit(1).fixedSize().help(date.formatted())
                 }
             }.padding(.leading, active ? 12 : 26).padding(.trailing, 8).frame(minHeight: 32)
         }.buttonStyle(ActionStyle(selected: store.route.id == item.id)).font(Brand.font(13))

@@ -215,6 +215,7 @@ struct ComparisonView: View {
 }
 
 private struct AttemptCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(WorkspaceStore.self) private var store
     let group: AttemptGroup
     let attempt: Attempt
@@ -275,14 +276,14 @@ private struct AttemptCard: View {
                     expanded ? "Hide the diff" : "Show the diff",
                     systemImage: expanded ? "chevron.down" : "chevron.right"
                 ) {
-                    expanded.toggle()
+                    revealInPlace(reduceMotion: reduceMotion) { expanded.toggle() }
                 }.buttonStyle(.borderless).accessibilityIdentifier("showDiff\(attempt.n)")
                 if expanded {
                     if let problem {
                         Text(problem).foregroundStyle(.red)
                         Button("Retry preview") { retry += 1 }.disabled(!store.online)
                     } else if matches, let patch {
-                        PatchView(diff: patch.diff)
+                        CodeBlock(text: patch.diff, language: "diff", title: "Patch", previewLines: 15)
                     } else {
                         ProgressView("Loading diff…")
                     }
@@ -323,32 +324,5 @@ private struct AttemptCard: View {
             Text("+\(plus)").foregroundStyle(Brand.weekly)
             Text("−\(minus)").foregroundStyle(.red)
         }.font(.custom("GeistMono-Regular", size: 12))
-    }
-}
-
-private struct PatchView: View {
-    @AppStorage("codeSize") private var codeSize = 13
-    let diff: String
-
-    var body: some View {
-        let lines = diff.split(separator: "\n", omittingEmptySubsequences: false)
-        ScrollView([.vertical, .horizontal]) {
-            LazyVStack(alignment: .leading, spacing: 4) {
-                ForEach(lines.indices, id: \.self) { i in
-                    let line = lines[i]
-                    Text(verbatim: String(line)).foregroundStyle(color(line)).fixedSize().textSelection(.enabled)
-                }
-            }.font(.custom("GeistMono-Regular", size: CGFloat(codeSize))).padding(10)
-        }.frame(height: min(340, max(75, CGFloat(lines.count) * CGFloat(codeSize + 9) + 20)))
-            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private func color(_ line: Substring) -> Color {
-        switch line.first {
-        case "+": Brand.weekly
-        case "-": .red
-        case "@": Brand.gauge
-        default: .primary
-        }
     }
 }

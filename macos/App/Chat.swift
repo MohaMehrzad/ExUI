@@ -1,14 +1,29 @@
 import SwiftUI
 
+private struct TranscriptPosition: Equatable {
+    let atBottom: Bool
+    let nearby: Bool
+
+    init(distance: CGFloat = 0, height: CGFloat = 0) {
+        atBottom = distance <= 22
+        nearby = distance <= height * 2
+    }
+}
+
 struct ChatView: View {
     @Environment(WorkspaceStore.self) private var store
     @AppStorage("compact") private var compact = false
     @AppStorage("codeWidth") private var width = CodeWidth.wider
-    @State private var follow = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var position = TranscriptPosition()
+    @State private var scrolling = false
+    @State private var earlierBoundary: [Transcript.ID] = []
     @State private var request: Pending?
     @State private var details = false
     @State private var showingChanges = false
     @State private var teamReport: TeamReview?
+    @State private var reading = ReplyReading()
 
     var body: some View {
         if let conversation = store.conversation {
@@ -26,11 +41,7 @@ struct ChatView: View {
                     Text(store.session?.name ?? conversation.title ?? "New session")
                         .font(Brand.font(15, .semibold)).lineLimit(1)
                     if conversation.live {
-                        Label(
-                            store.online ? (store.session?.stateLabel ?? "Live") : store.connection.label,
-                            systemImage: store.online ? "circle.fill" : "wifi.slash"
-                        )
-                        .font(Brand.font(11)).foregroundStyle(.secondary)
+                        SessionStatus(chat: conversation)
                     }
                     Spacer()
                     if let path = store.folder {
@@ -52,10 +63,14 @@ struct ChatView: View {
                         .enabled)
                 }
                 transcript(conversation)
+                    .environment(reading)
+                    .onChange(of: conversation.streamRevision) {
+                        reading.finish(message: conversation.committedStreamID)
+                    }
                 if let live = conversation.team.map(TeamReview.init),
                     !live.finished || !conversation.rows.contains(where: { $0.review?.sameRun(as: live) == true })
                 {
-                    reportButton(conversation.latest(live))
+                    TeamReportButton(review: conversation.latest(live), teamReport: $teamReport)
                 }
                 if let input = conversation.pending.first {
                     HStack {
@@ -94,24 +109,6 @@ struct ChatView: View {
                 }
             }
         }
-    }
-
-    private func reportButton(_ review: TeamReview) -> some View {
-        Button {
-            teamReport = review
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: review.warnings.isEmpty ? "person.3" : "exclamationmark.triangle")
-                    .foregroundStyle(review.warnings.isEmpty ? Color.accentColor : .orange)
-                Text(review.lead).fontWeight(.semibold).lineLimit(1)
-                Text(review.phase).foregroundStyle(.secondary)
-                Spacer()
-                if !review.assignments.isEmpty { Text(review.progress).lineLimit(1) }
-                Image(systemName: "chevron.right")
-            }.font(Brand.font(13)).padding(10)
-        }
-        .buttonStyle(ActionStyle()).frame(maxWidth: Brand.composerWidth)
-        .accessibilityLabel("Team report, \(review.lead)").accessibilityValue(review.phase)
     }
 
     @ViewBuilder private func queuedMessages(_ conversation: Conversation) -> some View {
@@ -165,7 +162,7 @@ struct ChatView: View {
     private func transcript(_ conversation: Conversation) -> some View {
         ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: compact ? 10 : 22) {
+                VStack(alignment: .leading, spacing: compact ? 8 : 15) {
                     if let parent = store.parentSession {
                         HStack {
                             Label("Branched conversation", systemImage: "arrow.triangle.branch")
@@ -175,25 +172,38 @@ struct ChatView: View {
                     }
                     if conversation.cursor != nil {
                         Button("Load earlier messages") {
-                            follow = false
+                            reading.following = false
+                            earlierBoundary = Transcript(conversation.rows).entries.prefix(2).map(\.id)
                             store.loadHistory(older: true)
                         }
                         .disabled(store.historyLoading).frame(maxWidth: .infinity)
                     }
-                    ForEach(conversation.rows) { row in
-                        ChatRow(row: row)
-                        if let report = row.review, !report.direct || !report.warnings.isEmpty {
-                            reportButton(report).messageColumn()
-                        }
-                    }
+                    TranscriptRows(
+                        rows: conversation.rows, activity: conversation.activity, teamReport: $teamReport
+                    )
+                    .equatable()
                     if !conversation.stream.isEmpty {
-                        Text(conversation.stream).font(Brand.font(15)).lineSpacing(4).textSelection(.enabled)
-                            .messageColumn()
-                    } else if conversation.busy && conversation.pending.isEmpty {
-                        HStack(spacing: 9) {
-                            ProgressView().controlSize(.small)
-                            Text("Working…").font(Brand.font(13)).foregroundStyle(.secondary)
-                        }.messageColumn()
+                        StreamingReply(source: conversation.stream)
+                            .id(conversation.streamRevision)
+                            .onGeometryChange(for: CGFloat.self) {
+                                $0.size.height
+                            } action: { height in
+                                if height > 0 && reading.following && !scrolling {
+                                    reader.scrollTo("bottom", anchor: .bottom)
+                                }
+                            }
+                    } else if conversation.activity == .working {
+                        HStack(spacing: 8) {
+                            Image(systemName: "ellipsis")
+                                .symbolEffect(
+                                    .variableColor.iterative,
+                                    isActive: !reduceMotion && scenePhase == .active && position.atBottom
+                                )
+                                .font(.system(size: 18, weight: .semibold)).accessibilityHidden(true)
+                            Text(conversation.state == "stopping" ? "Stopping…" : "Working…")
+                                .font(Brand.font(13, .medium))
+                        }
+                        .foregroundStyle(Brand.muted).frame(height: 24).messageColumn()
                     } else if conversation.rows.isEmpty && !conversation.loaded {
                         if store.historyLoading {
                             ProgressView("Loading conversation…")
@@ -214,23 +224,54 @@ struct ChatView: View {
             .accessibilityLabel("Conversation")
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.top, for: .alignment)
-            .onScrollPhaseChange { _, phase, context in
-                if phase == .idle || phase == .interacting {
-                    let geometry = context.geometry
-                    follow = geometry.visibleRect.maxY >= geometry.contentSize.height - 65
+            .onChange(of: conversation.loaded, initial: true) { _, loaded in
+                if loaded && reading.following { reader.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onChange(of: conversation.rows.last?.id) {
+                if reading.following && !scrolling { reader.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onChange(of: store.historyLoading) { _, loading in
+                guard !loading, let first = earlierBoundary.first else { return }
+                defer { earlierBoundary = [] }
+                guard !reading.following, first.message != conversation.rows.first?.id else { return }
+                // A prepended call may absorb a previously unmatched result.
+                // Prefer the original row, then its group, then its neighbor.
+                let entries = Transcript(conversation.rows).entries
+                for id in earlierBoundary {
+                    if let entry = entries.first(where: { $0.id == id || $0.steps.contains { $0.id == id } }) {
+                        reader.scrollTo(entry.id, anchor: UnitPoint(x: 0.5, y: 0.12))
+                        break
+                    }
                 }
             }
-            .onChange(of: conversation.rows.last?.id) { if follow { reader.scrollTo("bottom") } }
-            .onChange(of: conversation.stream.count) { if follow { reader.scrollTo("bottom") } }
+            .onScrollGeometryChange(for: TranscriptPosition.self) { geometry in
+                TranscriptPosition(
+                    distance: geometry.contentSize.height - geometry.visibleRect.maxY,
+                    height: geometry.containerSize.height)
+            } action: { _, location in
+                position = location
+                reading.atBottom = location.atBottom
+                if scrolling || location.atBottom { reading.following = location.atBottom }
+            }
+            .onScrollPhaseChange { old, phase, context in
+                scrolling = phase == .interacting || phase == .decelerating
+                if scrolling || (phase == .idle && (old == .interacting || old == .decelerating)) {
+                    let geometry = context.geometry
+                    reading.following = geometry.visibleRect.maxY >= geometry.contentSize.height - 22
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
-                if !follow {
+                if !position.atBottom {
                     Button {
-                        follow = true
-                        reader.scrollTo("bottom")
+                        reading.following = true
+                        // Don't race through a long conversation to get to the end.
+                        withAnimation(reduceMotion || !position.nearby ? nil : .smooth(duration: 0.26)) {
+                            reader.scrollTo("bottom", anchor: .bottom)
+                        }
                     } label: {
                         Image(systemName: "arrow.down").frame(width: 25, height: 25)
                     }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("Jump to latest message")
-                        .padding()
+                        .padding().transition(.opacity)
                 }
             }
         }
@@ -261,9 +302,101 @@ extension View {
     }
 }
 
+private struct TeamReportButton: View {
+    let review: TeamReview
+    @Binding var teamReport: TeamReview?
+    var body: some View {
+        Button {
+            teamReport = review
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: review.warnings.isEmpty ? "person.3" : "exclamationmark.triangle")
+                    .foregroundStyle(review.warnings.isEmpty ? Color.accentColor : .orange)
+                Text(review.lead).fontWeight(.semibold).lineLimit(1)
+                Text(review.phase).foregroundStyle(.secondary)
+                Spacer()
+                if !review.assignments.isEmpty { Text(review.progress).lineLimit(1) }
+                Image(systemName: "chevron.right")
+            }.font(Brand.font(13)).padding(10)
+        }
+        .buttonStyle(ActionStyle()).frame(maxWidth: Brand.composerWidth)
+        .accessibilityLabel("Team report, \(review.lead)").accessibilityValue(review.phase)
+    }
+}
+
+private struct SessionStatus: View {
+    @Environment(WorkspaceStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let chat: Conversation
+
+    var body: some View {
+        let online = store.online
+        let needsInput = chat.activity == .needsInput
+        let label =
+            online ? (needsInput ? "Needs you" : store.session?.stateLabel ?? "Live") : store.connection.label
+        HStack(spacing: 6) {
+            Image(systemName: online ? (needsInput ? "hand.raised.fill" : "circle.fill") : "wifi.slash")
+                .font(.system(size: needsInput || !online ? 11 : 7))
+                .foregroundStyle(needsInput ? Color.orange : chat.busy && online ? Color.accentColor : Brand.muted)
+            Text(label).font(Brand.font(12, .medium)).foregroundStyle(Brand.muted).lineLimit(1)
+                .contentTransition(.opacity)
+        }.animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: label)
+            .accessibilityElement(children: .combine)
+    }
+}
+
+/// Array equality short-circuits on shared storage during text deltas.
+/// Only regroup when saved rows or the activity state actually change.
+private struct TranscriptRows: View, Equatable {
+    let rows: [Message]
+    let activity: Conversation.Activity
+    @AppStorage("compact") private var compact = false
+    @Binding var teamReport: TeamReview?
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.activity == rhs.activity && lhs.rows == rhs.rows
+    }
+
+    var body: some View {
+        let lines = Transcript(rows).entries
+        // Keep the active tail measured, including its AppKit code views. Older pages
+        // load lazily, in batches so appending one row doesn't move this boundary each time.
+        let older = max(0, lines.count - 24) / 24 * 24
+        if older > 0 {
+            LazyVStack(alignment: .leading, spacing: compact ? 8 : 15) {
+                ForEach(lines.prefix(older)) { line in
+                    TranscriptEntry(line: line, compact: compact, activity: .idle, teamReport: $teamReport)
+                }
+            }
+        }
+        ForEach(lines.dropFirst(older)) { line in
+            TranscriptEntry(
+                line: line, compact: compact, activity: line.id == lines.last?.id ? activity : .idle,
+                teamReport: $teamReport)
+        }
+    }
+}
+
+private struct TranscriptEntry: View {
+    let line: Transcript.Entry
+    let compact: Bool
+    let activity: Conversation.Activity
+    @Binding var teamReport: TeamReview?
+
+    var body: some View {
+        if let row = line.message {
+            ChatRow(row: row, identity: line.id).padding(.vertical, compact ? 1 : (row.role == .user ? 10 : 6))
+        } else if let report = line.report {
+            TeamReportButton(review: report, teamReport: $teamReport).messageColumn()
+        } else {
+            ActivityGroup(steps: line.steps, activity: activity).messageColumn()
+        }
+    }
+}
+
 struct ChatRow: View {
     let row: Message
-    @AppStorage("codeSize") private var codeSize = 13
+    let identity: Transcript.ID
     var body: some View {
         Group {
             switch row.role {
@@ -278,19 +411,16 @@ struct ChatRow: View {
                     if !row.text.isEmpty {
                         Text(row.text).font(Brand.font(15)).lineSpacing(4).textSelection(.enabled)
                     }
-                }.padding(.horizontal, 17).padding(.vertical, 13).card(18)
+                }.padding(.horizontal, 17).padding(.vertical, 13)
+                    .background(Color.accentColor.opacity(0.10), in: .rect(cornerRadius: 18))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18).strokeBorder(.tint.opacity(0.12)).allowsHitTesting(
+                            false)
+                    )
                     .padding(.leading, 40).frame(maxWidth: .infinity, alignment: .trailing).messageColumn()
             case .assistant:
-                ReplyView(source: row.visibleText).equatable()
-            case .tool:
-                DisclosureGroup {
-                    Text(row.text).font(.custom("GeistMono-Regular", size: CGFloat(codeSize)))
-                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
-                } label: {
-                    Label(row.heading ?? "Tool", systemImage: row.failed ? "exclamationmark.triangle" : "terminal")
-                        .font(Brand.font(13, .medium))
-                }.padding(12).card(14)
-            case .note:
+                ReplyView(source: row.visibleText, message: identity).equatable()
+            case .tool, .note:
                 Text(row.text).foregroundStyle(.secondary).font(Brand.font(13)).textSelection(.enabled)
                     .messageColumn()
             }

@@ -101,7 +101,16 @@ enum ReplyBlock: Equatable, Sendable {
     }
 
     private static func clean(_ value: AttributedString) -> AttributedString {
-        var text = value
+        // Foundation turns soft Markdown breaks into spaces. Keep written lines
+        // distinct, including lists of paths and streaming terminal-like replies.
+        var text = AttributedString()
+        var start = value.startIndex
+        for (intent, range) in value.runs[\.inlinePresentationIntent] where intent?.contains(.softBreak) == true {
+            text.append(value[start..<range.lowerBound])
+            text.append(AttributedString("\n"))
+            start = range.upperBound
+        }
+        if start == value.startIndex { text = value } else { text.append(value[start...]) }
         text.presentationIntent = nil
         text.imageURL = nil
         for run in text.runs {

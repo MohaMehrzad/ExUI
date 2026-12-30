@@ -1,6 +1,7 @@
 """Run a command against a disposable Rust server, with no access to real provider homes."""
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,9 @@ ui_queue = "-only-testing:ExUIFlow/NativeFlow/testCompactQueue" in command
 ui_memory = "-only-testing:ExUIFlow/NativeFlow/testProjectMemory" in command
 ui_team = ui_memory or "-only-testing:ExUIFlow/NativeFlow/testTeamReport" in command
 ui_rewind = "-only-testing:ExUIFlow/NativeFlow/testFileRewind" in command
+ui_transcript = "-only-testing:ExUIFlow/NativeFlow/testTranscript" in command
+ui_history = "-only-testing:ExUIFlow/NativeFlow/testLongHistory" in command
+ui_live = "-only-testing:ExUIFlow/NativeFlow/testLiveTranscript" in command
 standalone = standalone or ui_team or ui_rewind
 bin_dir = root / "target/native-rust/aarch64-apple-darwin/release"
 server, fixture = bin_dir / "exui", bin_dir / "fake-claude"
@@ -41,6 +45,13 @@ with tempfile.TemporaryDirectory(prefix="exui-mac-", dir="/private/tmp") as tmp:
                EXUI_DATA_DIR=str(home / "data"), EXUI_LOG_DIR=str(home / "logs"),
                CODEX_HOME=str(home / "codex"), EXUI_CODEX_BIN=str(fixture),
                EXUI_AGY_BIN="", FAKE_CLAUDE_CHUNK_MS="24")
+    if ui_live:
+        # The service filters its child environment. Configure only this disposable provider.
+        paced = home / "fake-claude"
+        paced.write_text(f'#!/bin/sh\nexport FAKE_CLAUDE_CHUNK_MS=2100\nexec {shlex.quote(str(fixture))} "$@"\n',
+                         encoding="utf-8")
+        paced.chmod(0o700)
+        env["EXUI_CODEX_BIN"] = str(paced)
     if standalone or command[0] == "xcodebuild":
         agy = home / "agy-fixture"
         node = shutil.which("node")
@@ -66,6 +77,10 @@ with tempfile.TemporaryDirectory(prefix="exui-mac-", dir="/private/tmp") as tmp:
                      ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
                       "commit", "--no-gpg-sign", "-qm", "Fixture baseline"]):
             subprocess.run(["/usr/bin/git", *args], cwd=project, env=env, check=True, timeout=10)
+    if ui_transcript or ui_history:
+        from transcript_fixture import seed_transcript
+        seed_transcript(home, history=ui_history)
+
     def cli(*args):
         return subprocess.run([server, *args], cwd=home, env=env, capture_output=True, timeout=5)
 

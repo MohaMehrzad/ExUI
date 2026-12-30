@@ -1,8 +1,8 @@
 # ExUI local release verification
 
-## ExUI Native 0.1.1
+## ExUI Native 0.1.2
 
-See the [native verification record](../macos/Verification.md) for the Apple silicon build, comparison screenshots, disposable service tests, permission checks and test limits. The [disk image instructions](../macos/README.md#install-the-dmg) cover the separate native download.
+See the [native verification record](../macos/Verification.md#native-chat-in-012) for the Apple silicon build, comparison screenshots, disposable service tests, permission checks and test limits. The [disk image instructions](../macos/README.md#install-the-dmg) cover the separate native download.
 
 ## 0.5.5 Liquid Glass
 

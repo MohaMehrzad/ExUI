@@ -21,6 +21,26 @@ struct SessionChanges: Sendable {
         let tool: String
         let before: String?
         let after: String
+
+        /// Both the activity disclosure and Changes read the provider's exact snippets.
+        static func snippets(tool: String, input: JSON, lastWrite: String? = nil) -> [Self] {
+            switch tool {
+            case "Write":
+                guard let after = input["content"].text else { return [] }
+                return [Self(tool: tool, before: lastWrite, after: after)]
+            case "Edit", "MultiEdit":
+                return (tool == "Edit" ? [input] : input["edits"].items).compactMap { part in
+                    guard let before = part["old_string"].text, let after = part["new_string"].text else {
+                        return nil
+                    }
+                    return Self(tool: tool, before: before, after: after)
+                }
+            case "NotebookEdit":
+                guard let after = input["new_source"].text else { return [] }
+                return [Self(tool: tool, before: nil, after: after)]
+            default: return []
+            }
+        }
     }
 
     struct File: Identifiable, Sendable {
@@ -74,26 +94,9 @@ struct SessionChanges: Sendable {
                 guard let path = input["file_path"].text ?? input["notebook_path"].text, !path.isEmpty else {
                     continue
                 }
-                var edits = [Edit]()
-                switch tool {
-                case "Write":
-                    if let after = input["content"].text {
-                        edits.append(Edit(tool: tool, before: writes[path], after: after))
-                        writes[path] = after
-                    }
-                case "Edit", "MultiEdit":
-                    for part in tool == "Edit" ? [input] : input["edits"].items {
-                        if let before = part["old_string"].text, let after = part["new_string"].text {
-                            edits.append(Edit(tool: tool, before: before, after: after))
-                        }
-                    }
-                    writes[path] = nil
-                case "NotebookEdit":
-                    if let after = input["new_source"].text {
-                        edits.append(Edit(tool: tool, before: nil, after: after))
-                    }
-                default: continue
-                }
+                let edits = Edit.snippets(tool: tool, input: input, lastWrite: writes[path])
+                if tool == "Write", let after = edits.first?.after { writes[path] = after }
+                if tool == "Edit" || tool == "MultiEdit" { writes[path] = nil }
                 guard !edits.isEmpty else { continue }
                 if let index = indices[path] {
                     files[index].edits.append(contentsOf: edits)

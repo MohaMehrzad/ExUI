@@ -2,6 +2,12 @@
 
 All notable changes to ExUI are documented in this file.
 
+## [ExUI Native 0.1.2](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.2) — 2026-12-30
+
+- [Review tool activity](macos/README.md#reading-code-and-tool-activity) in compact groups between replies. Open an action to see its input, result and exit status. Long groups can show just the failures.
+- Select, wrap, search and copy code in the Mac window. Replies, file edits and Git patches share the same code view. Large logs start with a bounded preview.
+- Scroll back during a reply or open a detail to read at your own pace. Loading older messages keeps the previous page boundary in view. Folder choices survive hiding the sidebar.
+
 ## [ExUI Native 0.1.1](https://github.com/MohaMehrzad/ExUI/releases/tag/native-v0.1.1) — 2026-12-29
 
 - First public SwiftUI preview for Apple silicon Macs running macOS 26 or later. [Install the DMG](macos/README.md#install-the-dmg) alongside the browser launcher. The app is ad hoc signed and has no Apple notarization.

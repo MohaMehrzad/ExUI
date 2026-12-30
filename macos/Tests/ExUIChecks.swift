@@ -245,6 +245,140 @@ final class ExUIChecks: XCTestCase {
         XCTAssertEqual(conversation.ingest(try event(seq: 1, epoch: 5), generation: 8), .applied)
     }
 
+    func testActivityPausesForEitherRequestFrameWithoutDisablingQueue() throws {
+        var chat = Conversation(id: "a")
+        XCTAssertEqual(chat.activity, .idle)
+        chat.snapshot(try snapshot())
+        XCTAssertEqual(chat.activity, .working)
+        func apply(_ seq: Int, _ event: String) throws {
+            let frame: Frame = try decode(
+                """
+                {"type":"event","sessionId":"a","subscriptionId":8,"epoch":4,"seq":\(seq),"event":\(event)}
+                """)
+            XCTAssertEqual(chat.ingest(frame, generation: 8), .applied)
+            XCTAssertTrue(chat.busy)
+        }
+        let request = #"{"id":"q","kind":"question","toolName":"AskUserQuestion","input":{}}"#
+        try apply(4, #"{"type":"input_requested","input":\#(request)}"#)
+        XCTAssertEqual(chat.activity, .needsInput)
+        try apply(5, #"{"type":"state","state":"awaiting_input"}"#)
+        try apply(6, #"{"type":"input_resolved","id":"q"}"#)
+        XCTAssertTrue(chat.pending.isEmpty)
+        XCTAssertEqual(chat.activity, .needsInput)
+        try apply(7, #"{"type":"state","state":"running"}"#)
+        XCTAssertEqual(chat.activity, .working)
+        chat.stopped()
+        XCTAssertEqual(chat.activity, .idle)
+    }
+
+    func testStreamKeepsTheLastTextUntilCommitAndSkipsNonTextBlocks() throws {
+        var chat = Conversation(id: "a")
+        chat.snapshot(try snapshot())
+        func frame(_ seq: Int, _ event: String) throws -> Frame {
+            try decode(
+                """
+                {"type":"event","sessionId":"a","subscriptionId":8,"epoch":4,"seq":\(seq),
+                 "event":{"type":"cli","message":{"type":"stream_event","event":\(event)}}}
+                """)
+        }
+        let thinking = #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#
+        XCTAssertEqual(chat.ingest(try frame(4, thinking), generation: 8), .applied)
+        XCTAssertEqual(chat.ingest(try event(seq: 5), generation: 8), .applied)
+        XCTAssertEqual(chat.stream, "")
+        _ = chat.ingest(try frame(6, #"{"type":"message_start"}"#), generation: 8)
+        _ = chat.ingest(try event(seq: 7), generation: 8)
+        _ = chat.ingest(try frame(8, #"{"type":"message_stop"}"#), generation: 8)
+        XCTAssertEqual(chat.stream, "word")
+        let committed: Frame = try decode(
+            """
+            {"type":"event","sessionId":"a","subscriptionId":8,"epoch":4,"seq":9,"event":{"type":"cli",
+              "message":{"type":"assistant","uuid":"message","message":{"content":"word"}}}}
+            """)
+        _ = chat.ingest(committed, generation: 8)
+        XCTAssertEqual(chat.stream, "")
+        XCTAssertEqual(chat.rows.map(\.text), ["word"])
+        XCTAssertEqual(chat.committedStreamID, .init(message: "message", part: 0))
+    }
+
+    func testInterruptedSegmentsResumeOnlyTheSameVisibleMessage() throws {
+        var chat = Conversation(id: "a")
+        chat.snapshot(try snapshot())
+        var seq = 3
+        func emit(_ record: String, streaming: Bool = true) throws {
+            seq += 1
+            let message = streaming ? #"{"type":"stream_event","event":\#(record)}"# : record
+            let frame: Frame = try decode(
+                """
+                {"type":"event","sessionId":"a","subscriptionId":8,"epoch":4,"seq":\(seq),
+                 "event":{"type":"cli","message":\(message)}}
+                """)
+            XCTAssertEqual(chat.ingest(frame, generation: 8), .applied)
+        }
+        func segment(_ id: String, _ text: String, kind: String = "text") throws {
+            try emit(#"{"type":"message_start","message":{"id":"\#(id)"}}"#)
+            try emit(#"{"type":"content_block_start","index":0,"content_block":{"type":"\#(kind)"}}"#)
+            try emit(#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\#(text)"}}"#)
+            try emit(#"{"type":"message_stop"}"#)
+        }
+        try segment("msg_exui_a_17", "First ")
+        let revision = chat.streamRevision
+        try emit(
+            """
+            {"type":"assistant","uuid":"tool-1","message":{"content":[
+              {"type":"tool_use","name":"Read","id":"file","input":{"file_path":"Map.swift"}}]}}
+            """, streaming: false)
+        XCTAssertEqual(chat.stream, "First ")
+        XCTAssertNil(chat.committedStreamID)
+        try segment("msg_exui_a_17-thought", "invisible", kind: "thinking")
+        XCTAssertEqual(chat.stream, "First ")
+        try segment("msg_exui_a_17", "answer")
+        XCTAssertEqual(chat.streamRevision, revision)
+        XCTAssertEqual(chat.stream, "First answer")
+        try emit(
+            """
+            {"type":"assistant","uuid":"msg_exui_a_17","message":{"content":[
+              {"type":"thinking","thinking":"invisible"},{"type":"text","text":"First answer"}]}}
+            """, streaming: false)
+        XCTAssertTrue(chat.stream.isEmpty)
+        XCTAssertEqual(chat.committedStreamID, .init(message: "msg_exui_a_17", part: 0))
+        XCTAssertEqual(chat.streamRevision, revision + 1)
+        try segment("new-message", "Second")
+        try segment("unrelated", "Third")
+        XCTAssertEqual(chat.stream, "Third")
+        XCTAssertNil(chat.committedStreamID)
+        try emit(
+            """
+            {"type":"assistant","uuid":"mixed","message":{"content":[
+              {"type":"tool_use","name":"Read","id":"file2","input":{}},{"type":"text","text":"Third"}]}}
+            """, streaming: false)
+        XCTAssertTrue(chat.stream.isEmpty)
+        XCTAssertEqual(chat.committedStreamID, .init(message: "mixed", part: 1))
+    }
+
+    func testInterleavedPlanUpdateNeitherDropsTextNorRevealsOtherBlocks() throws {
+        for kind in ["text", "thinking", "tool_use"] {
+            var chat = Conversation(id: "a")
+            chat.snapshot(try snapshot())
+            let start: Frame = try decode(
+                """
+                {"type":"event","sessionId":"a","subscriptionId":8,"epoch":4,"seq":4,
+                 "event":{"type":"cli","message":{"type":"stream_event","event":{"type":"content_block_start",
+                   "index":0,"content_block":{"type":"\(kind)"}}}}}
+                """)
+            let update: Frame = try decode(
+                """
+                {"type":"event","sessionId":"a","subscriptionId":8,"epoch":4,"seq":6,
+                 "event":{"type":"cli","message":{"type":"assistant","uuid":"plan","message":{"content":[
+                  {"type":"tool_use","id":"tasks","name":"TodoWrite","input":{"todos":[]}}]}}}}
+                """)
+            for frame in [start, try event(seq: 5), update, try event(seq: 7)] {
+                XCTAssertEqual(chat.ingest(frame, generation: 8), .applied)
+            }
+            XCTAssertEqual(chat.stream, kind == "text" ? "wordword" : "")
+            XCTAssertEqual(chat.rows.first?.heading, "TodoWrite")
+        }
+    }
+
     func testRepeatedMessageTextIsNotIdentity() throws {
         let rows = """
             [{"type":"user","uuid":"1","message":{"content":"same"}},

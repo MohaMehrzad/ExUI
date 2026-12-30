@@ -3,17 +3,20 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p target/native-ui
 case "${1:-all}" in
-    all) flows=(testCompactQueue testTeamReport testFileRewind testProjectMemory testFullAccess testWorkspace) ;;
+    all) flows=(testCompactQueue testTeamReport testFileRewind testProjectMemory testFullAccess testTranscript testLiveTranscript testLongHistory testWorkspace) ;;
+    transcript) flows=(testTranscript) ;;
+    live) flows=(testLiveTranscript) ;;
+    history) flows=(testLongHistory) ;;
     permissions) flows=(testFullAccess) ;;
     team) flows=(testTeamReport) ;;
     rewind) flows=(testFileRewind) ;;
     memory) flows=(testProjectMemory) ;;
     queue) flows=(testCompactQueue) ;;
     workspace) flows=(testWorkspace) ;;
-    *) echo 'Usage: macos/Scripts/ui-test.sh [all|queue|team|rewind|memory|permissions|workspace]' >&2; exit 2 ;;
+    *) echo 'Usage: macos/Scripts/ui-test.sh [all|queue|team|rewind|memory|permissions|transcript|live|history|workspace]' >&2; exit 2 ;;
 esac
 macos/Scripts/build-backend.sh --tests
-if [[ "${1:-all}" != workspace && "${1:-all}" != permissions ]]; then
+if [[ "${1:-all}" =~ ^(all|queue|team|rewind|memory)$ ]]; then
     mkdir -p target/native-check
     swiftc -swift-version 6 -warnings-as-errors -target arm64-apple-macosx26.0 -module-cache-path "$PWD/target/native-cache" \
         macos/Core/*.swift macos/Checks/{UIFixture,RewindFixture}.swift -o target/native-check/ui-fixture

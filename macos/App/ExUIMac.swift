@@ -68,20 +68,32 @@ struct ExUIApp: App {
 }
 
 #if DEBUG
-    // XCUITest on a mixed-scale Mac can capture the wrong display. Test launches
-    // use a deterministic frame on the main display, independent of window restoration.
+    // Keep restored window positions out of test launches. Use a portrait screen
+    // for the narrow transcript check when one is connected.
     private struct TestWindowPlacement: NSViewRepresentable {
         final class Anchor: NSView {
             override func viewDidMoveToWindow() {
                 super.viewDidMoveToWindow()
-                guard let window, let screen = NSScreen.screens.first,
+                guard let window, let main = NSScreen.screens.first,
                     let size = ProcessInfo.processInfo.environment["EXUI_TEST_WINDOW"]
                 else { return }
-                let target = size == "compact" ? CGSize(width: 900, height: 620) : CGSize(width: 1440, height: 900)
+                let portrait = NSScreen.screens.first {
+                    $0.frame.height > $0.frame.width && $0.frame.width >= 1080
+                }
+                let screen = size == "portrait" ? portrait ?? main : main
+                let target =
+                    switch size {
+                    case "portrait": CGSize(width: 1080, height: 1920)
+                    case "compact": CGSize(width: 900, height: 620)
+                    default: CGSize(width: 1440, height: 900)
+                    }
                 DispatchQueue.main.async {
-                    let bounds = screen.visibleFrame.insetBy(dx: 12, dy: 12)
+                    let bounds =
+                        size == "portrait" ? screen.visibleFrame : screen.visibleFrame.insetBy(dx: 12, dy: 12)
                     let width = min(bounds.width, target.width)
                     let height = min(bounds.height, target.height)
+                    // AppKit constrains height to the current screen when sizing a window.
+                    if window.screen != screen { window.setFrameOrigin(bounds.origin) }
                     window.setFrame(
                         NSRect(
                             x: bounds.midX - width / 2, y: bounds.midY - height / 2,
@@ -104,10 +116,14 @@ struct WorkspaceView: View {
         ZStack {
             WorkspaceField()
             HStack(spacing: 0) {
-                if store.sidebar {
-                    Sidebar().frame(width: Brand.sidebarWidth)
-                        .padding(.leading, 11).padding(.top, 29).padding(.bottom, 11)
-                }
+                // Keep the sidebar mounted so folding it preserves groups and scroll position.
+                Sidebar().frame(width: Brand.sidebarWidth)
+                    .padding(.leading, 11).padding(.top, 29).padding(.bottom, 11)
+                    .offset(x: store.sidebar ? 0 : -Brand.sidebarWidth - 11)
+                    .frame(width: store.sidebar ? Brand.sidebarWidth + 11 : 0, alignment: .leading)
+                    .allowsHitTesting(store.sidebar)
+                    .disabled(!store.sidebar)
+                    .accessibilityHidden(!store.sidebar)
                 VStack(spacing: 0) {
                     ZStack {
                         Color.clear.contentShape(Rectangle()).gesture(WindowDragGesture())
@@ -115,6 +131,7 @@ struct WorkspaceView: View {
                             if !store.sidebar {
                                 IconButton(label: "Show sidebar", icon: "sidebar.left") { store.sidebar = true }
                                     .padding(.leading, 84)
+                                    .transition(.opacity)
                             }
                             Spacer(minLength: 0)
                             UsageBar()
@@ -148,7 +165,7 @@ struct WorkspaceView: View {
                 }
             }
             .ignoresSafeArea(.container, edges: .top)
-            .animation(reducedMotion ? nil : .easeInOut(duration: 0.18), value: store.sidebar)
+            .animation(reducedMotion ? nil : .smooth(duration: 0.28), value: store.sidebar)
         }
         .sheet(isPresented: $store.searchOpen) { SearchView() }
         .sheet(isPresented: $store.guideOpen) { GuideView() }

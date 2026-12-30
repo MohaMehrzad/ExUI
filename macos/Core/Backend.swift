@@ -292,6 +292,12 @@ actor Backend {
         try await read(sessionPath(id) + "/export")
     }
 
+    func fullOutput(_ id: String, reference: ToolOutput.Reference) async throws -> ToolOutput {
+        let uuid = try reference.recordComponent()
+        let record: JSON = try await read(sessionPath(id) + "/records/" + uuid)
+        return try reference.resolve(record, session: id)
+    }
+
     func rate(_ id: String, report: TeamReview, agent: JSON, helpful: Bool?) async throws -> TeamReview {
         let body = try report.rating(agent, helpful: helpful)
         let response = try await request(
